@@ -2408,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-cli"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2432,7 +2432,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-core"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2446,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-iceberg"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-json"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "csv",
  "memchr",
@@ -2477,14 +2477,14 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-mcp"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "shapeshift-objstore"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2506,7 +2506,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-parquet"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2519,7 +2519,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-serve"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "ring",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-source-http"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-source-mysql"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "mysql",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-source-postgres"
-version = "0.6.0-rc.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "postgres",

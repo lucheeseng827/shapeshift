@@ -15,9 +15,7 @@ no JVM, no catalog server, no Python, no row cap, no telemetry. It is the honest
 [![Image size](https://img.shields.io/docker/image-size/mancube/shapeshift?sort=semver&label=image)](https://hub.docker.com/r/mancube/shapeshift)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/shapeshift)
 
-**Status: released.** The current release is **0.5.0**; **0.6.0-rc.1**, its release candidate, is
-on the release page as a pre-release (image tag `0.6.0-rc.1`; `latest` stays on 0.5.0). Each
-tagged release publishes:
+**Status: released.** The current release is **0.6.0**. Each tagged release publishes:
 - a static `shapeshift` binary for Linux x86_64 (musl), with its SHA-256, on the
   [release page](https://github.com/lucheeseng827/shapeshift/releases);
 - the multi-arch image (`linux/amd64`, `linux/arm64`) `mancube/shapeshift`, tagged with
@@ -1213,7 +1211,10 @@ it does that one job completely.
 
 ## Status
 
-> **v0.5.0** (2026-11-26). The full loop — infer → shape → Parquet **and** Iceberg v2 — runs
+> **v0.6.0** (2026-11-29). 0.6 reads CSV, TSV and XML as well as JSON (and `convert`s them to JSON
+> Lines), applies change feeds (`changes:`, Debezium and Flink CDC presets) with deletes
+> remembered, and in builds with the `http`, `mysql` or `postgres` feature pulls from a REST or SOAP
+> endpoint, MySQL or Postgres, each run resuming where the table says the last stopped. The full loop — infer → shape → Parquet **and** Iceberg v2 — runs
 > end-to-end, with upsert (`--merge-on`) into local and object-store tables, and both outputs are
 > DuckDB-verified (`read_parquet` and `iceberg_scan`, identical rows and aggregates; merges by a
 > randomized model-check). 0.5 commits through an Iceberg REST catalog (`--catalog`, with a bearer

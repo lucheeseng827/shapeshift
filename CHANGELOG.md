@@ -10,10 +10,10 @@ Nicholas Lu Chee Seng and the shapeshift contributors. Licensed under Apache-2.0
 
 ## [Unreleased]
 
-## [0.6.0-rc.1] - 2026-11-28
+## [0.6.0] - 2026-11-29
 
-The release candidate of 0.6.0, for trying before the release: what follows is what 0.6.0 is
-to ship. It is a GitHub pre-release with the image tag `0.6.0-rc.1`; `latest` stays on 0.5.0.
+Cut from 0.6.0-rc.1, unchanged but for the version: what follows is what the release candidate
+held. The image is tagged `0.6.0` and `latest`.
 
 ### Upgrading
 
@@ -1262,8 +1262,8 @@ build musl-static and ships as a single binary.
 - **Not in the engine:** no incremental / CDC, no scheduling, and no connectors — those
   belong to an orchestrator.
 
-[Unreleased]: https://github.com/lucheeseng827/shapeshift/compare/v0.6.0-rc.1...HEAD
-[0.6.0-rc.1]: https://github.com/lucheeseng827/shapeshift/compare/v0.5.0...v0.6.0-rc.1
+[Unreleased]: https://github.com/lucheeseng827/shapeshift/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.2.0...v0.3.0
