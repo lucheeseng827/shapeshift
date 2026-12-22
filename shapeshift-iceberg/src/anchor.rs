@@ -156,6 +156,22 @@ pub fn same_store(uri: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The URL schemes a table in an object store is opened for (`shapeshift-objstore`'s
+/// `build_store`, a test there keeping the two the same): S3, and Spark's spellings of it read as
+/// S3 by [`same_store`]; GCS; Azure; and a local `file://`.
+pub const STORE_SCHEMES: &[&str] = &[
+    "s3", "s3a", "s3n", "gs", "gcs", "az", "azure", "abfs", "abfss", "adl", "file",
+];
+
+/// Whether `scheme`, as a location writes it, is one a store is opened for
+/// ([`STORE_SCHEMES`]): in any case, as a URL's scheme is read, but for `s3a` and `s3n`, which
+/// [`same_store`] reads as S3 only in lower case (another case is no store's).
+pub fn is_store_scheme(scheme: &str) -> bool {
+    let lower = scheme.to_ascii_lowercase();
+    STORE_SCHEMES.contains(&lower.as_str())
+        && (!matches!(lower.as_str(), "s3a" | "s3n") || scheme == lower)
+}
+
 /// Warn that a table found at `here` is not where its metadata says. shapeshift reads and
 /// writes it there regardless; other engines' default readers look for its files at the
 /// recorded `location`. (A write into a moved table warns rather than being refused:

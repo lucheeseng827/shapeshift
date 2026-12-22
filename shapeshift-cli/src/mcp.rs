@@ -1,6 +1,7 @@
 //! `shapeshift mcp`: shapeshift's tools for an AI agent, over the Model Context Protocol on stdio.
 //!
-//! The read tier only, for now: every tool looks, and none writes. Two modes:
+//! Three tiers: read (every tool looks, and none writes), and behind their flags write and
+//! destructive ([`write`]). Two modes:
 //! - local (`--root DIR`, always named): the engine, on files under the root, through the same
 //!   functions the commands call;
 //! - console (`--console http://127.0.0.1:8087`): a running `shapeshift serve`, through the API its
@@ -19,6 +20,8 @@ use serde_json::{json, Value};
 use shapeshift_core::{DatasetSpec, SourceFormat, SourceSpec, XmlOptions};
 use shapeshift_mcp::{Prompt, Resource, Root, Server, Tier, Tool};
 
+mod write;
+
 /// Records or rows a tool returns at most.
 const MAX_ROWS: u64 = 50;
 
@@ -33,22 +36,34 @@ const CONSOLE_MAX_BYTES: u64 = 8 << 20;
 const CONSOLE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Run the server on stdio until the agent closes it.
-pub fn run(root: Option<PathBuf>, console: Option<String>) -> Result<()> {
-    let mut s = server(root, console)?;
+pub fn run(
+    root: Option<PathBuf>,
+    console: Option<String>,
+    tier: Tier,
+    call_timeout: std::time::Duration,
+) -> Result<()> {
+    write::set_call_timeout(call_timeout);
+    let mut s = server(root, console, tier)?;
     let stdin = std::io::stdin();
     s.serve(stdin.lock(), std::io::stdout(), std::io::stderr())?;
     Ok(())
 }
 
 /// The server for one mode, with its tools, resources and prompts.
-pub fn server(root: Option<PathBuf>, console: Option<String>) -> Result<Server> {
-    let mut s = Server::new("shapeshift", env!("CARGO_PKG_VERSION"), Tier::Read);
+pub fn server(root: Option<PathBuf>, console: Option<String>, tier: Tier) -> Result<Server> {
+    let mut s = Server::new("shapeshift", env!("CARGO_PKG_VERSION"), tier);
+    let may = match tier {
+        Tier::Read => "read-only",
+        Tier::Write => "read and write (--allow-write)",
+        Tier::Destructive => "read, write and delete (--allow-destructive)",
+    };
     common(&mut s);
     match console {
         Some(url) => {
             let c = Console::new(&url)?;
-            eprintln!("shapeshift mcp: read-only, fronting the console at {url}");
-            console_tools(&mut s, c);
+            eprintln!("shapeshift mcp: {may}, fronting the console at {url}");
+            console_tools(&mut s, c.clone());
+            write::console_write_tools(&mut s, c);
         }
         None => {
             let root = root.ok_or_else(|| {
@@ -56,7 +71,7 @@ pub fn server(root: Option<PathBuf>, console: Option<String>) -> Result<Server> 
             })?;
             let root = Root::new(root).map_err(|e| anyhow!(e))?;
             eprintln!(
-                "shapeshift mcp: read-only, files under {}",
+                "shapeshift mcp: {may}, files under {}",
                 root.path().display()
             );
             if wide_root(root.path()) {
@@ -67,7 +82,9 @@ pub fn server(root: Option<PathBuf>, console: Option<String>) -> Result<Server> 
                     root.path().display()
                 );
             }
-            local_tools(&mut s, root);
+            local_tools(&mut s, root.clone());
+            write::local_write_tools(&mut s, root.clone());
+            write::local_destructive_tools(&mut s, root);
         }
     }
     Ok(s)
@@ -179,6 +196,8 @@ fn source_for(path: &Path, a: &Value) -> Result<SourceSpec, String> {
             "tsv" | "tab" => SourceFormat::Tsv,
             "xml" => SourceFormat::Xml,
             "json" => SourceFormat::JsonArray,
+            "avro" => SourceFormat::Avro,
+            "parquet" => SourceFormat::Parquet,
             _ => SourceFormat::Jsonl,
         },
         "jsonl" => SourceFormat::Jsonl,
@@ -186,9 +205,11 @@ fn source_for(path: &Path, a: &Value) -> Result<SourceSpec, String> {
         "csv" => SourceFormat::Csv,
         "tsv" => SourceFormat::Tsv,
         "xml" => SourceFormat::Xml,
+        "avro" => SourceFormat::Avro,
+        "parquet" => SourceFormat::Parquet,
         other => {
             return Err(format!(
-                "`format` is jsonl, json-array, csv, tsv or xml, not `{other}`"
+                "`format` is jsonl, json-array, csv, tsv, xml, avro or parquet, not `{other}`"
             ))
         }
     };
@@ -300,7 +321,7 @@ fn check_tree(r: &Root, dir: &Path) -> Result<(), String> {
 }
 
 const FORMAT: &str =
-    "jsonl, json-array, csv, tsv or xml (default: from the file's extension, else jsonl).";
+    "jsonl, json-array, csv, tsv, xml, avro or parquet (default: from the file's extension, else jsonl).";
 
 fn local_tools(s: &mut Server, root: Root) {
     s.prompt(Prompt {
@@ -345,7 +366,7 @@ fn local_tools(s: &mut Server, root: Root) {
     let r = root.clone();
     s.tool(Tool::new(
         "shapeshift_convert_sample",
-        "The first records of a CSV, TSV, XML, JSON array or JSON Lines file under the root, as the JSON records shapeshift would read (at most 50).",
+        "The first records of a CSV, TSV, XML, JSON array, JSON Lines, Avro or Parquet file under the root, as the JSON records shapeshift would read (at most 50).",
         obj(
             json!({
                 "path": { "type": "string", "description": "The file, under the server's root." },
@@ -572,6 +593,30 @@ impl Console {
     /// one deadline, so a console that has gone away cannot hold the server (and every call
     /// queued behind this one).
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        Ok(self
+            .request(method, path, body, false)?
+            .expect("a 404 is an error unless asked otherwise"))
+    }
+
+    /// [`Console::call`], with `None` for a `404` (what was asked for does not exist): every
+    /// other failure is an error, so a caller deciding by existence never mistakes a console
+    /// that did not answer for an answer.
+    pub(crate) fn call_found(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Option<Value>, String> {
+        self.request(method, path, body, true)
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        absent_ok: bool,
+    ) -> Result<Option<Value>, String> {
         let deadline = Instant::now() + CONSOLE_DEADLINE;
         let unreachable = |e: std::io::Error| {
             format!(
@@ -662,6 +707,9 @@ impl Console {
             .and_then(|c| c.parse().ok())
             .ok_or("the console's answer had no status")?;
         let parsed = serde_json::from_str::<Value>(body);
+        if status == 404 && absent_ok {
+            return Ok(None);
+        }
         if !(200..300).contains(&status) {
             // The error's text, which the result's caps then hold to their size.
             let why = match &parsed {
@@ -673,7 +721,7 @@ impl Console {
             };
             return Err(format!("the console answered {status}: {why}"));
         }
-        parsed.map_err(|e| {
+        parsed.map(Some).map_err(|e| {
             format!("the console answered {status}, but not with JSON ({e}): is {}:{} a shapeshift console?",
                 self.host, self.port)
         })
@@ -811,19 +859,20 @@ fn console_tools(s: &mut Server, c: Console) {
 
 /// The catalogue of every tool in a mode, for the docs (which a test keeps in step).
 #[cfg(test)]
-fn catalogue(console: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+fn catalogue(console: bool) -> Vec<(String, &'static str, String)> {
     let mut s = Server::new("shapeshift", "", Tier::Destructive);
     common(&mut s);
     if console {
-        console_tools(
-            &mut s,
-            Console::new("http://127.0.0.1:1").expect("an address"),
-        );
+        let c = Console::new("http://127.0.0.1:1").expect("an address");
+        console_tools(&mut s, c.clone());
+        write::console_write_tools(&mut s, c);
     } else if let Ok(root) = Root::new(std::env::temp_dir()) {
-        local_tools(&mut s, root);
+        local_tools(&mut s, root.clone());
+        write::local_write_tools(&mut s, root.clone());
+        write::local_destructive_tools(&mut s, root);
     }
     s.all_tools()
-        .map(|t| (t.name, t.tier.word(), t.description))
+        .map(|t| (t.name.to_string(), t.tier.word(), t.description.to_string()))
         .collect()
 }
 
@@ -847,15 +896,16 @@ mod tests {
             section("Console mode:"),
             section("Both modes:"),
         );
-        let listed = |t: &str, name: &str| t.contains(&format!("| `{name}` |"));
+        // Each tool in its mode's table, with its tier.
+        let listed =
+            |t: &str, name: &str, tier: &str| t.contains(&format!("| `{name}` | {tier} |"));
         let common: Vec<_> = {
             let mut s = super::Server::new("t", "", super::Tier::Destructive);
             super::common(&mut s);
-            s.all_tools().map(|t| t.name).collect()
+            s.all_tools().map(|t| t.name.to_string()).collect()
         };
         for is_console in [false, true] {
             for (name, tier, _) in super::catalogue(is_console) {
-                assert_eq!(tier, "read", "{name}");
                 let table = if common.contains(&name) {
                     &both
                 } else if is_console {
@@ -864,8 +914,8 @@ mod tests {
                     &local
                 };
                 assert!(
-                    listed(table, name),
-                    "docs/MCP.md does not list {name} in its mode's table"
+                    listed(table, &name, tier),
+                    "docs/MCP.md does not list {name} in its mode's table, as {tier}"
                 );
             }
         }
@@ -875,7 +925,7 @@ mod tests {
                 let name = line.split('`').nth(1).unwrap();
                 let has = match is_console {
                     Some(c) => super::catalogue(c).iter().any(|(n, ..)| *n == name),
-                    None => common.contains(&name),
+                    None => common.iter().any(|c| c == name),
                 };
                 assert!(
                     has,

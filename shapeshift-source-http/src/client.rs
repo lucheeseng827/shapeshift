@@ -334,10 +334,20 @@ impl Client {
     /// One page: retried on 429, a 5xx or a broken connection; redirects followed within
     /// the origin.
     pub(crate) fn get(&self, url: &Url) -> Result<Page> {
+        match self.get_status(url)? {
+            Ok(p) => Ok(p),
+            Err((u, status, body)) => Err(self.scrub(status_error(&u, status, &body))),
+        }
+    }
+
+    /// As [`Client::get`], with an answer that is not a success (a 404, a 403) given back with
+    /// its status and body rather than as an error: for a caller to whom one is an answer.
+    pub(crate) fn get_status(&self, url: &Url) -> Result<std::result::Result<Page, Unanswered>> {
         let mut attempt = 0u32;
         loop {
             let wait = match self.once(url) {
-                Ok(Answer::Page(p)) => return Ok(p),
+                Ok(Answer::Page(p)) => return Ok(Ok(p)),
+                Err(Failure::Status { url, status, body }) => return Ok(Err((url, status, body))),
                 Ok(Answer::Retry { status, after }) => {
                     if attempt >= self.retries {
                         return Err(ShapeError::Source(format!(
@@ -526,12 +536,7 @@ impl Client {
                     other => Failure::Transport(other.to_string()),
                 })?;
             if !(200..300).contains(&status) {
-                let text = String::from_utf8_lossy(&body[..body.len().min(300)]).into_owned();
-                return Err(Failure::Fatal(ShapeError::Source(format!(
-                    "{} answered {status}: {}",
-                    display_url(&url),
-                    text.trim()
-                ))));
+                return Err(Failure::Status { url, status, body });
             }
             return Ok(Answer::Page(Page {
                 url,
@@ -587,6 +592,27 @@ enum Failure {
     Transport(String),
     /// Not retried.
     Fatal(ShapeError),
+    /// Answered with a status that is neither a success, a redirect nor worth retrying: not
+    /// retried, and an error to [`Client::get`] (with the first of the body), the answer to
+    /// [`Client::get_status`].
+    Status {
+        url: Url,
+        status: u16,
+        body: Vec<u8>,
+    },
+}
+
+/// An answer that is not a success: the URL that gave it, its status and its body.
+pub(crate) type Unanswered = (Url, u16, Vec<u8>);
+
+/// A non-2xx answer as [`Client::get`] reports it.
+pub(crate) fn status_error(url: &Url, status: u16, body: &[u8]) -> ShapeError {
+    let text = String::from_utf8_lossy(&body[..body.len().min(300)]).into_owned();
+    ShapeError::Source(format!(
+        "{} answered {status}: {}",
+        display_url(url),
+        text.trim()
+    ))
 }
 
 #[cfg(test)]

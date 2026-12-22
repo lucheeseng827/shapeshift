@@ -29,6 +29,7 @@ fn write_kind(
         ty: ColumnType::Int64,
         transform: None,
         required: false,
+        default: None,
     }];
     let mut sh = Shaper::new(cols, false).unwrap();
     sh.push(&json!({ "id": id })).unwrap();
@@ -112,6 +113,7 @@ fn a_bad_kind_is_refused_and_a_file_sink_cannot_record_one() {
         ty: ColumnType::Int64,
         transform: None,
         required: false,
+        default: None,
     }];
     let sh = Shaper::new(cols, false).unwrap();
     let mut sink = IcebergSink::create(&dir, sh.schema(), Compression::Snappy, false, &[]).unwrap();
@@ -137,4 +139,68 @@ fn a_bad_kind_is_refused_and_a_file_sink_cannot_record_one() {
         .to_string();
     assert!(e.contains("iceberg"), "{e}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The newest snapshot's summary of the table at `dir`.
+fn last_summary(dir: &std::path::Path) -> serde_json::Value {
+    let meta = std::fs::read_dir(dir.join("metadata"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with(".metadata.json"))
+        .max()
+        .unwrap();
+    let m: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(meta).unwrap()).unwrap();
+    let id = m["current-snapshot-id"].clone();
+    m["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["snapshot-id"] == id)
+        .unwrap()["summary"]
+        .clone()
+}
+
+#[test]
+fn a_write_records_its_quality_in_its_own_snapshot_and_no_later_one() {
+    let dir = tmp_dir("quality");
+    let cols = vec![ColumnSpec {
+        name: "id".into(),
+        from: None,
+        ty: ColumnType::Int64,
+        transform: None,
+        required: false,
+        default: None,
+    }];
+    let mut sh = Shaper::new(cols, false).unwrap();
+    sh.push(&json!({ "id": 1 })).unwrap();
+    let mut sink = IcebergSink::create(&dir, sh.schema(), Compression::Snappy, false, &[]).unwrap();
+    // Only `shapeshift.quality.*`: the rest of the summary is the table's own.
+    let e = sink
+        .set_summary(&[("total-records".to_string(), "0".to_string())])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("`total-records`"), "{e}");
+    sink.set_summary(&[
+        (
+            "shapeshift.quality.failed-rows".to_string(),
+            "2".to_string(),
+        ),
+        (
+            "shapeshift.quality.failed-by-rule".to_string(),
+            r#"{"range(id)":2}"#.to_string(),
+        ),
+    ])
+    .unwrap();
+    sink.write_batch(&sh.flush().unwrap().unwrap()).unwrap();
+    sink.finish().unwrap();
+    let s = last_summary(&dir);
+    assert_eq!(s["shapeshift.quality.failed-rows"], "2", "{s}");
+    assert_eq!(s["shapeshift.quality.failed-by-rule"], r#"{"range(id)":2}"#);
+
+    // The next write says what it held, or nothing: one write's quality is not another's.
+    write(&dir, 2, None, true);
+    assert!(last_summary(&dir)
+        .get("shapeshift.quality.failed-rows")
+        .is_none());
 }

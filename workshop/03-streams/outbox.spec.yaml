@@ -1,0 +1,21 @@
+# The shop's outbox: every change to an order, written by the app as it happened. `changes:` says
+# which field names the change, which of its values mean what, where the row is, and where a
+# delete's key is. The table keeps each order's current state.
+dataset: orders
+changes:
+  op: action
+  insert: [created]
+  update: [changed]
+  delete: [removed]
+  skip: [heartbeat]
+  row: order
+  key_from: key
+output:
+  format: iceberg
+  path: tables/outbox
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer, type: string }
+  - { name: status, type: string }
+  - { name: amount, type: float64 }

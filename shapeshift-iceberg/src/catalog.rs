@@ -117,9 +117,10 @@ impl CatalogCommit {
     }
 
     /// Judge this commit from the table's metadata as loaded after its answer was lost. A
-    /// table that is not the one the commit asserted (dropped and created again under the
-    /// same name) can never take it, whatever it holds: none of an expiry's snapshots is
-    /// in a new table, and that says nothing about the old one.
+    /// table that is not the one the commit asserted (made again under the same name) can
+    /// never take it, whatever it holds, and says nothing of the one it was sent to: that one
+    /// (renamed, or dropped with its files kept) may hold it. [`Reloaded::Replaced`]: nothing
+    /// of the commit may be deleted.
     pub fn judge(&self, meta: &Value) -> Reloaded {
         let asserted = self.body["requirements"]
             .as_array()
@@ -128,7 +129,7 @@ impl CatalogCommit {
             .find(|r| r["type"] == "assert-table-uuid")
             .map(|r| &r["uuid"]);
         if asserted.is_some_and(|uuid| *uuid != meta["table-uuid"]) {
-            return Reloaded::Refused;
+            return Reloaded::Replaced;
         }
         match &self.effect {
             CommitEffect::AddsSnapshot(id) => judge_reload(meta, *id, self.base),
@@ -160,6 +161,11 @@ fn ref_snapshot(meta: &Value, name: &str) -> Option<i64> {
     }
 }
 
+/// The table properties a catalog commit may set: `add-files`'s name mapping. A writer that
+/// means to set another adds it here; any other property its metadata holds otherwise than the
+/// catalog's is not sent.
+const SETTABLE_PROPERTIES: &[&str] = &[crate::columns::NAME_MAPPING_KEY];
+
 /// The commit that publishes `art` onto `loaded`, the table metadata the write started
 /// from. `art` was built as an append onto `loaded` (its metadata file is never written:
 /// the catalog writes its own), so the new snapshot, and the schema it needs when the
@@ -186,6 +192,22 @@ pub fn catalog_commit(art: &MetadataArtifacts, loaded: &Value) -> Result<Catalog
         json!({ "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": base }),
     ];
     let mut updates = Vec::new();
+    // The table properties a write may set ([`SETTABLE_PROPERTIES`]), each where the built
+    // metadata holds it otherwise than `loaded` does. A write built on `loaded` (a rebuild onto a
+    // new head is built on that head) keeps the rest as they are; none other is ever sent.
+    let set: serde_json::Map<String, Value> = built["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| {
+            SETTABLE_PROPERTIES.contains(&k.as_str())
+                && loaded["properties"].get(k.as_str()) != Some(*v)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if !set.is_empty() {
+        updates.push(json!({ "action": "set-properties", "updates": set }));
+    }
     let schema_id = snapshot["schema-id"].as_i64();
     if schema_id.is_some() && schema_id != loaded["current-schema-id"].as_i64() {
         let schema = built["schemas"]
@@ -336,6 +358,14 @@ pub enum Reloaded {
     /// is not in the table (the request may still be on its way through the catalog), or
     /// the history between `main` and the old head is no longer all there.
     Unknown,
+    /// The catalog's table by that name is another than the one the commit asserted (another
+    /// `table-uuid`): the commit can never land in it, and whether the one it was sent to took
+    /// it cannot be told (renamed, or dropped with its files kept, it may hold it). Nothing of
+    /// the commit may be deleted, and sending it again is of no use. Only `CatalogCommit::judge`
+    /// gives it, as the commit names the uuid it asserted; `judge_reload` asks nothing of the
+    /// uuid, and a caller that tells the uuid itself handles this arm as the same other table
+    /// rather than panic were that to change.
+    Replaced,
 }
 
 /// Judge a commit of `ours` onto `base` from the table's metadata as loaded after it.
@@ -422,6 +452,67 @@ pub fn judge_removal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commit_sets_the_properties_its_write_changed_and_no_other() {
+        let loaded = json!({
+            "table-uuid": "u", "current-schema-id": 0,
+            "refs": { "main": { "snapshot-id": 1 } },
+            "properties": { "owner": "someone", "schema.name-mapping.default": "[]" },
+        });
+        let art = |properties: Value| MetadataArtifacts {
+            manifest_key: String::new(),
+            manifest_bytes: Vec::new(),
+            manifest_list_key: String::new(),
+            manifest_list_bytes: Vec::new(),
+            metadata_key: String::new(),
+            metadata_bytes: serde_json::to_vec(&json!({
+                "snapshots": [{ "snapshot-id": 2, "schema-id": 0 }],
+                "properties": properties,
+            }))
+            .unwrap(),
+            version_hint_key: String::new(),
+            version_hint_bytes: Vec::new(),
+            delete_manifest: None,
+            snapshot_id: 2,
+            version: 0,
+        };
+        let sets = |c: &CatalogCommit| -> Vec<Value> {
+            c.body["updates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|u| u["action"] == "set-properties")
+                .cloned()
+                .collect()
+        };
+        // A write that keeps the table's properties sets none.
+        let same = catalog_commit(&art(loaded["properties"].clone()), &loaded).unwrap();
+        assert!(sets(&same).is_empty());
+        // Nor one whose metadata lacks a property the table has: `set-properties` sets the keys
+        // it names, and leaves the rest (another writer's, set since) as they are.
+        let fewer = catalog_commit(
+            &art(json!({ "schema.name-mapping.default": "[]" })),
+            &loaded,
+        )
+        .unwrap();
+        assert!(sets(&fewer).is_empty());
+        // One that changes the name mapping sets it, and only it: a property no write may set
+        // (`owner` here) is not sent, changed or not.
+        let mapping = r#"[{"field-id":1,"names":["id"]}]"#;
+        let changed = catalog_commit(
+            &art(json!({ "owner": "another", "schema.name-mapping.default": mapping })),
+            &loaded,
+        )
+        .unwrap();
+        assert_eq!(
+            sets(&changed),
+            vec![json!({
+                "action": "set-properties",
+                "updates": { "schema.name-mapping.default": mapping },
+            })]
+        );
+    }
 
     #[test]
     fn a_table_needs_a_namespace_and_every_level_named() {
@@ -595,7 +686,7 @@ mod tests {
         // The table dropped and created again: it holds none of them, and that does not
         // mean they were expired.
         let recreated = json!({ "table-uuid": "v", "refs": loaded["refs"], "snapshots": [] });
-        assert_eq!(change.judge(&recreated), Reloaded::Refused);
+        assert_eq!(change.judge(&recreated), Reloaded::Replaced);
     }
 
     #[test]
@@ -611,15 +702,16 @@ mod tests {
                              "snapshots": [{ "snapshot-id": 1 },
                                            { "snapshot-id": 2, "parent-snapshot-id": 1 }] });
         assert_eq!(change.judge(&landed), Reloaded::Committed);
-        // A commit built against a table that has since been dropped and created again is
-        // refused by the uuid it asserts, even if the new table's history happens to match.
+        // A commit built against a table that has since been made again can never land in the
+        // new one (the uuid it asserts), even if its history happens to match; whether the
+        // one it was sent to took it cannot be told.
         let asserting = CatalogCommit {
             body: json!({ "requirements": [{ "type": "assert-table-uuid", "uuid": "u" }] }),
             ..change
         };
         let mut other = landed.clone();
         other["table-uuid"] = json!("v");
-        assert_eq!(asserting.judge(&other), Reloaded::Refused);
+        assert_eq!(asserting.judge(&other), Reloaded::Replaced);
         other["table-uuid"] = json!("u");
         assert_eq!(asserting.judge(&other), Reloaded::Committed);
     }

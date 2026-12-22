@@ -123,9 +123,17 @@ fn local_mode_reads_files_under_its_root_and_marks_what_it_read() {
             ),
             ("resources/read", json!({ "uri": "shapeshift://docs/spec" })),
             ("prompts/list", json!({})),
+            call(
+                "shapeshift_convert_sample",
+                json!({ "path": "orders.parquet", "limit": 5 }),
+            ),
         ],
     );
     assert_eq!(a[0]["result"]["protocolVersion"], "2025-06-18");
+    // convert_sample reads a Parquet file through Arrow, as `shape` does: its records.
+    let (v, err) = result(&a[12]);
+    assert!(!err, "{v}");
+    assert_eq!(v["data"]["records"].as_array().unwrap().len(), 2, "{v}");
     let names: Vec<&str> = a[1]["result"]["tools"]
         .as_array()
         .unwrap()
@@ -196,7 +204,7 @@ fn local_mode_reads_files_under_its_root_and_marks_what_it_read() {
     assert_eq!(prompts, ["table_changes", "write_spec"]);
     // every call on stderr, one JSON line each
     let calls = log.lines().filter(|l| l.contains("\"mcp_call\"")).count();
-    assert_eq!(calls, 8, "{log}");
+    assert_eq!(calls, 9, "{log}");
     std::fs::remove_dir_all(&base).ok();
 }
 
@@ -507,10 +515,19 @@ fn fake_console_on(l: TcpListener, routes: Vec<(&'static str, Value)>) -> u16 {
                     },
                 )
                 .unwrap_or_else(|| json!({"error": "no route"}).to_string());
-            let status = if routes.iter().any(|(p, _)| *p == path) {
-                200
-            } else {
-                404
+            // A route answered `STATUS:<code>:<body>` fails with that status and body.
+            let failing = routes
+                .iter()
+                .find(|(p, _)| *p == path)
+                .and_then(|(_, v)| v.as_str()?.strip_prefix("STATUS:"))
+                .map(|r| {
+                    let (code, b) = r.split_once(':').unwrap();
+                    (code.parse::<u16>().unwrap(), b.to_string())
+                });
+            let (status, body) = match failing {
+                Some(f) => f,
+                None if routes.iter().any(|(p, _)| *p == path) => (200, body),
+                None => (404, body),
             };
             let _ = write!(
                 conn,
@@ -628,4 +645,495 @@ fn localhost_reaches_a_console_on_either_loopback() {
     let (v, err) = result(&a[1]);
     assert!(!err, "{v}");
     assert_eq!(v["data"]["rules"], json!([]), "{v}");
+}
+
+/// A server driven one call at a time, each answer read before the next call is sent: what a
+/// dry run's token needs.
+struct Agent {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+    id: u64,
+}
+
+impl Agent {
+    fn start(args: &[&str]) -> Agent {
+        let mut child = Command::new(bin())
+            .arg("mcp")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut a = Agent {
+            child,
+            stdin,
+            stdout,
+            id: 0,
+        };
+        a.send("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+        a
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        writeln!(
+            self.stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// A tool's result (the data inside an untrusted-content wrapper), and whether it failed.
+    fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+        let a = self.send("tools/call", json!({ "name": name, "arguments": args }));
+        if a["error"].is_object() {
+            return (a["error"]["message"].clone(), true);
+        }
+        let (v, err) = result(&a);
+        (
+            if v["untrusted_content"] == true {
+                v["data"].clone()
+            } else {
+                v
+            },
+            err,
+        )
+    }
+
+    fn tools(&mut self) -> Vec<String> {
+        let a = self.send("tools/list", json!({}));
+        a["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_write_and_destructive_tiers_are_offered_only_behind_their_flags() {
+    let base = workdir("tiers");
+    let r = base.to_str().unwrap();
+    let write = ["shapeshift_shape", "shapeshift_compact"];
+    let destructive = ["shapeshift_expire", "shapeshift_relocate"];
+    let read = Agent::start(&["--root", r]).tools();
+    let w = Agent::start(&["--root", r, "--allow-write"]).tools();
+    let d = Agent::start(&["--root", r, "--allow-destructive"]).tools();
+    for t in write.iter().chain(&destructive) {
+        assert!(!read.iter().any(|n| n == t), "{t} in the read tier");
+        assert!(d.iter().any(|n| n == t), "{t} not in the destructive tier");
+    }
+    for t in write {
+        assert!(w.iter().any(|n| n == t), "{t} not in the write tier");
+    }
+    for t in destructive {
+        assert!(!w.iter().any(|n| n == t), "{t} in the write tier");
+    }
+    // Not offered is not callable: the same answer as for no such tool.
+    let mut a = Agent::start(&["--root", r, "--allow-write"]);
+    let (e, failed) = a.call("shapeshift_expire", json!({ "path": "t" }));
+    assert!(failed && e.as_str().unwrap().contains("no tool"), "{e}");
+}
+
+#[test]
+fn local_writes_shape_and_compact_and_an_expiry_needs_its_dry_runs_token() {
+    let base = workdir("writes");
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.jsonl"), "{\"id\":1}\n{\"id\":2}\n").unwrap();
+    std::fs::write(root.join("b.jsonl"), "{\"id\":3}\n").unwrap();
+    let mut a = Agent::start(&["--root", root.to_str().unwrap(), "--allow-destructive"]);
+    let spec = "dataset: ids\nschema: strict\ncolumns:\n  - { name: id, type: int64 }\noutput: { format: iceberg, path: t }\n";
+
+    let (doc, failed) = a.call(
+        "shapeshift_shape",
+        json!({ "input": "a.jsonl", "spec_yaml": spec }),
+    );
+    assert!(!failed, "{doc}");
+    assert_eq!(doc["rows"]["out"], 2, "{doc}");
+    // The write tier loses nothing already there: the table is not replaced (a fresh table,
+    // its history gone) without `append`, a file is not written over (the input itself
+    // included), and the root itself is no output (its rejects would be named beside it).
+    let parquet = "dataset: ids\nschema: strict\ncolumns:\n  - { name: id, type: int64 }\noutput: { format: parquet, path: x.parquet }\n";
+    for (args, why) in [
+        (
+            json!({ "input": "b.jsonl", "spec_yaml": spec }),
+            "losing its history",
+        ),
+        (
+            json!({ "input": "b.jsonl", "spec_yaml": parquet, "output": "a.jsonl" }),
+            "already there",
+        ),
+        (
+            json!({ "input": "b.jsonl", "spec_yaml": parquet, "output": "." }),
+            "the root itself",
+        ),
+    ] {
+        let (e, failed) = a.call("shapeshift_shape", args.clone());
+        assert!(
+            failed && e.as_str().unwrap_or("").contains(why),
+            "{args}: {e}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.jsonl")).unwrap(),
+        "{\"id\":1}\n{\"id\":2}\n"
+    );
+    let (doc, failed) = a.call(
+        "shapeshift_shape",
+        json!({ "input": "b.jsonl", "spec_yaml": spec, "append": true }),
+    );
+    assert!(!failed, "{doc}");
+    // A spec that names its format (`jsonl`, the default's own name) keeps it, whatever the
+    // file's extension says.
+    std::fs::write(root.join("lines.json"), "{\"id\":4}\n{\"id\":5}\n").unwrap();
+    let said = spec.replace(
+        "dataset: ids\n",
+        "dataset: ids\nsource: { format: jsonl }\n",
+    );
+    let (doc, failed) = a.call(
+        "shapeshift_shape",
+        json!({ "input": "lines.json", "spec_yaml": said, "output": "lines" }),
+    );
+    assert!(!failed, "{doc}");
+    assert_eq!(doc["rows"]["out"], 2, "{doc}");
+    let (doc, failed) = a.call("shapeshift_compact", json!({ "path": "t" }));
+    assert!(!failed, "{doc}");
+    assert_eq!(doc["command"], "compact", "{doc}");
+
+    // A dry run: what would go, and a token. Nothing is deleted yet.
+    let expire = json!({ "path": "t", "older_than": "0s" });
+    let (dry, failed) = a.call("shapeshift_expire", expire.clone());
+    assert!(!failed, "{dry}");
+    let planned = dry["dry_run"]["snapshots"]["expired"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!(planned >= 2, "{dry}");
+    let token = dry["token"].as_str().unwrap().to_string();
+    // Another call's arguments: refused, and the token is spent.
+    let (e, failed) = a.call(
+        "shapeshift_expire",
+        json!({ "path": "t", "older_than": "1s", "token": token }),
+    );
+    assert!(
+        failed && e.as_str().unwrap().contains("another call"),
+        "{e}"
+    );
+    let (e, failed) = a.call(
+        "shapeshift_expire",
+        json!({ "path": "t", "older_than": "0s", "token": token }),
+    );
+    assert!(failed && e.as_str().unwrap().contains("was used"), "{e}");
+    // A table changed after its dry run refuses the token.
+    let (dry, _) = a.call("shapeshift_expire", expire.clone());
+    let token = dry["token"].as_str().unwrap().to_string();
+    a.call(
+        "shapeshift_shape",
+        json!({ "input": "b.jsonl", "spec_yaml": spec, "append": true }),
+    );
+    let mut with = expire.clone();
+    with["token"] = json!(token);
+    let (e, failed) = a.call("shapeshift_expire", with);
+    assert!(
+        failed && e.as_str().unwrap().contains("changed since the dry run"),
+        "{e}"
+    );
+    // A fresh dry run, and its token: done as planned.
+    let (dry, _) = a.call("shapeshift_expire", expire.clone());
+    let planned: Vec<Value> = dry["dry_run"]["snapshots"]["expired"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let mut with = expire.clone();
+    with["token"] = dry["token"].clone();
+    let (done, failed) = a.call("shapeshift_expire", with);
+    assert!(!failed, "{done}");
+    assert_eq!(
+        done["snapshots"]["expired"].as_array().unwrap(),
+        &planned,
+        "{done}"
+    );
+    assert_eq!(
+        (&done["dry_run"], &done["committed"]),
+        (&json!(false), &json!(true)),
+        "{done}"
+    );
+
+    // A copy of the table re-anchored where it is: a dry run, then its token.
+    copy_dir(&root.join("t"), &root.join("t2"));
+    let relocate = json!({ "path": "t2", "identity": "copy" });
+    let (dry, failed) = a.call("shapeshift_relocate", relocate.clone());
+    assert!(!failed, "{dry}");
+    assert_eq!(dry["dry_run"]["dry_run"], true, "{dry}");
+    let mut with = relocate.clone();
+    with["token"] = dry["token"].clone();
+    let (done, failed) = a.call("shapeshift_relocate", with);
+    assert!(!failed, "{done}");
+    let (i, failed) = a.call("shapeshift_inspect", json!({ "path": "t2" }));
+    assert!(!failed && i["moved"] == false, "{i}");
+    assert_eq!(i["rows"], 4, "{i}");
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn an_agents_writes_stay_under_the_root_and_read_local_files_only() {
+    let base = workdir("write-sandbox");
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.jsonl"), "{\"id\":1}\n").unwrap();
+    std::fs::write(base.join("outside.jsonl"), "{\"id\":9}\n").unwrap();
+    let mut a = Agent::start(&["--root", root.to_str().unwrap(), "--allow-destructive"]);
+    let spec = |out: &str| {
+        format!("dataset: ids\nschema: strict\ncolumns:\n  - {{ name: id, type: int64 }}\noutput: {{ format: iceberg, path: {out} }}\n")
+    };
+    for (args, why) in [
+        (
+            json!({ "input": "a.jsonl", "spec_yaml": spec("../t") }),
+            "climbs out",
+        ),
+        (
+            json!({ "input": "../outside.jsonl", "spec_yaml": spec("t") }),
+            "climbs out",
+        ),
+        (
+            json!({ "input": "a.jsonl", "spec_yaml": spec("t"), "output": base.join("t").to_str().unwrap() }),
+            "outside the root",
+        ),
+        (
+            json!({ "input": "a.jsonl", "spec_yaml": format!("source: {{ http: {{ url: 'http://169.254.169.254/' }} }}\n{}", spec("t")) }),
+            "an endpoint",
+        ),
+    ] {
+        let (e, failed) = a.call("shapeshift_shape", args.clone());
+        assert!(failed, "{args}: {e}");
+        assert!(e.as_str().unwrap_or("").contains(why), "{args}: {e}");
+    }
+    assert!(!base.join("t").exists());
+    // A table whose data file is a link out of the root is not compacted or expired.
+    let (doc, failed) = a.call(
+        "shapeshift_shape",
+        json!({ "input": "a.jsonl", "spec_yaml": spec("t") }),
+    );
+    assert!(!failed, "{doc}");
+    let data = std::fs::read_dir(root.join("t/data"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    let elsewhere = base.join("elsewhere.parquet");
+    std::fs::rename(&data, &elsewhere).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&elsewhere, &data).unwrap();
+        for tool in ["shapeshift_compact", "shapeshift_expire"] {
+            let (e, failed) = a.call(tool, json!({ "path": "t" }));
+            assert!(
+                failed && e.as_str().unwrap().contains("outside the root"),
+                "{tool}: {e}"
+            );
+        }
+    }
+    // A table whose earlier snapshot names a file outside the root, under a directory that is
+    // not there either: refused, as the directory could be back by the time an expiry deletes
+    // there. (The current snapshot is whole, so only this check sees it.)
+    for append in [false, true] {
+        let (doc, failed) = a.call(
+            "shapeshift_shape",
+            json!({ "input": "a.jsonl", "spec_yaml": spec("t3"), "append": append }),
+        );
+        assert!(!failed, "{doc}");
+    }
+    let meta = current_metadata(&root.join("t3"));
+    let mut m: Value = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+    let gone = base.join("not-there/at-all/snap.avro");
+    m["snapshots"][0]["manifest-list"] = json!(gone.to_str().unwrap());
+    std::fs::write(&meta, serde_json::to_vec(&m).unwrap()).unwrap();
+    for tool in ["shapeshift_compact", "shapeshift_expire"] {
+        let (e, failed) = a.call(tool, json!({ "path": "t3" }));
+        assert!(
+            failed && e.as_str().unwrap().contains("outside the root"),
+            "{tool}: {e}"
+        );
+    }
+    // Nor a table whose partition statistics, or whose metadata log, name a file outside it:
+    // an expiry may remove either.
+    for (table, list, entry) in [
+        (
+            "t4",
+            "partition-statistics",
+            json!([{ "snapshot-id": 1, "statistics-path": base.join("p.stats").to_str().unwrap(), "file-size-in-bytes": 1 }]),
+        ),
+        (
+            "t5",
+            "metadata-log",
+            json!([{ "timestamp-ms": 0, "metadata-file": base.join("v0.metadata.json").to_str().unwrap() }]),
+        ),
+    ] {
+        let (doc, failed) = a.call(
+            "shapeshift_shape",
+            json!({ "input": "a.jsonl", "spec_yaml": spec(table) }),
+        );
+        assert!(!failed, "{doc}");
+        let meta = current_metadata(&root.join(table));
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+        m[list] = entry;
+        std::fs::write(&meta, serde_json::to_vec(&m).unwrap()).unwrap();
+        let (e, failed) = a.call("shapeshift_expire", json!({ "path": table }));
+        assert!(
+            failed && e.as_str().unwrap().contains("outside the root"),
+            "{list}: {e}"
+        );
+    }
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn console_writes_run_and_save_the_operators_datasets_and_never_a_pull() {
+    let port = fake_console(vec![
+        ("/api/dataset/run", json!({ "run": "l-0007" })),
+        ("/api/dataset/save", json!({ "saved": true })),
+        ("/api/connector/flush", json!({ "sealed": true })),
+        ("/api/alerts/incident/resolve", json!({ "resolved": true })),
+        // `orders` exists, and pulls from an endpoint.
+        (
+            "/api/dataset",
+            json!("RAW:{\"dataset\":{\"name\":\"orders\"},\"source\":{\"kind\":\"http\"}}"),
+        ),
+    ]);
+    let url = format!("http://127.0.0.1:{port}");
+    let mut a = Agent::start(&["--console", &url, "--allow-write"]);
+    let (doc, failed) = a.call("shapeshift_run_dataset", json!({ "name": "orders" }));
+    assert!(!failed, "{doc}");
+    assert_eq!(doc["sent"], json!({ "name": "orders" }), "{doc}");
+    // Saving over a dataset that pulls: the operator's.
+    let (e, failed) = a.call(
+        "shapeshift_save_dataset",
+        json!({ "name": "orders", "input_path": "in/orders.jsonl" }),
+    );
+    assert!(failed && e.as_str().unwrap().contains("operator's"), "{e}");
+    // A spec that pulls, or a path out of the data dir: refused before anything is sent.
+    for (args, why) in [
+        (
+            json!({ "name": "x", "input_path": "x.jsonl", "spec_yaml": "dataset: x\nsource: { kafka: { brokers: [b:9092], topic: t } }\noutput: { format: iceberg, path: x }\n" }),
+            "a topic",
+        ),
+        (
+            json!({ "name": "x", "input_path": "/etc/passwd" }),
+            "data dir",
+        ),
+        // A table replaced each run would lose its history.
+        (
+            json!({ "name": "x", "input_path": "x.jsonl", "append": false }),
+            "losing its history",
+        ),
+    ] {
+        let (e, failed) = a.call("shapeshift_save_dataset", args.clone());
+        assert!(failed && e.as_str().unwrap().contains(why), "{args}: {e}");
+    }
+    let (doc, failed) = a.call("shapeshift_flush_connector", json!({ "name": "hooks" }));
+    assert!(!failed && doc["sent"]["name"] == "hooks", "{doc}");
+    // A dataset the console does not have (404) is new: it is saved.
+    let new = fake_console(vec![("/api/dataset/save", json!({ "saved": true }))]);
+    let mut b = Agent::start(&[
+        "--console",
+        &format!("http://127.0.0.1:{new}"),
+        "--allow-write",
+    ]);
+    let (doc, failed) = b.call(
+        "shapeshift_save_dataset",
+        json!({ "name": "fresh", "input_path": "in/fresh.jsonl" }),
+    );
+    assert!(!failed && doc["sent"]["name"] == "fresh", "{doc}");
+    // Sent appending, and asking the console to refuse what would lose history.
+    assert_eq!(
+        (&doc["sent"]["append"], &doc["sent"]["unless_pulled"]),
+        (&json!(true), &json!(true)),
+        "{doc}"
+    );
+    // A console that fails to say whether it pulls: nothing is saved.
+    let sick = fake_console(vec![
+        ("/api/dataset/save", json!({ "saved": true })),
+        (
+            "/api/dataset",
+            json!("STATUS:500:{\"error\":\"disk full\"}"),
+        ),
+    ]);
+    let mut c = Agent::start(&[
+        "--console",
+        &format!("http://127.0.0.1:{sick}"),
+        "--allow-write",
+    ]);
+    let (e, failed) = c.call(
+        "shapeshift_save_dataset",
+        json!({ "name": "orders", "input_path": "in/orders.jsonl" }),
+    );
+    let e = e.as_str().unwrap_or_default().to_string();
+    assert!(
+        failed && e.contains("was not saved") && e.contains("500"),
+        "{e}"
+    );
+    let (doc, failed) = a.call("shapeshift_resolve_incident", json!({ "id": "i-3" }));
+    assert!(!failed && doc["sent"]["id"] == "i-3", "{doc}");
+}
+
+/// A run is stopped mid-way, wherever it is: its input is a FIFO nothing ever writes, so the
+/// run (a process of its own) waits in opening it past the timeout, on a fast machine or a
+/// loaded one alike, and is killed there. It may have opened its table first (its directory, a
+/// data file), but no snapshot is committed.
+#[cfg(unix)]
+#[test]
+fn a_tool_run_past_the_call_timeout_is_stopped_and_publishes_nothing() {
+    let base = workdir("timeout");
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let fifo = root.join("a.jsonl");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("this test makes a FIFO with `mkfifo`, which is not on PATH here");
+    assert!(made.success(), "mkfifo");
+    let mut a = Agent::start(&[
+        "--root",
+        root.to_str().unwrap(),
+        "--allow-write",
+        "--call-timeout",
+        "1s",
+    ]);
+    let spec = "dataset: ids\nschema: strict\ncolumns:\n  - { name: id, type: int64 }\noutput: { format: iceberg, path: t }\n";
+    let (e, failed) = a.call(
+        "shapeshift_shape",
+        json!({ "input": "a.jsonl", "spec_yaml": spec }),
+    );
+    assert!(failed && e.as_str().unwrap().contains("was stopped"), "{e}");
+    // The server answers the next call: it was not held by the run.
+    let (doc, failed) = a.call("shapeshift_validate_spec", json!({ "spec_yaml": spec }));
+    assert!(!failed, "{doc}");
+    // Nothing published: no version of the table's metadata, and no pointer to one.
+    let committed: Vec<String> = std::fs::read_dir(root.join("t/metadata"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".metadata.json") || n == "version-hint.text")
+        .collect();
+    assert!(committed.is_empty(), "{committed:?}");
+    std::fs::remove_dir_all(&base).ok();
 }

@@ -1,0 +1,24 @@
+# The outbox again, now versioned: `at`, the time the app made the change, read from the
+# envelope. A change applies only if it is newer than the order's row, and a delete leaves a
+# tombstone for 30 days, so a late change cannot bring a deleted order back.
+dataset: orders
+changes:
+  op: action
+  insert: [created]
+  update: [changed]
+  delete: [removed]
+  skip: [heartbeat]
+  row: order
+  key_from: key
+  order_by: [changed_at]
+  tombstone_retention: 30d
+output:
+  format: iceberg
+  path: tables/outbox_v
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer, type: string }
+  - { name: status, type: string }
+  - { name: amount, type: float64 }
+  - { name: changed_at, type: timestamp, from: $.at }

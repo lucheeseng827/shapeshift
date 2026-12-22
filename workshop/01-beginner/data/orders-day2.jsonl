@@ -1,0 +1,3 @@
+{"id": 1008, "customer": {"name": "Ken", "country": "US", "vip": true}, "amount": 21.00, "currency": "USD", "ordered_at": "2026-07-14T08:20:00Z", "day": "2026-07-14", "items": ["go"], "paid": true}
+{"id": 1009, "customer": {"name": "Frances", "country": "US"}, "amount": 64.10, "currency": "USD", "ordered_at": "2026-07-14T09:00:00Z", "day": "2026-07-14", "items": ["compiler"], "paid": true}
+{"id": 1010, "customer": {"name": "Hedy", "country": "AT"}, "amount": 5.75, "currency": "EUR", "ordered_at": "2026-07-14T10:30:00Z", "day": "2026-07-14", "items": ["radio"], "paid": false}

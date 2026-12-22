@@ -1123,3 +1123,35 @@ fn a_redirect_that_keeps_the_post_keeps_the_envelopes_parameters() {
         .iter()
         .any(|r| r.path == "/ws/orders" && r.body.contains("<pageNumber>2</pageNumber>")));
 }
+
+#[test]
+fn an_answer_that_is_no_success_says_its_status_and_never_the_credential() {
+    // The endpoint echoes the credential it was sent into its error body, as some do.
+    std::env::set_var("SS_TEST_HTTP_ECHO", "echo-5f2a-secret");
+    let (base, _) = serve(|r| Resp {
+        status: if r.path.ends_with("/gone") { 404 } else { 403 },
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: json!({ "error": format!("denied {}", r.h("authorization").unwrap_or("")) })
+            .to_string(),
+    });
+    let mut s = spec(&base);
+    s.auth = Some(HttpAuth {
+        bearer_env: Some("SS_TEST_HTTP_ECHO".into()),
+        basic_env: None,
+        header_env: None,
+        query_env: None,
+    });
+    // A source's read: the status and the start of the body, the credential taken out.
+    let e = read_all(&s).unwrap_err().to_string();
+    assert!(e.contains("answered 403: "), "{e}");
+    assert!(e.contains("denied ***"), "{e}");
+    assert!(!e.contains("echo-5f2a-secret"), "{e}");
+    // A JSON look: a 404 is nothing there; anything else the same error, scrubbed the same.
+    let c = shapeshift_source_http::JsonClient::new(&s, quick()).unwrap();
+    assert_eq!(c.get("gone").unwrap(), None);
+    let e = c.get("jobs/overview").unwrap_err().to_string();
+    assert!(
+        e.contains("answered 403: ") && !e.contains("echo-5f2a-secret"),
+        "{e}"
+    );
+}

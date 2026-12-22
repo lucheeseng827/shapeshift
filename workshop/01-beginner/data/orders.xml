@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Orders source="legacy-erp">
+  <Order id="4001" currency="GBP">
+    <Customer>Ada</Customer>
+    <Amount>12.50</Amount>
+    <Day>2026-07-13</Day>
+  </Order>
+  <Order id="4002" currency="USD">
+    <Customer>Grace</Customer>
+    <Amount>3</Amount>
+    <Day>2026-07-13</Day>
+  </Order>
+</Orders>

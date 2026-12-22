@@ -619,6 +619,24 @@ pub fn open_reader(
     open_source(path, &shapeshift_core::SourceSpec::of(format))
 }
 
+/// The Avro container file at `path` (or standard input), its header read: its records as
+/// values, or straight onto a tape ([`crate::TapeSource`]).
+pub fn open_avro(
+    path: impl AsRef<Path>,
+) -> Result<crate::avro::AvroReader<BufReader<Box<dyn Read + Send>>>, JsonError> {
+    let raw = open_raw(path.as_ref())?;
+    crate::avro::AvroReader::new(BufReader::with_capacity(256 * 1024, raw))
+}
+
+/// `path`'s bytes as they are: standard input for `-`, else the file.
+fn open_raw(path: &Path) -> Result<Box<dyn Read + Send>, JsonError> {
+    Ok(if is_stdin(path) {
+        Box::new(std::io::stdin())
+    } else {
+        Box::new(File::open(path)?)
+    })
+}
+
 /// Open `path` (or standard input, `-`) as the spec's source says: its format and that
 /// format's options. CSV and TSV take their defaults when the spec gives none; XML needs
 /// its record path, so an XML source without one is refused here.
@@ -628,13 +646,7 @@ pub fn open_source(
 ) -> Result<RecordSource, JsonError> {
     use shapeshift_core::SourceFormat;
     let path = path.as_ref();
-    let raw = || -> Result<Box<dyn Read + Send>, JsonError> {
-        Ok(if is_stdin(path) {
-            Box::new(std::io::stdin())
-        } else {
-            Box::new(File::open(path)?)
-        })
-    };
+    let raw = || open_raw(path);
     match spec.format {
         SourceFormat::Csv | SourceFormat::Tsv => {
             let opts = spec.csv.clone().unwrap_or_default();
@@ -651,6 +663,16 @@ pub fn open_source(
             let inner = BufReader::with_capacity(64 * 1024, raw()?);
             return Ok(Box::new(crate::xml::XmlReader::new(inner, opts)) as RecordSource);
         }
+        SourceFormat::Avro => return Ok(Box::new(open_avro(path)?) as RecordSource),
+        SourceFormat::Parquet => {
+            // Parquet is read through Arrow, which this crate does not link: the caller reads
+            // it (`shapeshift_parquet::ParquetRecords`).
+            return Err(JsonError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a Parquet input is read from a file through Arrow (`shapeshift_parquet::ParquetRecords`), \
+                 not by this reader",
+            )));
+        }
         SourceFormat::Jsonl | SourceFormat::JsonArray => {}
     }
     match (spec.format, is_stdin(path)) {
@@ -666,7 +688,14 @@ pub fn open_source(
         (shapeshift_core::SourceFormat::JsonArray, false) => {
             Ok(Box::new(JsonArrayReader::open(path)?) as RecordSource)
         }
-        (SourceFormat::Csv | SourceFormat::Tsv | SourceFormat::Xml, _) => {
+        (
+            SourceFormat::Csv
+            | SourceFormat::Tsv
+            | SourceFormat::Xml
+            | SourceFormat::Avro
+            | SourceFormat::Parquet,
+            _,
+        ) => {
             unreachable!("handled above")
         }
     }

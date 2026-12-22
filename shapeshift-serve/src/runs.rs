@@ -306,10 +306,13 @@ pub fn error_kind(e: &anyhow::Error) -> &'static str {
         Some(ShapeError::Schema(_)) => "schema",
         Some(ShapeError::Record(_)) => "record",
         Some(ShapeError::Drift(_)) => "drift",
+        Some(ShapeError::Quality(_)) => "quality",
         Some(ShapeError::Arrow(_)) => "arrow",
         Some(ShapeError::Sink(_)) => "sink",
         Some(ShapeError::Conflict(_)) => "conflict",
         Some(ShapeError::Source(_)) => "source",
+        Some(ShapeError::SinceLost(_)) => "since_lost",
+        Some(ShapeError::PositionLost(_)) => "position_lost",
         None => "other",
     }
 }

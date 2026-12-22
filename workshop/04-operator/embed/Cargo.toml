@@ -1,0 +1,15 @@
+# Module 6: shapeshift's engine in a program of your own. The kit's `rust` service mounts the
+# workspace at /src; outside the kit, point the two paths at your checkout of shapeshift.
+[package]
+name = "embed"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A project of its own, not a member of the workspace it sits in.
+[workspace]
+
+[dependencies]
+shapeshift-core = { path = "/src/shapeshift-core" }
+shapeshift-parquet = { path = "/src/shapeshift-parquet" }
+serde_json = "1"

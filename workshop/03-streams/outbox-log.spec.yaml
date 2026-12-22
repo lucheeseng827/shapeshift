@@ -1,0 +1,20 @@
+# The same outbox kept as a history: every change appended with `_op`, nothing removed.
+dataset: orders
+changes:
+  op: action
+  insert: [created]
+  update: [changed]
+  delete: [removed]
+  skip: [heartbeat]
+  row: order
+  key_from: key
+output:
+  format: iceberg
+  path: tables/outbox_log
+  apply: changelog
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer, type: string }
+  - { name: status, type: string }
+  - { name: amount, type: float64 }
+  - { name: changed_at, type: timestamp, from: $.at }

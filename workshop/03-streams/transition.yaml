@@ -1,0 +1,10 @@
+# Referee `clicks`, copied on the same cluster to `copy.clicks` by a producer of our own. The
+# copy keeps each record's partition and offset, but not its timestamp: it was produced again.
+transition:
+  old: { brokers: [kafka:9092] }
+  new: { brokers: [kafka:9092], prefix: copy. }
+  topics: [clicks]
+  groups: []            # no consumer group: a group's position is moved separately
+  timestamps: false
+  sample: { records: all }
+  fence_wait: 2s

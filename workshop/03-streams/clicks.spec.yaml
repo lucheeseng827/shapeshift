@@ -1,0 +1,20 @@
+# The `clicks` topic, drained into a table: each run reads every partition from the offsets the
+# table records up to where it ended when the run began, and commits the rows and the new
+# offsets in one snapshot. A record's partition and offset are its key.
+dataset: clicks
+source:
+  kafka:
+    brokers: [kafka:9092]
+    topic: clicks
+    start: earliest
+    metadata: { partition: kafka_partition, offset: kafka_offset }
+output:
+  format: iceberg
+  path: tables/clicks
+  merge_on: [kafka_partition, kafka_offset]
+columns:
+  - { name: user, type: string }
+  - { name: page, type: string }
+  - { name: at, type: timestamp }
+  - { name: kafka_partition, type: int64 }
+  - { name: kafka_offset, type: int64 }

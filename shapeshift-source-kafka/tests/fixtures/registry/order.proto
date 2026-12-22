@@ -1,0 +1,62 @@
+// An order, as a shop's producer writes it to its topic. Its first message is the one a record
+// of it is unless the record's message indexes say another.
+syntax = "proto3";
+
+package shop.v1;
+
+import "acme/money.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+
+message Order {
+  int64 id = 1;
+  string sku = 2;
+  optional int32 qty = 3;
+  Status status = 4;
+
+  // The first message `Order` declares, so `Line` is [0, 0] however a client counts: protoc
+  // nests the entries of `counts` and `by_bin` after it, and the text declares neither.
+  message Line {
+    string sku = 1;
+    acme.Money price = 2;
+    repeated uint32 bins = 3;
+  }
+
+  map<string, int64> counts = 5;
+  repeated Line lines = 6;
+  google.protobuf.Timestamp placed_at = 7;
+  google.protobuf.Duration took = 8;
+  google.protobuf.Int64Value note_id = 9;
+  google.protobuf.Struct extra = 10;
+
+  oneof pay {
+    string card = 11;
+    acme.Money voucher = 12;
+  }
+
+  bytes blob = 13 [deprecated = true];
+  sint64 delta = 14;
+  double ratio = 15;
+  float weight = 16;
+  bool rush = 17;
+  fixed64 big = 18;
+  sfixed32 offset = 19;
+  map<int32, Line> by_bin = 20;
+  google.protobuf.Value any = 21;
+  uint64 huge = 22;
+
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    NEW = 1;
+    SHIPPED = 2;
+  }
+
+  reserved 30 to 40;
+}
+
+message Refund {
+  int64 order_id = 1;
+  acme.Money amount = 2;
+}

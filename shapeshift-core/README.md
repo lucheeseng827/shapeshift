@@ -47,7 +47,8 @@ flowchart LR
   detect `YYYY-MM-DD` → date / RFC3339 → timestamp.
 - **The transform library** — `Transform`: pure `Value → Value` rewrites applied
   before coercion (`lowercase`, `uppercase`, `trim`, `json_encode`, `to_string`,
-  `dollars_to_cents`, `abs`, `empty_to_null`).
+  `dollars_to_cents`, `abs`, `empty_to_null`, and `epoch_s`/`epoch_ms`/`epoch_us`/`epoch_ns`,
+  a count since the Unix epoch as RFC 3339 text).
 - **The shaper** — `Shaper`: one typed Arrow builder per column, a **two-phase
   transactional `push`** (compute + validate every cell before committing any, so a
   rejected row never misaligns the columns), and `flush` → `RecordBatch`. `PushOutcome`

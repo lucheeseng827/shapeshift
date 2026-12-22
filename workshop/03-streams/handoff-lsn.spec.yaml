@@ -1,0 +1,20 @@
+# The handoff feed ordered by the log sequence number alone, with no preset: a snapshot row
+# (`op: r`) is versioned by the LSN the connector stamped on it, like any change.
+dataset: orders
+changes:
+  op: op
+  insert: [c, r]
+  update: [u]
+  delete: [d]
+  row: after
+  key_from: before
+  order_by: [lsn]
+output:
+  format: iceberg
+  path: tables/handoff_lsn
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: status, type: string }
+  - { name: amount, type: int64 }
+  - { name: lsn, type: int64, from: $.source.lsn }

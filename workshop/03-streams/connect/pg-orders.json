@@ -1,0 +1,16 @@
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "database.hostname": "postgres",
+  "database.port": "5432",
+  "database.user": "lab",
+  "database.password": "${env:LAB_POSTGRES_PASSWORD}",
+  "database.dbname": "shop",
+  "topic.prefix": "pg",
+  "table.include.list": "public.orders",
+  "plugin.name": "pgoutput",
+  "slot.name": "lab_orders",
+  "publication.name": "lab_orders",
+  "publication.autocreate.mode": "filtered",
+  "tombstones.on.delete": "false",
+  "decimal.handling.mode": "string"
+}

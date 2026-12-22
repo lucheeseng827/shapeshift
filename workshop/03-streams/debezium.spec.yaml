@@ -1,0 +1,14 @@
+# The same orders as Debezium writes them from Postgres (the JSON converter with schemas off).
+# The preset knows the envelope: `op` c/r/u/d, the row in `after`, a delete's key in `before`,
+# and it orders changes by the log position it adds as `cdc_lsn`.
+dataset: orders
+changes:
+  preset: debezium-postgres
+output:
+  format: iceberg
+  path: tables/dbz_orders
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: status, type: string }
+  - { name: amount, type: string }

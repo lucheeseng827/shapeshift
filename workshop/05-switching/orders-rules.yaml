@@ -1,0 +1,8 @@
+# What every row of the orders table must be: the rules `shapeshift check` runs on a table
+# another engine writes. A `quarantine` rule a row breaks is a breach: a row a shapeshift run
+# with these rules would have kept out of the table.
+quality:
+  - { rule: not_null, column: customer }
+  - { rule: accepted_values, column: status, values: [new, paid, shipped] }
+  - { rule: range, column: amount, min: 0, policy: quarantine }
+  - { rule: unique, columns: [id] }

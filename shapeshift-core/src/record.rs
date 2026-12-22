@@ -75,6 +75,12 @@ pub trait Record<'a>: Copy {
     /// The object's `(key, value)` pairs; empty for anything that is not an object.
     /// Drives drift detection, which walks a record against the schema's paths.
     fn entries(self) -> impl Iterator<Item = (&'a str, Self)>;
+    /// The array's elements in order; empty for anything that is not an array. The default
+    /// asks for each index in turn: a representation whose index costs a walk (a tape)
+    /// iterates instead.
+    fn items(self) -> impl Iterator<Item = Self> {
+        (0..).map_while(move |i| self.get_index(i))
+    }
 }
 
 impl<'a> Record<'a> for &'a Value {
@@ -90,6 +96,10 @@ impl<'a> Record<'a> for &'a Value {
             Value::Array(arr) => arr.get(idx),
             _ => None,
         }
+    }
+
+    fn items(self) -> impl Iterator<Item = Self> {
+        self.as_array().into_iter().flatten()
     }
 
     fn kind(self) -> Kind {

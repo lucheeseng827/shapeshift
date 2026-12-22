@@ -262,7 +262,29 @@ function renderShape(res) {
       <div class="rejects">${rows}</div>${more}${suggest}</div>`;
   }
 
-  $("shape-result").innerHTML = stats + pipeline + output + drift + rejects;
+  let quality = "";
+  if (res.quality) {
+    const q = res.quality;
+    const rule = (r) => {
+      const first = r.first_failure
+        ? `first at record ${fmtNum(r.first_failure.record)}: ${esc(JSON.stringify(r.first_failure.value))}`
+        : "";
+      const eg = (r.examples || []).length
+        ? ` · e.g. ${r.examples.map((v) => esc(JSON.stringify(v))).join(", ")}` : "";
+      const capped = r.truncated ? " · checked the first keys only" : "";
+      return `<div class="reject"><div class="rh"><span class="rl">${esc(r.name)} · ${fmtNum(r.failed)} of ${fmtNum(r.checked)} failed</span><span class="re">${esc(r.policy)}</span></div><div class="rr">${first}${eg}${capped}</div></div>`;
+    };
+    const broken = q.rules.filter((r) => r.failed > 0 || r.truncated);
+    const did = q.rows_failed === 0
+      ? "every rule held on every row"
+      : `${fmtNum(q.rows_failed)} row(s) broke a rule · ${fmtNum(q.rows_quarantined)} quarantined — not written`;
+    const badge = q.rows_failed === 0 ? "good" : "warn";
+    quality = `<div><div class="section-title">Quality <span class="badge ${badge}">${fmtNum(q.rules.length)} rule(s)</span></div>
+      <div class="note" style="font-size:11.5px;color:var(--eg-faint);margin-bottom:6px">${fmtNum(q.rows_checked)} rows checked · ${did}</div>
+      <div class="rejects">${broken.map(rule).join("")}</div></div>`;
+  }
+
+  $("shape-result").innerHTML = stats + pipeline + output + drift + quality + rejects;
   const ob = $("btn-inspect-out");
   if (ob) ob.addEventListener("click", () => { $("inspect-path").value = res.output_path; showView("inspect"); doInspect(); });
 }
@@ -950,9 +972,9 @@ function renderConnectors() {
       const s = c.stats;
       const waiting = c.spool_bytes + c.waiting_bytes;
       return `<div class="tb">
-        <span class="n">${esc(c.name)} <span class="t2">→ <a class="lnk" data-open-dataset="${esc(c.dataset)}">${esc(c.dataset)}</a> · token …${esc(c.token_hint)}</span></span>
-        <span class="w">${pl(s.records, "record", "records")} in ${pl(s.posts, "post", "posts")} · ${pl(s.runs_ok, "batch", "batches")} landed${s.runs_failed ? ` · <span style="color:var(--eg-danger)">${fmtNum(s.runs_failed)} failed</span>` : ""} · ${pl(s.duplicates, "retry", "retries")} ignored · ${fmtNum(s.refused)} refused
-          <br>${waiting ? `${fmtBytes(waiting)} waiting${c.waiting_batches ? ` (${c.waiting_batches} sealed)` : ""}` : "nothing waiting"} · seals at ${fmtBytes(c.flush_bytes)} or ${fmtNum(c.flush_seconds)} s${s.last_post_ms ? " · last post " + fmtAgo(s.last_post_ms) : ""}
+        <span class="n">${esc(c.name)} <span class="t2">→ ${c.log ? `log <span class="mono">${esc(c.log.path)}</span>` : `<a class="lnk" data-open-dataset="${esc(c.dataset)}">${esc(c.dataset)}</a>`} · token …${esc(c.token_hint)}</span></span>
+        <span class="w">${pl(s.records, "record", "records")} in ${pl(s.posts, "post", "posts")} · ${c.log ? `${pl(c.log.segments, "segment", "segments")} in its log, ${fmtBytes(c.log.bytes)}, ${c.log.head === null ? `<span style="color:var(--eg-danger)">${esc(c.log.error || "its end cannot be read")}</span>` : `ending at record ${fmtNum(c.log.head)}`}` : `${pl(s.runs_ok, "batch", "batches")} landed`}${s.runs_failed ? ` · <span style="color:var(--eg-danger)">${fmtNum(s.runs_failed)} failed</span>` : ""} · ${pl(s.duplicates, "retry", "retries")} ignored · ${fmtNum(s.refused)} refused
+          <br>${c.log ? (c.spool_bytes ? `${fmtBytes(c.spool_bytes)} in the spool` : "spool empty") : waiting ? `${fmtBytes(waiting)} waiting${c.waiting_batches ? ` (${c.waiting_batches} sealed)` : ""}` : "nothing waiting"} · seals at ${fmtBytes(c.flush_bytes)} or ${fmtNum(c.flush_seconds)} s${s.last_post_ms ? " · last post " + fmtAgo(s.last_post_ms) : ""}
           ${s.last_error ? `<br><span style="color:var(--eg-danger)">${esc(s.last_error)}</span>` : ""}</span>
         <span class="a"><button class="btn sm ghost" data-cn-flush="${esc(c.name)}">Flush now</button> <button class="btn sm ghost" data-cn-rotate="${esc(c.name)}">New token</button> <button class="btn sm ghost" data-cn-edit="${esc(c.name)}">Edit</button></span>
       </div>`;
@@ -983,8 +1005,10 @@ function connectorForm(c) {
   box.innerHTML = `<div class="stack">
     <div class="row">
       <label class="field"><span class="lh">Name <span class="note">it is in the URL</span></span><input class="ctrl mono-input" id="cf-name" value="${esc(c.name)}"${isNew ? "" : " disabled"} /></label>
-      <label class="field"><span class="lh">Dataset <span class="note">an Iceberg dataset lands each batch</span></span><select class="ctrl" id="cf-dataset">${ice.length ? (ice.some((x) => x.dataset.name === c.dataset) ? "" : `<option value="" selected>${c.dataset ? `choose a dataset (${esc(c.dataset)} is gone)` : "choose a dataset"}</option>`) + ice.map((x) => `<option${x.dataset.name === c.dataset ? " selected" : ""}>${esc(x.dataset.name)}</option>`).join("") : '<option value="">no Iceberg dataset yet</option>'}</select></label>
+      ${c.log ? `<label class="field"><span class="lh">Log <span class="note">read by <span class="mono">shapeshift shape</span> with <span class="mono">source.log</span></span></span><input class="ctrl mono-input" value="${esc(c.log.path)}" disabled /></label>` : ""}
+      <label class="field${c.log ? " hidden" : ""}"><span class="lh">Dataset <span class="note">an Iceberg dataset lands each batch</span></span><select class="ctrl" id="cf-dataset">${ice.length ? (ice.some((x) => x.dataset.name === c.dataset) ? "" : `<option value="" selected>${c.dataset ? `choose a dataset (${esc(c.dataset)} is gone)` : "choose a dataset"}</option>`) + ice.map((x) => `<option${x.dataset.name === c.dataset ? " selected" : ""}>${esc(x.dataset.name)}</option>`).join("") : '<option value="">no Iceberg dataset yet</option>'}</select></label>
     </div>
+    ${isNew ? `<label class="field"><span class="lh"><input type="checkbox" id="cf-log" /> Seal into a log instead <span class="note">its segments are read by <span class="mono">shapeshift shape</span> with <span class="mono">source.log</span> (a change feed with <span class="mono">changes:</span>, too); no dataset lands them here. Fixed once made.</span></span></label>` : ""}
     <div class="row">
       <label class="field"><span class="lh">Seal at bytes</span><input class="ctrl mono-input" id="cf-bytes" type="number" min="1024" value="${c.flush_bytes}" /></label>
       <label class="field"><span class="lh">or after seconds</span><input class="ctrl mono-input" id="cf-secs" type="number" min="1" value="${c.flush_seconds}" /></label>
@@ -1015,7 +1039,10 @@ async function connectorsAction(ev) {
     connectorForm(cnState.data.connectors.find((c) => c.name === ds.cnEdit));
     return;
   } else if (ds.cnSave !== undefined) {
-    const body = { name: ds.cnSave || $("cf-name").value.trim(), dataset: $("cf-dataset").value, flush_bytes: Number($("cf-bytes").value), flush_seconds: Number($("cf-secs").value) };
+    const made = ds.cnSave && cnState.data.connectors.find((c) => c.name === ds.cnSave);
+    const log = made ? !!made.log : !!($("cf-log") && $("cf-log").checked);
+    const body = { name: ds.cnSave || $("cf-name").value.trim(), dataset: log ? "" : $("cf-dataset").value, flush_bytes: Number($("cf-bytes").value), flush_seconds: Number($("cf-secs").value) };
+    if (log && !made) body.log = true;
     const r = await call("/api/connector/save", body, ds.cnSave ? "Saved." : null);
     if (!r) return;
     $("cn-form").classList.add("hidden");

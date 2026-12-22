@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 use shapeshift_core::{RecordBatch, ShapeError, Sink, SinkSummary};
 
 use super::*;
-use shapeshift_iceberg::RUN_ID_KEY;
+use crate::add_files::add_files_through_catalog;
+use shapeshift_iceberg::{AddFilesOptions, RUN_ID_KEY};
 
 /// How the stand-in treats the next commit.
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +29,8 @@ enum Fault {
     /// Refuse it: 409, nothing applied, the table unchanged.
     Refuse,
     /// Another writer's commit lands on `main` first, and this one is refused (409): the
-    /// race an append rebases past.
+    /// race an append rebases past. On a create, another writer makes the table and commits
+    /// to it first, and this create is refused (409).
     MoveThenRefuse,
     /// Another writer adds a column and commits, and this one is refused: a table the
     /// append's files no longer fit.
@@ -44,6 +46,19 @@ enum Fault {
     Fail500,
     /// Another writer's commit lands on `main` first, then this one gets a 500.
     MoveThen500,
+    /// The table is made again under its name (another `table-uuid`, its history otherwise as
+    /// it was), then this one gets a 500.
+    ReplaceThen500,
+    /// Apply it, then the table is made again under its name (another `table-uuid`, its history
+    /// kept, the snapshot in it), and answer 200: the table committed to is not the one by that
+    /// name once the commit has answered.
+    ApplyThenReplace,
+    /// The same, answering 500: the reload finds the snapshot under a table by the name that
+    /// is not the one committed to.
+    ApplyReplaceThen500,
+    /// The commit sent `n`th to a table (from 0, as [`StandIn::commits`] lists them), whose
+    /// answer was lost, lands now, late, and this one gets a 500 without being applied.
+    LandSentThen500(usize),
     /// Apply it, then drop the connection without answering.
     ApplyThenDrop,
     /// Answer nothing for this long, then apply it: the commit lands after the client
@@ -94,6 +109,9 @@ struct State {
     child_status: Option<u16>,
     /// Table listings hand back the page token they were given, forever.
     repeat_token: bool,
+    /// When set, a table created is given its own column ids, `(first, step)`, as a catalog may
+    /// number a new table's columns (the Java catalog numbers them afresh).
+    renumber: Option<(i64, i64)>,
 }
 
 /// What the stand-in asks of a request's credentials.
@@ -167,6 +185,17 @@ impl StandIn {
             warehouse: warehouse.map(str::to_string),
             auth,
             allow_plain_http: false,
+            locations: Vec::new(),
+        });
+    }
+
+    /// Reach this catalog told that its tables may be only under `places`
+    /// ([`CatalogConnection::locations`]).
+    fn places(&self, places: &[&str]) {
+        self.state.lock().unwrap().client = Some(CatalogConnection {
+            uri: self.uri.clone(),
+            locations: places.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
         });
     }
 
@@ -393,6 +422,23 @@ fn serve(conn: TcpStream, state: &Mutex<State>) {
                     create(state, ns, &body);
                     (500, error("ServiceFailureException", 500))
                 }
+                Some(Fault::MoveThenRefuse) => {
+                    create(state, ns, &body);
+                    let mut st = state.lock().unwrap();
+                    let key = (ns.to_string(), body["name"].as_str().unwrap().to_string());
+                    let meta = st.tables.get_mut(&key).unwrap();
+                    let list = format!(
+                        "{}/metadata/snap-43.avro",
+                        meta["location"].as_str().unwrap()
+                    );
+                    meta["snapshots"] = json!([{ "snapshot-id": 43, "sequence-number": 1,
+                        "timestamp-ms": 1, "manifest-list": list,
+                        "summary": { "operation": "append" }, "schema-id": 0 }]);
+                    meta["last-sequence-number"] = json!(1);
+                    meta["refs"]["main"] = json!({ "snapshot-id": 43, "type": "branch" });
+                    meta["current-snapshot-id"] = json!(43);
+                    (409, error("AlreadyExistsException", 409))
+                }
                 _ => create(state, ns, &body),
             }
         }
@@ -442,6 +488,37 @@ fn serve(conn: TcpStream, state: &Mutex<State>) {
                 Fault::MoveThen500 => {
                     let mut st = state.lock().unwrap();
                     foreign(st.tables.get_mut(&key).unwrap(), 42);
+                    (500, error("ServiceFailureException", 500))
+                }
+                Fault::ReplaceThen500 => {
+                    let mut st = state.lock().unwrap();
+                    st.tables.get_mut(&key).unwrap()["table-uuid"] =
+                        json!(uuid::Uuid::new_v4().to_string());
+                    (500, error("ServiceFailureException", 500))
+                }
+                Fault::ApplyThenReplace | Fault::ApplyReplaceThen500 => {
+                    let (code, answer) = commit(state, &key, &body);
+                    assert_eq!(code, 200, "the commit applies");
+                    let mut st = state.lock().unwrap();
+                    st.tables.get_mut(&key).unwrap()["table-uuid"] =
+                        json!(uuid::Uuid::new_v4().to_string());
+                    match fault {
+                        Fault::ApplyThenReplace => (code, answer),
+                        _ => (500, error("ServiceFailureException", 500)),
+                    }
+                }
+                Fault::LandSentThen500(n) => {
+                    let sent = {
+                        let st = state.lock().unwrap();
+                        st.requests
+                            .iter()
+                            .filter(|(m, p, _)| m == "POST" && p.contains("/tables/"))
+                            .nth(n)
+                            .map(|(_, _, b)| b.clone())
+                            .expect("a commit sent that many")
+                    };
+                    let (code, _) = commit(state, &key, &sent);
+                    assert_eq!(code, 200, "the earlier commit lands");
                     (500, error("ServiceFailureException", 500))
                 }
                 Fault::ApplyThen500 => {
@@ -597,7 +674,30 @@ fn create(state: &Mutex<State>, ns: &str, req: &Value) -> (u16, Value) {
     if st.tables.contains_key(&(ns.to_string(), name.clone())) {
         return (409, error("AlreadyExistsException", 409));
     }
-    let last_col = req["schema"]["fields"]
+    let mut schema = req["schema"].clone();
+    let mut spec = req["partition-spec"].clone();
+    if let Some((first, step)) = st.renumber {
+        let mut ids = HashMap::new();
+        for (i, f) in schema["fields"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let id = first + step * i as i64;
+            ids.insert(f["id"].as_i64().unwrap(), id);
+            f["id"] = json!(id);
+        }
+        if let Some(keys) = schema["identifier-field-ids"].as_array_mut() {
+            for k in keys {
+                *k = json!(ids[&k.as_i64().unwrap()]);
+            }
+        }
+        for f in spec["fields"].as_array_mut().into_iter().flatten() {
+            f["source-id"] = json!(ids[&f["source-id"].as_i64().unwrap()]);
+        }
+    }
+    let last_col = schema["fields"]
         .as_array()
         .unwrap()
         .iter()
@@ -605,12 +705,11 @@ fn create(state: &Mutex<State>, ns: &str, req: &Value) -> (u16, Value) {
         .max()
         .unwrap();
     let location = format!("{}/{}/{name}", st.warehouse, ns.replace('\u{1f}', "/"));
-    let mut spec = req["partition-spec"].clone();
     spec["spec-id"] = json!(0);
     let meta = json!({
         "format-version": 2, "table-uuid": uuid::Uuid::new_v4().to_string(),
         "location": location, "last-sequence-number": 0, "last-updated-ms": 0,
-        "last-column-id": last_col, "current-schema-id": 0, "schemas": [req["schema"]],
+        "last-column-id": last_col, "current-schema-id": 0, "schemas": [schema],
         "default-spec-id": 0, "partition-specs": [spec],
         "last-partition-id": spec["fields"].as_array().unwrap().iter()
             .map(|f| f["field-id"].as_i64().unwrap()).max().unwrap_or(999),
@@ -726,6 +825,15 @@ fn commit(state: &Mutex<State>, key: &(String, String), body: &Value) -> (u16, V
                 let id = u["snapshot-id"].clone();
                 if let Some(list) = next["statistics"].as_array_mut() {
                     list.retain(|e| e["snapshot-id"] != id);
+                }
+            }
+            // Each named property set, the others kept.
+            "set-properties" => {
+                if !next["properties"].is_object() {
+                    next["properties"] = json!({});
+                }
+                for (k, v) in u["updates"].as_object().unwrap() {
+                    next["properties"][k] = v.clone();
                 }
             }
             other => panic!("update {other} not expected"),
@@ -1474,6 +1582,43 @@ fn a_write_without_append_that_another_writer_beat_is_not_rebuilt_onto_their_row
         files(&dir),
         before,
         "none of the second write's files were left"
+    );
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+#[test]
+fn an_overwrite_of_partitions_through_the_catalog_replaces_them_and_is_never_rebuilt() {
+    let wh = tmp("overwrite");
+    let cat = StandIn::start(&wh, &["lake"]);
+    // Ids 0..10: five in `eu` (even), five in `us` (odd).
+    write(&cat, "lake.t", false, 0..10, false, QUICK).unwrap();
+    // Id 100 is in `eu`: the overwrite replaces `eu`'s five rows with it, and keeps `us`.
+    let mut sink = open_with(&cat, "lake.t", true, 100..101, false, None, QUICK).unwrap();
+    sink.overwrite_partitions().unwrap();
+    let summary = sink.finish().unwrap();
+    let o = summary.overwrite.clone().unwrap();
+    assert_eq!((o.partitions, o.records_removed), (1, 5), "{o:?}");
+    let meta = cat.table("lake", "t");
+    assert_eq!(live_rows(&meta), 6);
+    let head = snapshot(&meta, summary.snapshot_id.unwrap());
+    assert_eq!(head["summary"]["operation"], "overwrite", "{head}");
+
+    // Planned against the head it loaded: a commit another writer beats is refused, not
+    // rebuilt onto theirs, and leaves nothing behind.
+    let dir = table_dir(&cat, "lake", "t");
+    let before = files(&dir);
+    let mut sink = open_with(&cat, "lake.t", true, 102..103, false, None, QUICK).unwrap();
+    sink.overwrite_partitions().unwrap();
+    cat.fault_next_commit(Fault::Refuse);
+    let err = sink.finish().unwrap_err();
+    assert!(matches!(err, ShapeError::Conflict(_)), "{err}");
+    let meta = cat.table("lake", "t");
+    assert_eq!(main_snapshot(&meta), summary.snapshot_id);
+    assert_eq!(live_rows(&meta), 6);
+    assert_eq!(
+        files(&dir),
+        before,
+        "none of the refused write's files were left"
     );
     std::fs::remove_dir_all(&wh).ok();
 }
@@ -2374,6 +2519,7 @@ fn credentials_are_not_sent_over_plain_http_to_another_machine_unless_allowed() 
             Some(s) => credentials("id", "secret-value", Some(s.to_string()), "catalog"),
         },
         allow_plain_http: allow,
+        locations: Vec::new(),
     };
     let refusal = |conn: CatalogConnection| match block_on(async move {
         RestCatalog::connect(&conn, QUICK.timeout).await
@@ -2756,4 +2902,1200 @@ fn tombstones_commit_through_the_catalog_and_go_with_the_snapshots_that_named_th
     // And the next late change is still stale after the expiry.
     let s = apply_changes(&cat, "lake.t", &[(2, "us", 4, false)]);
     assert_eq!(s.merge.as_ref().unwrap().changes_stale, 1);
+}
+
+/// The feed a sync step records its position in (`of`), as the Kafka source names it.
+const FEED: &str = "kafka:127.0.0.1:9/pg.public.orders";
+
+/// A sync step's write: `rows` (`(id, region, v, delete?)`) merged on `id` in `v` order, with the
+/// feed's position (`at`) and the sync's state and seed recorded with them, to the catalog's
+/// `table` (`Ok`) or to the table at a URL (`Err`, a rebuild).
+fn sync_step(
+    cat: &StandIn,
+    to: std::result::Result<&str, &str>,
+    rows: &[(i64, &str, i64, bool)],
+    at: i64,
+) -> shapeshift_core::Result<SinkSummary> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("region", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let (region, id) = (["region".to_string()], ["id".to_string()]);
+    let mut sink = match to {
+        Ok(table) => ObjectStoreIcebergSink::open_in_catalog(
+            &cat.conn(),
+            table,
+            schema,
+            Compression::Snappy,
+            true,
+            &region,
+            &id,
+            QUICK,
+        )?,
+        Err(url) => {
+            ObjectStoreIcebergSink::create_merge(url, schema, Compression::Snappy, &region, &id)?
+        }
+    };
+    sink.order_changes_by(&["v".to_string()], 7 * 86_400_000)?;
+    sink.set_source_position("kafka", &json!({ "at": { "0": at }, "of": FEED }))?;
+    let seed = json!({
+        "of": { "system": "7", "database": "shop", "table": "orders" },
+        "after": null, "done": true, "rows": 3,
+    });
+    sink.set_summary(&[
+        ("shapeshift.sync.state".to_string(), "level".to_string()),
+        ("shapeshift.sync.seed".to_string(), seed.to_string()),
+    ])?;
+    sink.write_batch(&change_batch(rows))?;
+    sink.finish()
+}
+
+/// The table `t` in a stand-in whose new tables number their columns 7, 9, 11, with two steps
+/// (a delete among them): the stand-in, its location, and its metadata.
+fn synced_table(name: &str) -> (PathBuf, StandIn, String) {
+    let wh = tmp(name);
+    let cat = StandIn::start(&wh, &["lake"]);
+    cat.state.lock().unwrap().renumber = Some((7, 2));
+    sync_step(
+        &cat,
+        Ok("lake.t"),
+        &[
+            (1, "eu", 1, false),
+            (2, "us", 1, false),
+            (3, "eu", 1, false),
+        ],
+        10,
+    )
+    .unwrap();
+    sync_step(&cat, Ok("lake.t"), &[(2, "us", 2, true)], 11).unwrap();
+    let location = cat.table("lake", "t")["location"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (wh, cat, location)
+}
+
+/// A rebuild of `t` at `<location>/resync/<name>`, made with the table's schema and stepped
+/// level: 1 and 3 again, 4 new, 2 deleted.
+fn rebuilt(cat: &StandIn, location: &str, name: &str) -> String {
+    let rebuild = format!("{location}/resync/{name}");
+    assert!(make_rebuild_like(&rebuild, &cat.table("lake", "t")).unwrap());
+    sync_step(
+        cat,
+        Err(&rebuild),
+        &[
+            (1, "eu", 5, false),
+            (3, "eu", 5, false),
+            (4, "us", 5, false),
+            (2, "us", 6, true),
+        ],
+        20,
+    )
+    .unwrap();
+    rebuild
+}
+
+fn field_ids(meta: &Value) -> Vec<(String, i64)> {
+    let current = &meta["current-schema-id"];
+    let schema = meta["schemas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| &s["schema-id"] == current)
+        .unwrap();
+    schema["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["name"].as_str().unwrap().to_string(),
+                f["id"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn adopt(
+    cat: &StandIn,
+    rebuild: &str,
+) -> shapeshift_core::Result<shapeshift_iceberg::AdoptSummary> {
+    crate::adopt::adopt_in_catalog_with(&cat.conn(), "lake.t", rebuild, &|_, _| Ok(()), QUICK)
+}
+
+fn marker_of(rebuild: &str) -> Option<shapeshift_iceberg::AdoptionMarker> {
+    let at = format!("{rebuild}/metadata/{}", shapeshift_iceberg::ADOPTION_MARKER);
+    read_file(&at, 1 << 16)
+        .unwrap()
+        .map(|b| shapeshift_iceberg::AdoptionMarker::parse(&String::from_utf8(b).unwrap(), &at))
+        .transpose()
+        .unwrap()
+}
+
+/// The table's files under its `metadata/` that no snapshot names: an adoption's taken back
+/// leaves none.
+fn unnamed_tombstone_files(cat: &StandIn) -> Vec<String> {
+    let meta = cat.table("lake", "t");
+    let named = shapeshift_iceberg::tombstone_keys_named(&meta);
+    files(&table_dir(cat, "lake", "t").join("metadata"))
+        .iter()
+        .filter_map(|p| p.file_name()?.to_str().map(str::to_string))
+        .filter(|n| n.starts_with("tombstones-"))
+        .filter(|n| !named.contains(format!("metadata/{n}").as_str()))
+        .collect()
+}
+
+/// A rebuild of a table in a catalog is made with the table's own schema (the catalog numbered
+/// its columns 7, 9, 11), stepped as a table at its URL, and adopted in one snapshot committed
+/// through the catalog: its rows, its tombstones and its position become the table's, and the
+/// table's steps go on from it. One made from the spec instead (its columns 1, 2, 3) is refused
+/// at the adoption, which leaves nothing.
+#[test]
+fn a_rebuild_of_a_catalogs_table_is_adopted_through_the_catalog() {
+    let (wh, cat, location) = synced_table("adopt");
+    let table = cat.table("lake", "t");
+    assert_eq!(
+        field_ids(&table),
+        vec![("id".into(), 7), ("region".into(), 9), ("v".into(), 11)]
+    );
+    let head = main_snapshot(&table).unwrap();
+
+    // Made from the spec, as a fresh table at its URL: other ids, refused, nothing left.
+    let plain = format!("{location}/resync/plain");
+    sync_step(&cat, Err(&plain), &[(1, "eu", 5, false)], 20).unwrap();
+    let e = adopt(&cat, &plain).unwrap_err().to_string();
+    assert!(e.contains("schema is not the table's"), "{e}");
+    assert_eq!(main_snapshot(&cat.table("lake", "t")), Some(head));
+    assert!(marker_of(&plain).is_none(), "its marker is taken back");
+
+    // Made with the table's schema: the same ids, and made only where no table is.
+    let rebuild = rebuilt(&cat, &location, "r1");
+    assert!(!make_rebuild_like(&rebuild, &table).unwrap());
+    let rebuild_meta = crate::table_metadata(&rebuild).unwrap().unwrap();
+    assert_eq!(field_ids(&rebuild_meta), field_ids(&table));
+    assert_ne!(rebuild_meta["table-uuid"], table["table-uuid"]);
+
+    let s = adopt(&cat, &rebuild).unwrap();
+    assert!(!s.finished_earlier, "{s:?}");
+    assert_eq!(s.version, None, "a catalog numbers its own metadata files");
+    assert_eq!(s.tombstones, 1);
+    let meta = cat.table("lake", "t");
+    assert_eq!(main_snapshot(&meta), Some(s.snapshot_id));
+    assert_eq!(
+        snapshot(&meta, s.snapshot_id)["parent-snapshot-id"],
+        head,
+        "one snapshot on the head the adoption loaded"
+    );
+    assert_eq!(
+        table_rows(&meta),
+        rows(&[(1, "eu", 5), (3, "eu", 5), (4, "us", 5)])
+    );
+    // The commit asserted the table and `main`, and named the adopted tombstone file.
+    let body = cat.commits().pop().unwrap();
+    let reqs = body["requirements"].as_array().unwrap();
+    assert!(
+        reqs.iter().any(|r| r["type"] == "assert-table-uuid"),
+        "{body}"
+    );
+    assert!(
+        reqs.iter()
+            .any(|r| r["type"] == "assert-ref-snapshot-id" && r["snapshot-id"] == head),
+        "{body}"
+    );
+    assert!(
+        body["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["action"] == "set-statistics"),
+        "{body}"
+    );
+    let position = shapeshift_iceberg::table_source_position(&meta, "kafka").unwrap();
+    assert_eq!(
+        position.unwrap()["at"]["0"],
+        20,
+        "the rebuild's position is the table's"
+    );
+    // The rebuild's metadata is gone, its record left; run again, it says it finished.
+    assert!(crate::table_metadata(&rebuild).unwrap().is_none());
+    assert!(read_file(
+        &format!("{rebuild}/{}", shapeshift_iceberg::ADOPTED_RECORD),
+        1 << 16
+    )
+    .unwrap()
+    .is_some());
+    let again = adopt(&cat, &rebuild).unwrap();
+    assert!(again.finished_earlier, "{again:?}");
+    assert_eq!(again.snapshot_id, s.snapshot_id);
+
+    // The table's steps go on from it: the tombstone holds (an older change of 2 is stale).
+    let s = sync_step(
+        &cat,
+        Ok("lake.t"),
+        &[(5, "us", 7, false), (2, "us", 3, false)],
+        21,
+    )
+    .unwrap();
+    assert_eq!(s.merge.as_ref().unwrap().changes_stale, 1);
+    assert_eq!(
+        table_rows(&cat.table("lake", "t")),
+        rows(&[(1, "eu", 5), (3, "eu", 5), (4, "us", 5), (5, "us", 7)])
+    );
+    assert!(unnamed_tombstone_files(&cat).is_empty());
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// Another writer's commit to `main` while the adoption runs: the catalog refuses the adoption
+/// (a conflict), and what it put is taken back, its marker too. Run again, it adopts onto the
+/// new head.
+#[test]
+fn an_adoption_the_catalog_refuses_takes_back_what_it_put() {
+    let (wh, cat, location) = synced_table("adopt-refused");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    let before = files(&table_dir(&cat, "lake", "t"));
+    cat.fault_next_commit(Fault::MoveThenRefuse);
+    let e = adopt(&cat, &rebuild).unwrap_err();
+    assert!(matches!(e, ShapeError::Conflict(_)), "{e}");
+    assert!(marker_of(&rebuild).is_none(), "its marker is taken back");
+    // Nothing of the adoption is left in the table's files (the other writer's snapshot reads
+    // the head's).
+    let rebuild_dir = table_dir(&cat, "lake", "t").join("resync");
+    let after: Vec<PathBuf> = files(&table_dir(&cat, "lake", "t"))
+        .into_iter()
+        .filter(|p| !p.starts_with(&rebuild_dir))
+        .collect();
+    let before: Vec<PathBuf> = before
+        .into_iter()
+        .filter(|p| !p.starts_with(&rebuild_dir))
+        .collect();
+    assert_eq!(after, before);
+    let moved = main_snapshot(&cat.table("lake", "t")).unwrap();
+
+    let s = adopt(&cat, &rebuild).unwrap();
+    let meta = cat.table("lake", "t");
+    assert_eq!(snapshot(&meta, s.snapshot_id)["parent-snapshot-id"], moved);
+    assert_eq!(
+        table_rows(&meta),
+        rows(&[(1, "eu", 5), (3, "eu", 5), (4, "us", 5)])
+    );
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// A commit whose answer was lost is settled as every catalog commit's is: landed (the table
+/// holds it), the adoption finishes; not told after every resend, everything is kept, the
+/// marker recording `main` and the table's uuid, and a run again begins it as the same snapshot
+/// onto the same base. One whose table moved on another line meanwhile is begun afresh; one
+/// whose table was made again is refused.
+#[test]
+fn a_lost_answer_to_an_adoption_is_settled_by_the_table_and_a_run_again() {
+    // Applied, then a 500: settled as landed.
+    let (wh, cat, location) = synced_table("adopt-lost");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    cat.fault_next_commit(Fault::ApplyThen500);
+    let s = adopt(&cat, &rebuild).unwrap();
+    assert_eq!(main_snapshot(&cat.table("lake", "t")), Some(s.snapshot_id));
+    assert!(marker_of(&rebuild).is_none());
+    std::fs::remove_dir_all(&wh).ok();
+
+    // Never answered (the first send and both resends): kept, and finished by a run again as
+    // the same snapshot.
+    let (wh, cat, location) = synced_table("adopt-untold");
+    let head = main_snapshot(&cat.table("lake", "t"));
+    let rebuild = rebuilt(&cat, &location, "r1");
+    for _ in 0..3 {
+        cat.fault_next_commit(Fault::Fail500);
+    }
+    let e = adopt(&cat, &rebuild).unwrap_err().to_string();
+    assert!(e.contains("cannot be told"), "{e}");
+    let m = marker_of(&rebuild).unwrap();
+    let base = m.catalog_base.clone().unwrap();
+    assert_eq!(base.main, head);
+    assert_eq!(
+        base.uuid,
+        cat.table("lake", "t")["table-uuid"].as_str().unwrap()
+    );
+    assert_eq!(main_snapshot(&cat.table("lake", "t")), head);
+    let s = adopt(&cat, &rebuild).unwrap();
+    assert_eq!(
+        s.snapshot_id, m.snapshot_id,
+        "begun again as the same snapshot"
+    );
+    assert_eq!(main_snapshot(&cat.table("lake", "t")), Some(m.snapshot_id));
+    // The first attempt's tombstone file is left, said on the log: it is not known to be that
+    // attempt's (a marker's name is never deleted), as in a store.
+    let first = m.tombstones_key.unwrap();
+    assert_eq!(
+        unnamed_tombstone_files(&cat),
+        vec![first.strip_prefix("metadata/").unwrap().to_string()]
+    );
+    std::fs::remove_dir_all(&wh).ok();
+
+    // Never answered, and `main` moved on another line before the run again: that attempt can
+    // never land, and the run again adopts afresh onto the new head.
+    let (wh, cat, location) = synced_table("adopt-afresh");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    for _ in 0..3 {
+        cat.fault_next_commit(Fault::Fail500);
+    }
+    adopt(&cat, &rebuild).unwrap_err();
+    let m = marker_of(&rebuild).unwrap();
+    cat.commit_foreign("lake", "t", 4242);
+    let s = adopt(&cat, &rebuild).unwrap();
+    assert_ne!(s.snapshot_id, m.snapshot_id, "begun afresh");
+    let meta = cat.table("lake", "t");
+    assert_eq!(snapshot(&meta, s.snapshot_id)["parent-snapshot-id"], 4242);
+    assert_eq!(
+        table_rows(&meta),
+        rows(&[(1, "eu", 5), (3, "eu", 5), (4, "us", 5)])
+    );
+    std::fs::remove_dir_all(&wh).ok();
+
+    // Never answered, and the table made again under its name: not told, refused.
+    let (wh, cat, location) = synced_table("adopt-made-again");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    for _ in 0..3 {
+        cat.fault_next_commit(Fault::Fail500);
+    }
+    adopt(&cat, &rebuild).unwrap_err();
+    {
+        let mut st = cat.state.lock().unwrap();
+        let t = st
+            .tables
+            .get_mut(&("lake".to_string(), "t".to_string()))
+            .unwrap();
+        t["table-uuid"] = json!(uuid::Uuid::new_v4().to_string());
+    }
+    let e = adopt(&cat, &rebuild).unwrap_err().to_string();
+    assert!(e.contains("is another now"), "{e}");
+    assert!(
+        marker_of(&rebuild).is_some(),
+        "kept for an operator to read"
+    );
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// The prune of a catalog's table reads the rebuilds under its location: one made with the
+/// table's schema and not yet committed (no snapshot) is read by the start beside it, one
+/// stepped by its commit, and one adopted holds nothing.
+#[test]
+fn the_rebuilds_of_a_catalogs_table_are_read_for_its_prune() {
+    let (wh, cat, location) = synced_table("adopt-prune");
+    let rebuild = format!("{location}/resync/r1");
+    assert!(make_rebuild_like(&rebuild, &cat.table("lake", "t")).unwrap());
+    put_file(&format!("{rebuild}/start.json"), b"{\"at\":3}").unwrap();
+    let read = rebuilds_in_catalog(&cat.conn(), "lake.t", "start.json", 10).unwrap();
+    assert_eq!(
+        read,
+        vec![(
+            rebuild.clone(),
+            RebuildInStore::NotCommitted(Some(b"{\"at\":3}".to_vec()))
+        )]
+    );
+    sync_step(&cat, Err(&rebuild), &[(1, "eu", 5, false)], 20).unwrap();
+    let read = rebuilds_in_catalog(&cat.conn(), "lake.t", "start.json", 10).unwrap();
+    assert!(
+        matches!(&read[..], [(at, RebuildInStore::Table(_))] if *at == rebuild),
+        "{read:?}"
+    );
+    adopt(&cat, &rebuild).unwrap();
+    let read = rebuilds_in_catalog(&cat.conn(), "lake.t", "start.json", 10).unwrap();
+    assert_eq!(read, vec![(rebuild, RebuildInStore::Adopted)]);
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// A rebuild's table is made of the table's current schema, default partition spec and sort
+/// order only (its earlier ones, its properties, its snapshots and its uuid not carried over), at
+/// the rebuild's URL; once, where no table is; and only of a table of format version 2.
+#[test]
+fn a_rebuilds_table_is_made_of_the_tables_current_schema_spec_and_order_only() {
+    let wh = tmp("adopt-like");
+    let rebuild = format!("file://{}/t/resync/r1", wh.display());
+    let field =
+        |id: i64, name: &str| json!({ "id": id, "name": name, "required": false, "type": "long" });
+    let table = json!({
+        "format-version": 2,
+        "table-uuid": "11111111-2222-3333-4444-555555555555",
+        "location": format!("file://{}/t", wh.display()),
+        "last-sequence-number": 9,
+        "last-column-id": 12,
+        "current-schema-id": 1,
+        "schemas": [
+            { "type": "struct", "schema-id": 0, "fields": [field(10, "id")] },
+            { "type": "struct", "schema-id": 1, "fields": [field(10, "id"), field(12, "v")] },
+        ],
+        "default-spec-id": 3,
+        "partition-specs": [
+            { "spec-id": 0, "fields": [] },
+            { "spec-id": 3, "fields": [
+                { "source-id": 12, "field-id": 1004, "name": "v_b", "transform": "bucket[4]" }
+            ] },
+        ],
+        "last-partition-id": 1004,
+        "default-sort-order-id": 2,
+        "sort-orders": [
+            { "order-id": 0, "fields": [] },
+            { "order-id": 2, "fields": [
+                { "source-id": 10, "transform": "identity", "direction": "asc", "null-order": "nulls-first" }
+            ] },
+        ],
+        "properties": { "write.format.default": "parquet", "owner": "someone" },
+        "current-snapshot-id": 77,
+        "snapshots": [{ "snapshot-id": 77 }],
+        "refs": { "main": { "snapshot-id": 77, "type": "branch" } },
+    });
+    assert!(make_rebuild_like(&rebuild, &table).unwrap());
+    let made = table_metadata(&rebuild).unwrap().expect("made");
+    assert_eq!(made["location"], rebuild.as_str());
+    assert_ne!(made["table-uuid"], table["table-uuid"]);
+    assert_eq!(made["schemas"], json!([table["schemas"][1]]));
+    assert_eq!(made["current-schema-id"], 1);
+    assert_eq!(
+        made["partition-specs"],
+        json!([table["partition-specs"][1]])
+    );
+    assert_eq!(made["default-spec-id"], 3);
+    assert_eq!(made["last-partition-id"], 1004);
+    assert_eq!(made["sort-orders"], json!([table["sort-orders"][1]]));
+    assert_eq!(made["default-sort-order-id"], 2);
+    assert_eq!(made["last-column-id"], 12);
+    assert_eq!(made["properties"], json!({}));
+    assert_eq!(made["current-snapshot-id"], -1);
+    assert_eq!(made["snapshots"], json!([]));
+    assert_eq!(made["last-sequence-number"], 0);
+    // Once: a table there (another first step's) is left as it is.
+    assert!(!make_rebuild_like(&rebuild, &table).unwrap());
+    assert_eq!(table_metadata(&rebuild).unwrap().unwrap(), made);
+    // Format version 1 is refused, nothing made.
+    let mut v1 = table.clone();
+    v1["format-version"] = json!(1);
+    let other = format!("file://{}/t/resync/r2", wh.display());
+    let e = make_rebuild_like(&other, &v1).unwrap_err().to_string();
+    assert!(e.contains("format version 1"), "{e}");
+    assert!(table_metadata(&other).unwrap().is_none());
+    // Nor is a table with no `last-column-id` made a rebuild of.
+    let mut unnumbered = table.clone();
+    unnumbered.as_object_mut().unwrap().remove("last-column-id");
+    let e = make_rebuild_like(&other, &unnumbered)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("last-column-id"), "{e}");
+    assert!(table_metadata(&other).unwrap().is_none());
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// A catalog that gives the table's location with a trailing `/` gives the same place: the
+/// rebuild at `<location>/resync/<name>` is adopted, and the location's check of the table's
+/// place (that it has not moved) holds.
+#[test]
+fn a_location_given_with_a_trailing_slash_is_the_same_place() {
+    let (wh, cat, location) = synced_table("adopt-slash");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    {
+        let mut st = cat.state.lock().unwrap();
+        let t = st
+            .tables
+            .iter_mut()
+            .find(|((_, n), _)| n == "t")
+            .map(|(_, t)| t)
+            .unwrap();
+        t["location"] = json!(format!("{location}/"));
+    }
+    let s = adopt(&cat, &rebuild).unwrap();
+    assert!(!s.finished_earlier);
+    assert_eq!(
+        cat.table("lake", "t")["current-snapshot-id"],
+        json!(s.snapshot_id)
+    );
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// A location the catalog gives as a plain path is a directory on this machine, not where the
+/// catalog's own writes put the table: the adoption and the prune refuse it, saying so, and
+/// nothing is written.
+#[test]
+fn a_location_that_is_a_plain_path_is_refused_by_the_adoption_and_the_prune() {
+    let (wh, cat, location) = synced_table("adopt-plain");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    // The stand-in gives a local warehouse's location as a `file:` URL (one slash or three).
+    let path_of = |url: &str| -> String {
+        let p = url.trim_start_matches("file://");
+        p.strip_prefix("file:").unwrap_or(p).to_string()
+    };
+    let plain = path_of(&location);
+    assert!(plain.starts_with('/'), "{location}");
+    {
+        let mut st = cat.state.lock().unwrap();
+        let t = st
+            .tables
+            .iter_mut()
+            .find(|((_, n), _)| n == "t")
+            .map(|(_, t)| t)
+            .unwrap();
+        t["location"] = json!(plain);
+    }
+    let before = cat.commits().len();
+    let e = adopt(&cat, &rebuild).unwrap_err().to_string();
+    assert!(e.contains("a path on this machine"), "{e}");
+    let e = crate::rebuilds_in_catalog(&cat.conn(), "lake.t", "", 10)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("a path on this machine"), "{e}");
+    assert_eq!(cat.commits().len(), before, "nothing committed");
+    let rebuild_dir = PathBuf::from(path_of(&rebuild));
+    assert!(
+        !rebuild_dir.join("metadata/adoption.json").exists(),
+        "no marker made"
+    );
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// A lost answer, and the table loaded again is another by that name (made again: another
+/// `table-uuid`): the commit can never land in it, but the table it was sent to (renamed, or
+/// dropped with its files kept) may hold it. Nothing of the write is deleted, it is not sent
+/// again, and it is no conflict to rebuild past: whether it landed cannot be told.
+#[test]
+fn a_lost_answer_from_a_table_made_again_deletes_nothing_and_sends_nothing_again() {
+    let wh = tmp("replaced");
+    let cat = StandIn::start(&wh, &["lake"]);
+    write(&cat, "lake.t", false, 0..5, false, QUICK).unwrap();
+    let dir = table_dir(&cat, "lake", "t");
+    let before = files(&dir).len();
+    let commits = cat.commits().len();
+    cat.fault_next_commit(Fault::ReplaceThen500);
+    let e = write(&cat, "lake.t", true, 5..10, false, QUICK).unwrap_err();
+    assert!(!matches!(e, ShapeError::Conflict(_)), "{e}");
+    let e = e.to_string();
+    assert!(
+        e.contains("may or may not") && e.contains("another now"),
+        "{e}"
+    );
+    assert_eq!(
+        files(&dir).len() - before,
+        FILES_PER_WRITE,
+        "its files are kept"
+    );
+    assert_eq!(cat.commits().len(), commits + 1, "sent once");
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// The same for an adoption: its commit's answer lost and the table made again meanwhile, its
+/// marker and files are kept, and a run again refuses, as it cannot tell either.
+#[test]
+fn an_adoption_whose_table_was_made_again_as_its_answer_was_lost_keeps_everything() {
+    let (wh, cat, location) = synced_table("adopt-replaced");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    let commits = cat.commits().len();
+    cat.fault_next_commit(Fault::ReplaceThen500);
+    let e = adopt(&cat, &rebuild).unwrap_err().to_string();
+    assert!(e.contains("cannot be told"), "{e}");
+    assert_eq!(cat.commits().len(), commits + 1, "sent once");
+    let m = marker_of(&rebuild).expect("the marker is kept");
+    let tombstones = m.tombstones_key.clone().unwrap();
+    assert!(
+        unnamed_tombstone_files(&cat)
+            .contains(&tombstones.strip_prefix("metadata/").unwrap().to_string()),
+        "its tombstone file is kept"
+    );
+    let e = adopt(&cat, &rebuild).unwrap_err().to_string();
+    assert!(e.contains("is another now"), "{e}");
+    assert!(marker_of(&rebuild).is_some());
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// An adoption whose commit went through, the table then made again under its name before its
+/// clean-up: what the table names is what a clean-up keeps, and the table by that name is not
+/// the one that took the adoption's snapshot (renamed, or dropped with its files kept, that one
+/// names the rebuild's files). The clean-up stops before deleting anything, the marker kept, and
+/// a run again refuses, as the table is another.
+#[test]
+fn an_adoption_whose_table_is_made_again_before_its_clean_up_deletes_nothing() {
+    let (wh, cat, location) = synced_table("adopt-replaced-after");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    let rebuild_dir = table_dir(&cat, "lake", "t").join("resync").join("r1");
+    let before = files(&rebuild_dir);
+    assert!(!before.is_empty());
+    cat.fault_next_commit(Fault::ApplyThenReplace);
+    let s = adopt(&cat, &rebuild).unwrap();
+    let why = s.clean_up_stopped.expect("the clean-up stops");
+    assert!(why.contains("is another now"), "{why}");
+    assert_eq!(s.files_dropped, 0);
+    // Every file the rebuild had is there still (the adoption adds its claim and its marker).
+    let kept = |why: &str| {
+        let now = files(&rebuild_dir);
+        assert!(before.iter().all(|f| now.contains(f)), "{why}");
+    };
+    kept("nothing of the rebuild deleted");
+    assert!(marker_of(&rebuild).is_some(), "the marker is kept");
+    let e = adopt(&cat, &rebuild).unwrap_err().to_string();
+    assert!(e.contains("is another now"), "{e}");
+    kept("nor by a run again");
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// The same with the commit's answer lost: the table by that name, loaded again, shows the
+/// snapshot (its history kept) but is not the one committed to, so whether the commit landed
+/// cannot be told. The marker and every file are kept, and nothing is sent again.
+#[test]
+fn an_adoption_whose_lost_answer_finds_its_snapshot_in_a_table_made_again_keeps_everything() {
+    let (wh, cat, location) = synced_table("adopt-replaced-lost");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    let rebuild_dir = table_dir(&cat, "lake", "t").join("resync").join("r1");
+    let before = files(&rebuild_dir);
+    let commits = cat.commits().len();
+    cat.fault_next_commit(Fault::ApplyReplaceThen500);
+    let e = adopt(&cat, &rebuild).unwrap_err().to_string();
+    assert!(
+        e.contains("cannot be told") && e.contains("is another now"),
+        "{e}"
+    );
+    assert_eq!(cat.commits().len(), commits + 1, "sent once");
+    assert!(marker_of(&rebuild).is_some(), "the marker is kept");
+    let after = files(&rebuild_dir);
+    assert!(
+        before.iter().all(|f| after.contains(f)),
+        "nothing of the rebuild deleted"
+    );
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// A run again sends the same snapshot as the earlier attempt its marker names, and the
+/// catalog settles a lost answer by the snapshot's id: when the earlier attempt's commit lands
+/// late and the run again's answer is lost, the snapshot in the table is the earlier attempt's
+/// (its manifest list, its tombstone file). The run again tells so by the manifest list: the
+/// adoption finished earlier, its record carrying the claim the earlier attempt read under, and
+/// the run again's own tombstone file left, named by no snapshot.
+#[test]
+fn a_run_again_whose_earlier_attempt_lands_late_finishes_as_that_attempt() {
+    let (wh, cat, location) = synced_table("adopt-earlier-late");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    let first = cat.commits().len();
+    for _ in 0..3 {
+        cat.fault_next_commit(Fault::Fail500);
+    }
+    adopt(&cat, &rebuild).unwrap_err();
+    let m = marker_of(&rebuild).expect("kept, its outcome unknown");
+    let sent_list = |body: &Value| {
+        body["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["action"] == "add-snapshot")
+            .map(|u| u["snapshot"]["manifest-list"].clone())
+            .unwrap()
+    };
+    let earlier_list = sent_list(&cat.commits()[first]);
+
+    cat.fault_next_commit(Fault::LandSentThen500(first));
+    let s = adopt(&cat, &rebuild).unwrap();
+    assert_eq!(s.snapshot_id, m.snapshot_id);
+    assert!(
+        s.finished_earlier,
+        "the earlier attempt's commit landed: {s:?}"
+    );
+    let own_list = sent_list(cat.commits().last().unwrap());
+    assert_ne!(
+        own_list, earlier_list,
+        "each attempt names its own manifest list"
+    );
+    let meta = cat.table("lake", "t");
+    assert_eq!(main_snapshot(&meta), Some(m.snapshot_id));
+    assert_eq!(
+        snapshot(&meta, m.snapshot_id)["manifest-list"],
+        earlier_list
+    );
+    // The earlier attempt's tombstone file is the table's; the run again's is left.
+    let earlier_tombstones = m.tombstones_key.clone().unwrap();
+    assert!(shapeshift_iceberg::tombstone_keys_named(&meta).contains(earlier_tombstones.as_str()));
+    let left = unnamed_tombstone_files(&cat);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_ne!(
+        format!("metadata/{}", left[0]),
+        earlier_tombstones,
+        "the one left is the run again's"
+    );
+    // Cleaned up, its record carrying the earlier attempt's claim.
+    assert!(marker_of(&rebuild).is_none());
+    let record: Value = serde_json::from_slice(
+        &read_file(
+            &format!("{rebuild}/{}", shapeshift_iceberg::ADOPTED_RECORD),
+            1 << 16,
+        )
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["claimed"], json!(m.claimed), "{record}");
+    assert_eq!(
+        table_rows(&meta),
+        rows(&[(1, "eu", 5), (3, "eu", 5), (4, "us", 5)])
+    );
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// `SHAPESHIFT_CATALOG_LOCATIONS` names the URLs of directories, each without its trailing `/`;
+/// anything else (a path, a whole store, a climbing segment, a scheme no store has) is refused.
+/// A place holds the same directory and what lies under it, `file:///x` and `file:/x` as one.
+#[test]
+fn the_places_a_catalogs_tables_may_be_are_urls_of_directories() {
+    let read = |v: &str| locations_from_vars(|n| (n == LOCATIONS_ENV).then(|| v.to_string()));
+    assert_eq!(
+        read(" s3://lake/wh/ , file:///tmp/wh,,").unwrap(),
+        vec!["s3://lake/wh".to_string(), "file:///tmp/wh".to_string()]
+    );
+    assert!(locations_from_vars(|_| None).unwrap().is_empty());
+    // Set to nothing, as a variable expanded from an empty one is, it is refused: taken as unset,
+    // it would trust the catalog with every place.
+    for nothing in ["", " ", ",", " , ,"] {
+        let e = read(nothing).unwrap_err().to_string();
+        assert!(e.contains("is set but names no place"), "{nothing:?}: {e}");
+    }
+    for bad in [
+        "/tmp/wh",
+        "lake/wh",
+        "s3://",
+        "file:/",
+        "s3://lake/../other",
+        "https://lake/wh",
+        "s3:///wh",
+        "file:///",
+        "s3://lake/wh/%2e%2e/other",
+        "s3://lake/wh/%2E%2E",
+        "s3://lake/a%2Fb",
+        "file:/tmp/wh/..\\etc",
+        "s3://lake/wh/..%5Cother",
+        "s3://lake/wh?x",
+        "s3://lake//wh",
+        "file://host/tmp/wh",
+    ] {
+        let e = read(bad).unwrap_err().to_string();
+        assert!(
+            e.contains(LOCATIONS_ENV) && e.contains("not the URL of a directory"),
+            "{bad}: {e}"
+        );
+    }
+    assert!(crate::catalog::within("s3://lake/wh", "s3://lake/wh"));
+    assert!(crate::catalog::within("s3://lake/wh", "s3://lake/wh/ns/t/"));
+    assert!(crate::catalog::within(
+        "file:///tmp/wh",
+        "file:/tmp/wh/ns/t"
+    ));
+    assert!(crate::catalog::within(
+        "file:/tmp/wh",
+        "file:///tmp/wh/ns/t"
+    ));
+    assert!(!crate::catalog::within("s3://lake/wh", "s3://lake/wh2/t"));
+    assert!(!crate::catalog::within(
+        "s3://lake/wh",
+        "s3://lake/wh/../other/t"
+    ));
+    assert!(!crate::catalog::within("s3://lake/wh", "s3://other/wh/t"));
+    // Read as the store opens them: a dot segment however it is spelled is resolved first, and
+    // a key the store would refuse, or one with a `\` in a part, is under nothing.
+    let within = crate::catalog::within;
+    assert!(!within("file:///tmp/wh", "file:///tmp/wh/%2e%2e/etc"));
+    assert!(!within("file:/tmp/wh", "file:/tmp/wh/%2E%2E/etc/t"));
+    assert!(!within("file:/tmp/wh", "file:/tmp/wh/..\\etc"));
+    assert!(!within("s3://lake/wh", "s3://lake/wh/%2E%2E/other/t"));
+    assert!(!within("s3://lake/wh", "s3://lake/wh/.%2e/other/t"));
+    assert!(!within("s3://lake/wh", "s3://lake/wh/%2e%2e%2fother"));
+    assert!(!within("s3://lake/wh", "s3://lake/wh/..%5Cother"));
+    assert!(!within("s3://lake/wh", "s3://lake/wh/t\\..\\..\\x"));
+    assert!(!within("s3://lake/wh", "s3://lake/wh//t"));
+    assert!(!within("s3://lake/wh", "s3://lake/wh/t?x"));
+    assert!(!within("s3://lake/wh", "/lake/wh/t"));
+    assert!(within("s3://lake/wh", "s3://lake/wh/a/%2e%2e/t"));
+    assert!(within("s3://lake/wh", "s3a://lake/wh/t"));
+    assert!(within("s3://lake", "s3://lake/wh/t"));
+    // The host of a `file:` URL is no part of the local path the store opens: such a URL is no
+    // place and under none, as a place or a location (`localhost` is no host, as the URL
+    // standard reads it). An Azure container is the user of an `abfss://` URL.
+    assert!(!within("file:///tmp/wh", "file://host/tmp/wh/t"));
+    assert!(!within("file://host/tmp/wh", "file://host/tmp/wh/t"));
+    assert!(within("file:///tmp/wh", "file://localhost/tmp/wh/t"));
+    assert!(within(
+        "abfss://c1@acct.dfs.core.windows.net/wh",
+        "abfss://c1@acct.dfs.core.windows.net/wh/t"
+    ));
+    assert!(!within(
+        "abfss://c1@acct.dfs.core.windows.net/wh",
+        "abfss://c2@acct.dfs.core.windows.net/wh/t"
+    ));
+}
+
+/// Told where its tables may be, a run reaches a catalog's table only there. One whose location
+/// the catalog gives elsewhere is refused as it is loaded: a step, an adoption, the prune's read
+/// of its rebuilds, an expiry and a check stop before anything is read, written, committed or
+/// deleted there. One under a place, however `file:` is spelled, is adopted as before.
+#[test]
+fn a_table_the_catalog_gives_a_location_outside_the_places_named_is_refused() {
+    let (wh, cat, location) = synced_table("places");
+    let rebuild = rebuilt(&cat, &location, "r1");
+    let before = files(&table_dir(&cat, "lake", "t"));
+    let commits = cat.commits().len();
+    cat.places(&["s3://elsewhere/wh", "file:/elsewhere"]);
+    let refused = |e: ShapeError| {
+        let e = e.to_string();
+        assert!(
+            e.contains("under none of the places") && e.contains(LOCATIONS_ENV),
+            "{e}"
+        );
+    };
+    refused(sync_step(&cat, Ok("lake.t"), &[(9, "eu", 9, false)], 30).unwrap_err());
+    refused(adopt(&cat, &rebuild).unwrap_err());
+    refused(rebuilds_in_catalog(&cat.conn(), "lake.t", "start.json", 10).unwrap_err());
+    let expire = shapeshift_iceberg::ExpireOptions {
+        older_than_ms: 0,
+        retain_last: 1,
+        dry_run: false,
+    };
+    refused(crate::expire_in_catalog(&cat.conn(), "lake.t", &expire).unwrap_err());
+    let check = shapeshift_iceberg::CheckOptions {
+        rules: &[],
+        merge_on: &[],
+        since: None,
+        latest: false,
+        event_time: None,
+        now_us: 0,
+    };
+    refused(crate::check_in_catalog(&cat.conn(), "lake.t", &check).unwrap_err());
+    assert_eq!(cat.commits().len(), commits, "nothing committed");
+    assert_eq!(
+        files(&table_dir(&cat, "lake", "t")),
+        before,
+        "nothing written or deleted"
+    );
+    assert!(marker_of(&rebuild).is_none(), "no adoption begun");
+    // A table the catalog makes elsewhere is refused before anything is written to it, and the
+    // error says the catalog holds it now.
+    let e = sync_step(&cat, Ok("lake.u"), &[(9, "eu", 9, false)], 30)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("under none of the places")
+            && e.contains("The catalog made the table there: drop it"),
+        "{e}"
+    );
+    assert_eq!(
+        main_snapshot(&cat.table("lake", "u")),
+        None,
+        "nothing committed"
+    );
+    // When the create's answer is lost (made, answered 500) and the table is loaded, it may be
+    // another writer's: empty, it is to be dropped only if nothing else uses it.
+    cat.state
+        .lock()
+        .unwrap()
+        .create_faults
+        .push_back(Fault::ApplyThen500);
+    let e = sync_step(&cat, Ok("lake.v"), &[(9, "eu", 9, false)], 30)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("under none of the places") && e.contains("if nothing else uses it, drop it"),
+        "{e}"
+    );
+    assert_eq!(
+        main_snapshot(&cat.table("lake", "v")),
+        None,
+        "nothing committed"
+    );
+    // Another writer made it first and wrote to it (the create answered 409): its data is not
+    // this run's, and the refusal does not say to drop it.
+    cat.state
+        .lock()
+        .unwrap()
+        .create_faults
+        .push_back(Fault::MoveThenRefuse);
+    let e = sync_step(&cat, Ok("lake.w"), &[(9, "eu", 9, false)], 30)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("under none of the places")
+            && e.contains("holds data already")
+            && !e.contains("drop it"),
+        "{e}"
+    );
+    assert_eq!(
+        main_snapshot(&cat.table("lake", "w")),
+        Some(43),
+        "the other writer's snapshot is left as it is"
+    );
+
+    // The warehouse, named as `file:///…` where the catalog gives `file:/…`: the same place.
+    cat.places(&["s3://elsewhere/wh", &format!("file://{}", wh.display())]);
+    let s = adopt(&cat, &rebuild).unwrap();
+    assert_eq!(main_snapshot(&cat.table("lake", "t")), Some(s.snapshot_id));
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+/// A Parquet file of `(id, region, v)` rows, as another engine writes one (no field ids).
+fn foreign_parquet(path: &Path, rows: &[(i64, &str, i64)]) -> PathBuf {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("region", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    let mut w =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None)
+            .unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+    path.to_path_buf()
+}
+
+#[test]
+fn files_added_through_the_catalog_set_its_name_mapping_and_are_never_removed() {
+    let wh = tmp("add-files");
+    let cat = StandIn::start(&wh, &["lake"]);
+    merged_three_times(&cat, "lake.a");
+    let want = table_rows(&cat.table("lake", "a"));
+    let dir = table_dir(&cat, "lake", "a");
+    let file = foreign_parquet(&wh.join("in/eu.parquet"), &[(7, "eu", 70), (8, "eu", 80)]);
+    let url = format!("file:{}", file.display());
+    let options = AddFilesOptions::default();
+
+    // Another writer commits first: refused, not rebuilt, and nothing but the commit's own
+    // manifests removed; the file is the user's.
+    let before = files(&dir);
+    let commits = cat.commits().len();
+    cat.fault_next_commit(Fault::MoveThenRefuse);
+    let err = add_files_through_catalog(
+        &cat.conn(),
+        "lake.a",
+        std::slice::from_ref(&url),
+        &options,
+        QUICK,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ShapeError::Conflict(_)), "{err}");
+    assert_eq!(cat.commits().len(), commits + 1, "sent once");
+    assert_eq!(files(&dir), before);
+    assert!(file.exists());
+
+    let s = add_files_through_catalog(
+        &cat.conn(),
+        "lake.a",
+        std::slice::from_ref(&url),
+        &options,
+        QUICK,
+    )
+    .unwrap();
+    assert!(s.committed, "{s:?}");
+    assert_eq!((s.files_added, s.rows, s.files_outside_table), (1, 2, 1));
+    assert_eq!(s.version, None, "the catalog numbers its metadata files");
+    let meta = cat.table("lake", "a");
+    assert_eq!(main_snapshot(&meta), s.snapshot_id);
+    let body = cat.commits().pop().unwrap();
+    let set: Vec<&Value> = body["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|u| u["action"] == "set-properties")
+        .collect();
+    assert_eq!(set.len(), 1, "{body}");
+    assert_eq!(
+        meta["properties"]["schema.name-mapping.default"],
+        set[0]["updates"]["schema.name-mapping.default"]
+    );
+    let mut rows = want.clone();
+    rows.extend([(7, "eu".to_string(), 70), (8, "eu".to_string(), 80)]);
+    rows.sort();
+    // Another writer's commit landed on the refused try: its rows are the table's too.
+    let now = table_rows(&meta);
+    assert!(rows.iter().all(|r| now.contains(r)), "{now:?}");
+
+    // Again: the table holds it. Nothing sent.
+    let commits = cat.commits().len();
+    let err =
+        add_files_through_catalog(&cat.conn(), "lake.a", &[url], &options, QUICK).unwrap_err();
+    assert!(
+        err.to_string().contains("the table already holds it"),
+        "{err}"
+    );
+    // A file in another store, and one under the table's own metadata: refused before any is
+    // read.
+    let own = format!("file:{}/metadata/x.parquet", dir.display());
+    let err = add_files_through_catalog(
+        &cat.conn(),
+        "lake.a",
+        &["s3://elsewhere/x.parquet".to_string(), own],
+        &options,
+        QUICK,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("is in another store than the table"), "{err}");
+    assert!(err.contains("is under the table's `metadata`"), "{err}");
+    assert_eq!(cat.commits().len(), commits);
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+#[test]
+fn files_added_to_a_table_in_a_store_are_read_where_they_are() {
+    let wh = tmp("add-files-store");
+    let dir = wh.join("t");
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["eu"])),
+                Arc::new(Int64Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let mut sink =
+            shapeshift_iceberg::IcebergSink::create(&dir, schema, Compression::Snappy, true, &[])
+                .unwrap();
+        sink.write_batch(&batch).unwrap();
+        sink.finish().unwrap();
+    }
+    let url = format!("file://{}", dir.display());
+    let outside = foreign_parquet(&wh.join("in/a.parquet"), &[(2, "us", 20)]);
+    let inside = foreign_parquet(&dir.join("import/b.parquet"), &[(3, "us", 30)]);
+    let s = add_files_iceberg(
+        &url,
+        &[
+            format!("file://{}", outside.display()),
+            format!("file://{}", inside.display()),
+        ],
+        &AddFilesOptions::default(),
+    )
+    .unwrap();
+    assert!(s.committed, "{s:?}");
+    assert_eq!((s.files_added, s.rows, s.files_outside_table), (2, 2, 1));
+    assert_eq!(s.version, Some(2));
+    let mut got = Vec::new();
+    shapeshift_iceberg::for_each_live_batch_local(&dir, |b| {
+        let id = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        got.extend(id.values().iter().copied());
+        Ok(())
+    })
+    .unwrap();
+    got.sort();
+    assert_eq!(got, vec![1, 2, 3]);
+    // The file under the table is recorded at its key under the table's location.
+    let meta = shapeshift_iceberg::table_metadata_local(&dir)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        meta["snapshots"].as_array().unwrap().len(),
+        2,
+        "one snapshot added"
+    );
+    let entries: Vec<String> = {
+        let key = shapeshift_iceberg::current_manifest_list_key(&meta).unwrap();
+        let list = read_manifest_list(&std::fs::read(dir.join(key)).unwrap()).unwrap();
+        list.iter()
+            .flat_map(|m| {
+                let at = dir.join(&m.path[m.path.find("/metadata/").unwrap() + 1..]);
+                shapeshift_iceberg::read_manifest_entries(&std::fs::read(at).unwrap()).unwrap()
+            })
+            .map(|e| e.file_path)
+            .collect()
+    };
+    assert!(
+        entries.contains(&format!("{url}/import/b.parquet")),
+        "{entries:?}"
+    );
+    assert!(
+        entries.contains(&format!("file://{}", outside.display())),
+        "{entries:?}"
+    );
+
+    // Not a URL of a store: refused.
+    let err = add_files_iceberg(
+        &url,
+        &["relative.parquet".to_string()],
+        &AddFilesOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("is not the URL of a file in a store"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&wh).ok();
+}
+
+#[test]
+fn a_catalog_run_refuses_a_name_mapping_another_writer_changed_since_its_load() {
+    let wh = tmp("add-files-mapping");
+    let cat = StandIn::start(&wh, &["lake"]);
+    merged_three_times(&cat, "lake.m");
+    let file = foreign_parquet(&wh.join("in/eu.parquet"), &[(7, "eu", 70)]);
+    let url = format!("file:{}", file.display());
+    let options = AddFilesOptions::default();
+    let commits = cat.commits().len();
+    // Another writer sets the table's mapping, in a commit that adds no snapshot, after this run
+    // loaded the table.
+    let state = cat.state.clone();
+    crate::add_files::BEFORE_MAPPING_LOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            let mut st = state.lock().unwrap();
+            let meta = st
+                .tables
+                .get_mut(&("lake".to_string(), "m".to_string()))
+                .unwrap();
+            meta["properties"]["schema.name-mapping.default"] =
+                json!(r#"[{"field-id":1,"names":["id","key"]}]"#);
+        }))
+    });
+    let err = add_files_through_catalog(
+        &cat.conn(),
+        "lake.m",
+        std::slice::from_ref(&url),
+        &options,
+        QUICK,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ShapeError::Conflict(_)), "{err}");
+    assert!(
+        err.to_string().contains("changed lake.m's name mapping"),
+        "{err}"
+    );
+    assert_eq!(cat.commits().len(), commits, "nothing sent");
+    assert!(file.exists());
+
+    // Run again: the mapping now there is extended, the other writer's names kept.
+    let s = add_files_through_catalog(
+        &cat.conn(),
+        "lake.m",
+        std::slice::from_ref(&url),
+        &options,
+        QUICK,
+    )
+    .unwrap();
+    assert!(s.committed, "{s:?}");
+    let meta = cat.table("lake", "m");
+    let mapping: Value = serde_json::from_str(
+        meta["properties"]["schema.name-mapping.default"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mapping[0]["names"], json!(["id", "key"]), "{mapping}");
+    std::fs::remove_dir_all(&wh).ok();
 }

@@ -15,9 +15,16 @@ this is the engine (Apache-2.0), running entirely on your own machine.
 > **streaming systems** (Kafka/Redpanda) and **databases** (Postgres) as source *and*
 > sink — plus a local `docker compose` stack to run them on your laptop.
 
+> **Moving a topic to a new cluster?** See [`transition/`](./transition/README.md):
+> `shapeshift transition check` referees the copy (0.6, a build with `--features transition`).
+
 > **Source with updates?** See [`merge/`](./merge/README.md): `--merge-on` upserts a
 > delta into an Iceberg table by key (one row per key, not per version), plus a script
 > that model-checks it against DuckDB.
+
+> **Sizing a machine?** See [`bench/session/`](./bench/session/README.md): the memory and CPU
+> of `shape`, push ingest and a `sync` session, with the partitions, Kafka nodes and chunk size
+> as parameters.
 
 ## The fixtures
 

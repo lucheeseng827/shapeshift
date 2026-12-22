@@ -29,6 +29,7 @@ fn col(name: &str, ty: ColumnType) -> ColumnSpec {
         ty,
         transform: None,
         required: false,
+        default: None,
     }
 }
 

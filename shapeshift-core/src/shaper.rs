@@ -10,8 +10,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BooleanBuilder, Date32Builder, Float64Builder, Int64Builder, StringBuilder,
-    TimestampMicrosecondBuilder, UInt8Builder,
+    BinaryBuilder, BooleanBuilder, Date32Builder, Float32Builder, Float64Builder, Int32Builder,
+    Int64Builder, StringBuilder, TimestampMicrosecondBuilder, UInt8Builder,
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -42,6 +42,8 @@ struct Compiled {
     ty: ColumnType,
     transform: Option<Transform>,
     required: bool,
+    /// The spec's `default`, coerced once to the cell a missing or null value becomes.
+    default: Option<Cell<'static>>,
     /// Under `changes:`, a path that starts with `$` reads the whole record (the
     /// envelope); any other reads the change's row.
     root: bool,
@@ -54,7 +56,7 @@ struct Compiled {
 /// them. Only a value the engine had to synthesize (a transform's output, a number
 /// stringified, a nested value serialized) owns its storage.
 #[derive(Debug, Clone)]
-enum Cell<'a> {
+pub(crate) enum Cell<'a> {
     Null,
     Bool(bool),
     I64(i64),
@@ -62,6 +64,8 @@ enum Cell<'a> {
     Date(i32),
     Ts(i64),
     Str(Cow<'a, str>),
+    /// A `binary` column's bytes, decoded from the value's base64.
+    Bytes(Vec<u8>),
 }
 
 /// The result of coercing one selected value.
@@ -74,6 +78,19 @@ enum Coerced<'a> {
     /// without the hot loop cloning every value on the off-chance it fails. The value is
     /// only materialized where it is actually reported.
     Fail(String, Value),
+}
+
+/// A spec's value (a quality rule's bound, say) as a column of `ty` holds it. `Err`: why it
+/// cannot be one; a null cannot be either.
+pub(crate) fn coerce_value(
+    v: &Value,
+    ty: ColumnType,
+) -> std::result::Result<Cell<'static>, String> {
+    match coerce(v, ty).into_owned() {
+        Coerced::Cell(c) => Ok(c),
+        Coerced::Null => Err("is null".into()),
+        Coerced::Fail(why, _) => Err(why),
+    }
 }
 
 impl Coerced<'_> {
@@ -89,6 +106,7 @@ impl Coerced<'_> {
                 Cell::F64(v) => Cell::F64(v),
                 Cell::Date(v) => Cell::Date(v),
                 Cell::Ts(v) => Cell::Ts(v),
+                Cell::Bytes(v) => Cell::Bytes(v),
             }),
             Coerced::Null => Coerced::Null,
             Coerced::Fail(why, raw) => Coerced::Fail(why, raw),
@@ -104,6 +122,13 @@ enum ColBuilder {
     Str(StringBuilder),
     Date(Date32Builder),
     Ts(TimestampMicrosecondBuilder),
+    Bin(BinaryBuilder),
+    /// `int32`: its cells are `I64`s already checked to fit.
+    Int32(Int32Builder),
+    /// `float32`: its cells are `F64`s already checked to fit, rounded as they are written.
+    Float32(Float32Builder),
+    /// `timestamptz`: a timestamp builder labelled UTC.
+    TsTz(TimestampMicrosecondBuilder),
 }
 
 impl ColBuilder {
@@ -115,6 +140,12 @@ impl ColBuilder {
             ColumnType::String | ColumnType::Json => ColBuilder::Str(StringBuilder::new()),
             ColumnType::Date => ColBuilder::Date(Date32Builder::new()),
             ColumnType::Timestamp => ColBuilder::Ts(TimestampMicrosecondBuilder::new()),
+            ColumnType::Binary => ColBuilder::Bin(BinaryBuilder::new()),
+            ColumnType::Int32 => ColBuilder::Int32(Int32Builder::new()),
+            ColumnType::Float32 => ColBuilder::Float32(Float32Builder::new()),
+            ColumnType::TimestampTz => {
+                ColBuilder::TsTz(TimestampMicrosecondBuilder::new().with_timezone("UTC"))
+            }
         }
     }
 
@@ -132,6 +163,15 @@ impl ColBuilder {
             (ColBuilder::Date(b), _) => b.append_null(),
             (ColBuilder::Ts(b), Cell::Ts(v)) => b.append_value(v),
             (ColBuilder::Ts(b), _) => b.append_null(),
+            (ColBuilder::Bin(b), Cell::Bytes(v)) => b.append_value(&v),
+            (ColBuilder::Bin(b), _) => b.append_null(),
+            // `coerce` let through only values that fit.
+            (ColBuilder::Int32(b), Cell::I64(v)) => b.append_value(v as i32),
+            (ColBuilder::Int32(b), _) => b.append_null(),
+            (ColBuilder::Float32(b), Cell::F64(v)) => b.append_value(v as f32),
+            (ColBuilder::Float32(b), _) => b.append_null(),
+            (ColBuilder::TsTz(b), Cell::Ts(v)) => b.append_value(v),
+            (ColBuilder::TsTz(b), _) => b.append_null(),
         }
     }
 
@@ -143,6 +183,10 @@ impl ColBuilder {
             ColBuilder::Str(b) => Arc::new(b.finish()),
             ColBuilder::Date(b) => Arc::new(b.finish()),
             ColBuilder::Ts(b) => Arc::new(b.finish()),
+            ColBuilder::Bin(b) => Arc::new(b.finish()),
+            ColBuilder::Int32(b) => Arc::new(b.finish()),
+            ColBuilder::Float32(b) => Arc::new(b.finish()),
+            ColBuilder::TsTz(b) => Arc::new(b.finish()),
         }
     }
 }
@@ -160,6 +204,49 @@ pub enum PushOutcome {
     /// A change feed's record that carries no change of its own (a `changes.skip` op,
     /// such as Flink's `-U`). Counted (see [`Shaper::change_report`]).
     Skipped,
+    /// An `explode:` record: what its elements' rows came to.
+    Exploded(Exploded),
+}
+
+/// What one exploded record's rows came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exploded {
+    /// Rows appended to the batch.
+    pub appended: u64,
+    /// Rows dropped, each with its element's index (`None` for a `keep_empty` row) and why.
+    pub rejected: Vec<(Option<usize>, String)>,
+    /// Rows the spec's `where` did not keep, and change-feed rows skipped.
+    pub filtered: u64,
+}
+
+impl Exploded {
+    /// The rejects-sidecar line for this record's rejected rows, `None` when none was: the
+    /// record once, and each rejected row's place in its array (`null` for a `keep_empty` row)
+    /// and why. However many of its elements are rejected, the record is written once. `raw`
+    /// gives the record, and is called only when there is a line: a record none of whose
+    /// elements was rejected is never copied.
+    pub fn reject_line(&self, raw: impl FnOnce() -> Value) -> Option<Value> {
+        let (_, first) = self.rejected.first()?;
+        let error = match self.rejected.len() {
+            1 => first.clone(),
+            n => format!("{n} of its rows were rejected; the first: {first}"),
+        };
+        let elements: Vec<Value> = self
+            .rejected
+            .iter()
+            .map(|(at, why)| serde_json::json!({ "element": at, "error": why }))
+            .collect();
+        Some(serde_json::json!({ "error": error, "raw": raw(), "elements": elements }))
+    }
+
+    fn note(&mut self, o: PushOutcome, at: Option<usize>) {
+        match o {
+            PushOutcome::Appended => self.appended += 1,
+            PushOutcome::Rejected(why) => self.rejected.push((at, why)),
+            PushOutcome::Filtered | PushOutcome::Skipped => self.filtered += 1,
+            PushOutcome::Exploded(_) => {}
+        }
+    }
 }
 
 /// What a run's `changes:` saw: how many changes of each kind it shaped.
@@ -237,6 +324,10 @@ pub struct Shaper {
     /// The spec's `changes:`, when it has one, and the column it adds to each batch.
     changes: Option<Changes>,
     op_builder: Option<OpBuilder>,
+    /// The spec's `quality:` rules, when it has some. `None` costs the hot loop nothing.
+    quality: Option<crate::quality::Quality>,
+    /// The spec's `explode:`, when it has one: each record is pushed once per element.
+    explode: Option<crate::explode::Explode>,
 }
 
 impl Shaper {
@@ -273,18 +364,23 @@ impl Shaper {
         if columns.is_empty() {
             return Err(ShapeError::Schema("no output columns".into()));
         }
+        // Every column enters here, a library caller's too: a default that does not fit its
+        // type is refused before a row is read.
         let compiled: Vec<Compiled> = columns
             .iter()
-            .map(|c| Compiled {
-                name: c.name.clone(),
-                path: c.source_path().to_string(),
-                segs: compile_path(c.source_path()),
-                ty: c.ty,
-                transform: c.transform,
-                required: c.required,
-                root: c.source_path().starts_with('$'),
+            .map(|c| {
+                Ok(Compiled {
+                    name: c.name.clone(),
+                    path: c.source_path().to_string(),
+                    segs: compile_path(c.source_path()),
+                    ty: c.ty,
+                    transform: c.transform,
+                    required: c.required,
+                    default: c.default_cell().map_err(ShapeError::Schema)?,
+                    root: c.source_path().starts_with('$'),
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         // Every column enters here (declared, inferred, or a library caller's), and the
         // drift tracker builds its trie from these paths recursively: bound them all,
         // not only the ones a spec's validation sees.
@@ -348,6 +444,8 @@ impl Shaper {
             drift_conf: (drift.clone(), flatten),
             changes: None,
             op_builder: None,
+            quality: None,
+            explode: None,
         })
     }
 
@@ -402,20 +500,45 @@ impl Shaper {
             let ty = self.columns[i].ty;
             if !matches!(
                 ty,
-                ColumnType::Int64 | ColumnType::Date | ColumnType::Timestamp | ColumnType::String
+                ColumnType::Int64
+                    | ColumnType::Int32
+                    | ColumnType::Date
+                    | ColumnType::Timestamp
+                    | ColumnType::TimestampTz
+                    | ColumnType::String
             ) {
                 return Err(ShapeError::Schema(format!(
-                    "`changes.order_by` column `{c}` is {}: a version is an int64, a date, a \
-                     timestamp or a string",
+                    "`changes.order_by` column `{c}` is {}: a version is an int64, an int32, a \
+                     date, a timestamp, a timestamptz or a string",
                     ty.as_str()
                 )));
             }
             // A delete reads its columns from `key_from`, the row as it was: a version read
             // from there is the live row's own, so every delete would be stale.
-            if spec.key_from.is_some() && mode == ApplyMode::Upsert && !self.columns[i].root {
-                return Err(ShapeError::Schema(key_from_version(c)));
+            if mode == ApplyMode::Upsert && !self.columns[i].root {
+                if spec.preset == Some(crate::changes::ChangesPreset::FlinkCdc) {
+                    return Err(ShapeError::Schema(flink_version(c)));
+                }
+                if spec.key_from.is_some() {
+                    return Err(ShapeError::Schema(key_from_version(c)));
+                }
             }
             order_cols.push(i);
+        }
+        // Each change's key and version come from the change (the checks on each change below
+        // read a missing one as null): a default on either would hide it.
+        for &i in key_cols.iter().chain(&order_cols) {
+            if self.columns[i].default.is_some() {
+                let role = if key_cols.contains(&i) {
+                    "merge key"
+                } else {
+                    "`changes.order_by` column"
+                };
+                return Err(ShapeError::Schema(change_default(
+                    &self.columns[i].name,
+                    role,
+                )));
+            }
         }
         let (name, field, builder) = match mode {
             ApplyMode::Upsert => (
@@ -494,6 +617,11 @@ impl Shaper {
                     // type's lowest instead.
                     let cell = match (p.seed_version(&c.name), c.ty) {
                         (Some(SeedVersion::Int(v)), ColumnType::Int64) => Cell::I64(v),
+                        (Some(SeedVersion::Int(v)), ColumnType::Int32)
+                            if i32::try_from(v).is_ok() =>
+                        {
+                            Cell::I64(v)
+                        }
                         (Some(SeedVersion::Str(s)), ColumnType::String) => {
                             Cell::Str(Cow::Borrowed(s))
                         }
@@ -577,6 +705,35 @@ impl Shaper {
         self.filter.as_ref().map(|f| &f.report)
     }
 
+    /// Check every row this shaper writes against `rules` (a spec's `quality:`); `merge_on`
+    /// is what a `unique` rule with no columns of its own reads.
+    pub fn with_quality(
+        mut self,
+        rules: &[crate::QualityRule],
+        merge_on: &[String],
+    ) -> Result<Self> {
+        if rules.is_empty() {
+            return Ok(self);
+        }
+        // A spec read from a file was checked already; one built in code is checked here.
+        crate::quality::validate(rules, merge_on, self.changes.is_some())?;
+        let columns: Vec<(&str, ColumnType)> = self
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.ty))
+            .collect();
+        let now_us = chrono::Utc::now().timestamp_micros();
+        self.quality = Some(crate::quality::Quality::compile(
+            rules, &columns, merge_on, now_us,
+        )?);
+        Ok(self)
+    }
+
+    /// What the quality rules found so far: `None` without rules.
+    pub fn quality_report(&self) -> Option<crate::QualityReport> {
+        self.quality.as_ref().map(|q| q.report())
+    }
+
     /// Build a shaper directly from a spec plus an inferred column list (empty in
     /// strict mode). Declared columns win over inferred ones of the same name, and the
     /// spec's `drift` block decides what happens to whatever the schema misses.
@@ -592,6 +749,8 @@ impl Shaper {
             Some(expr) => shaper.with_where(expr)?,
             None => shaper,
         };
+        let mut shaper = shaper.with_quality(&spec.quality, &spec.output.merge_on)?;
+        shaper.explode = spec.explode.as_ref().map(crate::explode::Explode::new);
         match &spec.changes {
             Some(c) => {
                 let mode = spec.output.apply.unwrap_or_default();
@@ -627,6 +786,62 @@ impl Shaper {
 
     /// Shape one record into the current batch.
     pub fn push<'a, R: Record<'a>>(&mut self, record: R) -> Result<PushOutcome> {
+        self.push_flushing(record, usize::MAX, |_| Ok(()))
+    }
+
+    /// [`Shaper::push`], handing `flush` each batch [`Shaper::flush`] makes whenever an exploded
+    /// record's rows bring the batch to `rows` before the record is done: a record of many
+    /// elements is written as it is shaped, never held whole. Its outcome counts every element.
+    pub fn push_flushing<'a, R: Record<'a>>(
+        &mut self,
+        record: R,
+        rows: usize,
+        mut flush: impl FnMut(RecordBatch) -> Result<()>,
+    ) -> Result<PushOutcome> {
+        let Some(ex) = self.explode.as_mut() else {
+            return self.push_row(record);
+        };
+        // One row per element of the array, each the record with that element in its place.
+        let segs = ex.segs.clone();
+        let keep_empty = ex.keep_empty;
+        ex.report.records += 1;
+        let els = crate::explode::elements(record, &segs).unwrap_or_default();
+        let mut out = Exploded::default();
+        if els.is_empty() {
+            if let Some(ex) = self.explode.as_mut() {
+                ex.report.empty += 1;
+            }
+            if !keep_empty {
+                return Ok(PushOutcome::Exploded(out));
+            }
+            let row = crate::explode::Overlay::root(record, &segs, None);
+            out.note(self.push_row(row)?, None);
+        }
+        for (i, e) in els.into_iter().enumerate() {
+            let row = crate::explode::Overlay::root(record, &segs, Some(e));
+            out.note(self.push_row(row)?, Some(i));
+            if self.pending >= rows {
+                if let Some(batch) = self.flush()? {
+                    flush(batch)?;
+                }
+            }
+        }
+        if let Some(ex) = self.explode.as_mut() {
+            ex.report.rows += out.appended;
+        }
+        Ok(PushOutcome::Exploded(out))
+    }
+
+    /// What `explode:` has done so far; `None` without one.
+    pub fn explode_report(&self) -> Option<&crate::explode::ExplodeReport> {
+        self.explode.as_ref().map(|e| &e.report)
+    }
+
+    /// Shape one row: a record, or one element's row of an exploded one.
+    fn push_row<'a, R: Record<'a>>(&mut self, record: R) -> Result<PushOutcome> {
+        if let Some(q) = self.quality.as_mut() {
+            q.note_record();
+        }
         // The filter first: a record the run is not about must not reach drift
         // detection, a required column or a strict coercion.
         if let Some(f) = self.filter.as_mut() {
@@ -781,14 +996,17 @@ impl Shaper {
             match coerced {
                 Coerced::Cell(c) => cells.push(c),
                 Coerced::Null => {
-                    if col.required {
+                    if let Some(d) = &col.default {
+                        cells.push(d.clone());
+                    } else if col.required {
                         let reason = format!("required column `{}` is null/missing", col.name);
                         if self.strict {
                             return Err(ShapeError::Record(reason));
                         }
                         return Ok(PushOutcome::Rejected(reason));
+                    } else {
+                        cells.push(Cell::Null);
                     }
-                    cells.push(Cell::Null);
                 }
                 Coerced::Fail(why, raw) => {
                     let reason = format!("column `{}`: {why}", col.name);
@@ -885,6 +1103,16 @@ impl Shaper {
                     return Err(ShapeError::Record(why));
                 }
                 return Ok(PushOutcome::Rejected(why));
+            }
+        }
+
+        // Phase 1c: the quality rules, on the row as it would be written. A delete in `apply:
+        // upsert` writes no row, so it is not checked.
+        if let Some(q) = self.quality.as_mut().filter(|_| !key_only) {
+            match q.check(&cells) {
+                crate::quality::Verdict::Write => q.written(),
+                crate::quality::Verdict::Quarantine(why) => return Ok(PushOutcome::Rejected(why)),
+                crate::quality::Verdict::Error(why) => return Err(ShapeError::Quality(why)),
             }
         }
 
@@ -1008,11 +1236,24 @@ where
     let mut report = RunReport::default();
     for record in source {
         report.rows_in += 1;
-        match shaper.push(&record)? {
+        // An exploded record of many elements is written in row groups as it is shaped.
+        let mut flushed = 0;
+        let outcome = shaper.push_flushing(&record, rg, |batch| {
+            sink.write_batch(&batch)?;
+            flushed += 1;
+            Ok(())
+        })?;
+        report.batches += flushed;
+        match outcome {
             PushOutcome::Appended => report.rows_out += 1,
             PushOutcome::Rejected(_) => report.rows_rejected += 1,
             PushOutcome::Filtered => report.rows_filtered += 1,
             PushOutcome::Skipped => report.rows_skipped += 1,
+            PushOutcome::Exploded(e) => {
+                report.rows_out += e.appended;
+                report.rows_rejected += e.rejected.len() as u64;
+                report.rows_filtered += e.filtered;
+            }
         }
         if shaper.pending() >= rg {
             if let Some(batch) = shaper.flush()? {
@@ -1046,22 +1287,48 @@ pub(crate) fn key_from_version(column: &str) -> String {
     )
 }
 
+/// Why a change feed's merge key or version (`role`) cannot have a `default`: a change takes
+/// both from itself, and one without either is refused, never placed where a default puts it.
+pub(crate) fn change_default(column: &str, role: &str) -> String {
+    format!(
+        "column `{column}` has a default, and it is a {role}: a change feed takes each change's \
+         key and version from the change, and refuses one without them rather than place it \
+         where a default would (a delete would match the row at the default, a change would be \
+         ordered by a constant), so drop the default"
+    )
+}
+
+/// Why a version read from the row cannot order Flink's changelog.
+pub(crate) fn flink_version(column: &str) -> String {
+    format!(
+        "`changes.order_by` column `{column}` is read from the row, but Flink's changelog \
+         carries no version of its own, and a delete (`-D`) carries the row as it was, whose \
+         version is the live row's own, so every delete would be stale: read a version from the \
+         envelope, with a `from` that starts with `$`, such as the record's offset \
+         (`source.kafka.metadata: {{offset: kafka_offset}}` and `from: $.kafka_offset`); or drop \
+         `order_by`, and changes apply in arrival order"
+    )
+}
+
 /// A value a required column accepts, for a row that is never written (a delete's other
 /// columns in `apply: upsert`).
 /// The lowest value a version column of `ty` holds: what a seed row takes in an `order_by`
-/// column its preset has no value for. (`order_by` takes only these four types.) A date or
+/// column its preset has no value for. (`order_by` takes only these six types.) A date or
 /// a timestamp takes 0001-01-01, the first a date library can print, not the type's least.
 fn lowest(ty: ColumnType) -> Cell<'static> {
     const YEAR_ONE_DAYS: i32 = -719_162;
     match ty {
         ColumnType::Int64 => Cell::I64(i64::MIN),
+        ColumnType::Int32 => Cell::I64(i32::MIN.into()),
         ColumnType::Date => Cell::Date(YEAR_ONE_DAYS),
-        ColumnType::Timestamp => Cell::Ts(YEAR_ONE_DAYS as i64 * 86_400_000_000),
+        ColumnType::Timestamp | ColumnType::TimestampTz => {
+            Cell::Ts(YEAR_ONE_DAYS as i64 * 86_400_000_000)
+        }
         _ => Cell::Str(Cow::Borrowed("")),
     }
 }
 
-/// Whether two version cells hold the same value (the four `order_by` types).
+/// Whether two version cells hold the same value (the `order_by` types).
 fn same_version(a: &Cell<'_>, b: &Cell<'_>) -> bool {
     match (a, b) {
         (Cell::I64(x), Cell::I64(y)) | (Cell::Ts(x), Cell::Ts(y)) => x == y,
@@ -1079,6 +1346,10 @@ fn placeholder(ty: ColumnType) -> Cell<'static> {
         ColumnType::String | ColumnType::Json => Cell::Str(Cow::Borrowed("")),
         ColumnType::Date => Cell::Date(0),
         ColumnType::Timestamp => Cell::Ts(0),
+        ColumnType::Binary => Cell::Bytes(Vec::new()),
+        ColumnType::Int32 => Cell::I64(0),
+        ColumnType::Float32 => Cell::F64(0.0),
+        ColumnType::TimestampTz => Cell::Ts(0),
     }
 }
 
@@ -1098,51 +1369,73 @@ fn coerce<'a, R: Record<'a>>(v: R, ty: ColumnType) -> Coerced<'a> {
             Some(b) => Coerced::Cell(Cell::Bool(b)),
             None => fail(format!("expected bool, got {}", k.name())),
         },
-        ColumnType::Int64 => match k {
-            Kind::Int => match v.as_i64() {
-                Some(i) => Coerced::Cell(Cell::I64(i)),
-                None => fail("number out of i64 range".into()),
-            },
-            Kind::Float => match v.as_f64() {
-                // `f as i64` saturates silently on overflow, so bound-check first.
-                // `i64::MIN as f64` is exactly -2^63; its negation is exactly 2^63
-                // (= i64::MAX + 1), the first value that would saturate.
-                Some(f) => {
-                    const MIN: f64 = i64::MIN as f64;
-                    const MAX: f64 = -(i64::MIN as f64);
-                    if f.fract() != 0.0 || !f.is_finite() {
-                        fail(format!("non-integer number {f} for int64"))
-                    } else if (MIN..MAX).contains(&f) {
-                        Coerced::Cell(Cell::I64(f as i64))
-                    } else {
-                        fail(format!("number {f} out of i64 range"))
+        // `int32` reads as `int64` does, then must fit its range.
+        ColumnType::Int64 | ColumnType::Int32 => {
+            let read = match k {
+                Kind::Int => match v.as_i64() {
+                    Some(i) => Ok(i),
+                    None => Err("number out of i64 range".into()),
+                },
+                Kind::Float => match v.as_f64() {
+                    // `f as i64` saturates silently on overflow, so bound-check first.
+                    // `i64::MIN as f64` is exactly -2^63; its negation is exactly 2^63
+                    // (= i64::MAX + 1), the first value that would saturate.
+                    Some(f) => {
+                        const MIN: f64 = i64::MIN as f64;
+                        const MAX: f64 = -(i64::MIN as f64);
+                        if f.fract() != 0.0 || !f.is_finite() {
+                            Err(format!("non-integer number {f} for {ty}"))
+                        } else if (MIN..MAX).contains(&f) {
+                            Ok(f as i64)
+                        } else {
+                            Err(format!("number {f} out of i64 range"))
+                        }
                     }
+                    None => Err("number out of i64 range".into()),
+                },
+                Kind::Str => {
+                    let s = v.as_str().expect("Kind::Str has a string body");
+                    s.parse::<i64>()
+                        .map_err(|_| format!("string {s:?} is not an {ty}"))
                 }
-                None => fail("number out of i64 range".into()),
-            },
-            Kind::Str => {
-                let s = v.as_str().expect("Kind::Str has a string body");
-                match s.parse::<i64>() {
-                    Ok(i) => Coerced::Cell(Cell::I64(i)),
-                    Err(_) => fail(format!("string {s:?} is not an int64")),
+                _ => Err(format!("expected {ty}, got {}", k.name())),
+            };
+            match read {
+                Ok(i) if ty == ColumnType::Int32 && i32::try_from(i).is_err() => {
+                    fail(format!("number {i} out of int32 range"))
                 }
+                Ok(i) => Coerced::Cell(Cell::I64(i)),
+                // A number past i64 is past int32 too: say the range of the column's type.
+                Err(why) if ty == ColumnType::Int32 => {
+                    fail(why.replace("out of i64 range", "out of int32 range"))
+                }
+                Err(why) => fail(why),
             }
-            _ => fail(format!("expected int64, got {}", k.name())),
-        },
-        ColumnType::Float64 => match k {
-            Kind::Int | Kind::Float => match v.as_f64() {
-                Some(f) => Coerced::Cell(Cell::F64(f)),
-                None => fail("number not representable as f64".into()),
-            },
-            Kind::Str => {
-                let s = v.as_str().expect("Kind::Str has a string body");
-                match s.parse::<f64>() {
-                    Ok(f) => Coerced::Cell(Cell::F64(f)),
-                    Err(_) => fail(format!("string {s:?} is not a float64")),
+        }
+        // `float32` reads as `float64` does, then is rounded to the nearest `float`, the value
+        // written: a quality rule judges it, and a rule's bound is rounded the same way. A
+        // finite number that would round to an infinity is past its range.
+        ColumnType::Float64 | ColumnType::Float32 => {
+            let read = match k {
+                Kind::Int | Kind::Float => v
+                    .as_f64()
+                    .ok_or_else(|| "number not representable as f64".to_string()),
+                Kind::Str => {
+                    let s = v.as_str().expect("Kind::Str has a string body");
+                    s.parse::<f64>()
+                        .map_err(|_| format!("string {s:?} is not a {ty}"))
                 }
+                _ => Err(format!("expected {ty}, got {}", k.name())),
+            };
+            match read {
+                Ok(f) if ty == ColumnType::Float32 && f.is_finite() && (f as f32).is_infinite() => {
+                    fail(format!("number {f} out of float32 range"))
+                }
+                Ok(f) if ty == ColumnType::Float32 => Coerced::Cell(Cell::F64(f64::from(f as f32))),
+                Ok(f) => Coerced::Cell(Cell::F64(f)),
+                Err(why) => fail(why),
             }
-            _ => fail(format!("expected float64, got {}", k.name())),
-        },
+        }
         ColumnType::String => match k {
             Kind::Str => Coerced::Cell(Cell::Str(Cow::Borrowed(
                 v.as_str().expect("Kind::Str has a string body"),
@@ -1178,7 +1471,9 @@ fn coerce<'a, R: Record<'a>>(v: R, ty: ColumnType) -> Coerced<'a> {
             },
             _ => fail(format!("expected date, got {}", k.name())),
         },
-        ColumnType::Timestamp => match k {
+        // A `timestamptz` holds the same instant a `timestamp` does: an offset is applied, and
+        // a value with none is read as UTC.
+        ColumnType::Timestamp | ColumnType::TimestampTz => match k {
             Kind::Str => {
                 let s = v.as_str().expect("Kind::Str has a string body");
                 match parse_ts_micros(s) {
@@ -1191,8 +1486,24 @@ fn coerce<'a, R: Record<'a>>(v: R, ty: ColumnType) -> Coerced<'a> {
                 Some(us) => Coerced::Cell(Cell::Ts(us)),
                 None => fail("epoch-ms overflows i64 microseconds".into()),
             },
-            Kind::Float => fail("timestamp number not an integer epoch-ms".into()),
-            _ => fail(format!("expected timestamp, got {}", k.name())),
+            Kind::Float => fail(format!("{ty} number not an integer epoch-ms")),
+            _ => fail(format!("expected {ty}, got {}", k.name())),
+        },
+        // Bytes arrive as base64 (standard alphabet, padded), as Avro `bytes` and Parquet
+        // binary already do. An empty string is zero bytes, not null.
+        ColumnType::Binary => match k {
+            Kind::Str => {
+                use base64::Engine as _;
+                let s = v.as_str().expect("Kind::Str has a string body");
+                match base64::engine::general_purpose::STANDARD.decode(s) {
+                    Ok(b) => Coerced::Cell(Cell::Bytes(b)),
+                    Err(e) => fail(format!("string is not base64 for a binary column: {e}")),
+                }
+            }
+            _ => fail(format!(
+                "expected a base64 string for binary, got {}",
+                k.name()
+            )),
         },
     }
 }

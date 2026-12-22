@@ -1,0 +1,19 @@
+# Debezium's topic of the shop's Postgres `orders`, drained into lake.shapeshift.cdc_orders and
+# applied as a merge: the table keeps each order's current state, deletes included. The same
+# topic Kafka Connect's Iceberg sink reads (connect/iceberg-orders.json).
+dataset: orders
+schema: strict
+source:
+  kafka: { brokers: [kafka:9092], topic: pg.public.orders }
+changes:
+  preset: debezium-postgres
+output:
+  format: iceberg
+  catalog: { uri: http://polaris:8181/api/catalog, warehouse: lake, table: shapeshift.cdc_orders }
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer_id, type: int64 }
+  - { name: amount, type: string }
+  - { name: status, type: string }
+  - { name: updated_at, type: timestamp }

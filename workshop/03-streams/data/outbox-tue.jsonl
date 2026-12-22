@@ -1,0 +1,5 @@
+{"action": "created", "at": "2026-11-03T08:00:00Z", "order": {"id": 4, "customer": "Hedy", "status": "new", "amount": 45.0}}
+{"action": "changed", "at": "2026-11-03T08:10:00Z", "order": {"id": 3, "customer": "Linus", "status": "shipped", "amount": 99.99}}
+{"action": "removed", "at": "2026-11-03T08:20:00Z", "key": {"id": 1}}
+{"action": "removed", "at": "2026-11-03T08:30:00Z"}
+{"action": "refunded", "at": "2026-11-03T08:40:00Z", "order": {"id": 4, "customer": "Hedy", "status": "refunded", "amount": 45.0}}

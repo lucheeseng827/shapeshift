@@ -1,0 +1,16 @@
+# Module 4, step 2's answer: the spec `infer` wrote for orders-messy.jsonl, edited so its rows
+# append to the table modules 2-3 built. Compare it with yours (workshop/work/orders.yaml).
+dataset: orders
+source:
+  format: jsonl
+output:
+  format: iceberg
+  path: tables/orders
+schema: infer             # undeclared columns (currency, items, ...) ride along as inferred
+columns:
+- name: amount
+  type: float64           # the table says double: "45.00" coerces to 45.0, "n/a" becomes null
+  required: false
+- name: customer.vip
+  type: bool              # the table has it since day 2; these rows lack it, so it is null
+  required: false

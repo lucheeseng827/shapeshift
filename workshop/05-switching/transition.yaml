@@ -1,0 +1,11 @@
+# Referee `clicks`, copied by MirrorMaker 2 from the old cluster (kafka:9092) to the new one
+# (kafka-new:9092), where it is `old.clicks`. MirrorMaker 2 keeps each record's timestamp, and
+# writes the group `dash`'s translated offsets on the new side.
+transition:
+  old: { brokers: [kafka:9092] }
+  new: { brokers: [kafka-new:9092], prefix: old. }
+  topics: [clicks]
+  groups: [dash]
+  timestamps: true
+  sample: { records: all }
+  fence_wait: 2s

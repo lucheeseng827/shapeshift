@@ -16,3 +16,15 @@ tracing = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 chrono = { workspace = true }
+# `quality:`'s `matches`: the small regex engine (linear time, no lazy DFA, no Unicode
+# tables), so the lean binary stays lean. `regex` would match 12-28x faster on short fields
+# and add 0.64 MiB to the lean binary (measured 29 Nov 2026).
+regex-lite = "0.1"
+# A `binary` column's values arrive as base64.
+base64 = { workspace = true }
+
+# `metrics::process_usage`: the process's own CPU time and peak memory (`getrusage`), for a
+# run's `--metrics-file` and the console's `/metrics`. Already in the tree through the Arrow
+# and Tokio crates.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

@@ -10,10 +10,1186 @@ Nicholas Lu Chee Seng and the shapeshift contributors. Licensed under Apache-2.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+### Added
+
+- **`sync verify` reports a checksum another tool can check** (`checksum` in `--summary-json`):
+  each side's row count and the sum of its rows' digests, under a written spec that a database
+  can compute in its own SQL (60 bits of MD5 over one canonical text per row;
+  `shapeshift-iceberg/src/row_digest`). The hash verify compares rows by is this build's own and
+  is as it was, as is every other field. `checksum.columns` says how each column was compared,
+  which another tool must match for its number to mean the same. It is of the first read of each
+  side, so where `moved` is over 0 the two can differ and `ok` be true. A column of a type with no
+  digest (a list, a struct, binary) gives `checksum.refused`, a reason, in place of the numbers.
+
+- **A Kafka topic as a source** (`source.kafka`, `shape --from kafka://host:port/topic`). A bounded
+  drain: each run reads every partition from the offsets the table recorded up to where it ended
+  when the run began (or less, by `--max-records` and `--max-wait`), and commits the rows and the
+  offsets it reached as one snapshot (`shapeshift.source.kafka`). No consumer group holds the
+  offsets: run it in a loop or on a schedule for a continuous feed. What is read is what a
+  `read_committed` consumer reads. A record's value is the row: a JSON object, or (the entries
+  below) a registered Avro, JSON Schema or Protobuf record, or the record as it is. Debezium and
+  Flink CDC topics combine with the `changes:` presets. TLS, and SASL `plain`, `scram-sha-256` and
+  `scram-sha-512`, with the password from the environment. Each run reports where the topic stands:
+  each partition's end, the records waiting past the run, the age of the oldest of them, and the
+  headroom left before the topic's retention lets go of them (a `feed:` line, `--summary-json`'s
+  `sync`, `--metrics-file`, the console's `/metrics`). The client is shapeshift's own, in pure Rust
+  (`shapeshift-kafka`); behind the CLI's `kafka` feature, so the default binary links no network
+  client. Checked against Apache Kafka 3.9.2 and 4.4.0 (KRaft) by hand, TLS and all three mechanisms
+  included. Reference: SPEC §2.9.
+
+- **Parquet that already exists, added to a table in place** (`shapeshift add-files TABLE
+  FILE...`, `--from-list`). One `append` snapshot lists the files; no row is rewritten and no
+  file is copied, moved or deleted.
+  - **Checked first.** Every file is checked against the table before any is added: flat, each
+    column one of the table's fields (by field id, or by name), of its field's type by both its
+    Parquet type and the Arrow type it reads as (or one Iceberg promotes to it), every required
+    field present in a required column. For a partitioned table, every row must be in one
+    partition, read from the columns it partitions by. One the table could not read refuses the
+    run, every problem named, and nothing is committed.
+  - **Described from its footer:** rows, size, value counts, and null counts where the footer
+    gives them (an optional column's where every row group gives one). Bounds are recorded
+    where they are bounds Iceberg can use: none where a float bound is NaN; zeros in Iceberg's
+    order; a string's or a boolean's only under the type-defined column order and not from the
+    deprecated statistics fields.
+  - **The name mapping.** The run writes the table's name mapping, or adds each current field's
+    name to it, so files with no field ids are read by their columns' names. A mapping that gives
+    one name to two fields is refused.
+  - **Whose files they are.** A file under the table's location becomes the table's; one
+    elsewhere is read where it is and never deleted.
+  - **The commit** is guarded: a refused one removes only the manifests it wrote. `--run-id`
+    makes a retry report the commit that landed, and `--dry-run` checks and commits nothing.
+  - **Where it runs.** On an object-store URL and through a REST catalog (`--catalog`, the name
+    mapping set as a table property) too, the files then in the table's own store; a catalog's
+    commit is not rebuilt onto a newer head. A catalog run that writes or extends the name
+    mapping refuses (exit 75; run it again) if another writer changed the mapping since its load.
+  - Checked against tables Iceberg's own reader reads, by hand (`examples/add_files/verify_spark.py`;
+    not in CI).
+    Reference: SPEC §7f.
+
+- **A topic's Protobuf records, typed by their schemas.** `source.kafka.format: protobuf` reads
+  what a registry-aware Protobuf serializer writes: the schema's id, the message indexes that
+  say which message of the `.proto` file the value is (counting the messages the text declares,
+  as Confluent's Java serializer and deserializer do: a `map<K, V>` field's entry only where the
+  text writes it out), then the message. The files a schema imports are read from the registry
+  by the subject and version its `references` name, each once a run (two that give one name
+  different files are refused); Google's well-known types, Confluent's own and four of Google's
+  common types (`google/type`: `date`, `timeofday`, `latlng`, `money`) need none, and a file
+  that only re-exports another (`import public`) is read as that file. A schema's files declare
+  at most 65,536 messages and enums and 1,048,576 fields in all. proto2 and proto3 are read (an
+  `edition` file, a `group` and an `import` listed twice are refused). The message is an object
+  of its fields by their names (the columns it declares in the file's order): an absent field is
+  proto3's default, or null where it has presence; an enum its value's name; a proto2 file's
+  `string` that is not UTF-8 with U+FFFD for what is no character (a proto3 file's fails the
+  run); `bytes` base64; a `Timestamp` RFC 3339 and a `Duration` `"1.500s"` (one with no such
+  form, outside the years 1 to 9999 or of two signs, is its `seconds` and `nanos`, which
+  `schema` treats as any value that does not fit its column); a wrapper its value;
+  a `Struct` an object. The columns take their types from the messages the sampled records were,
+  each message of a file its own version: every integer `int64`, `float` and `double` `float64`,
+  `bytes` `binary`, a `Timestamp` `timestamptz`. A Protobuf key is decoded with `registry.keys`
+  too. A record decodes to at most `registry.values_per_byte` values (64 unless it says, up to
+  4,096) and 16 times as many bytes of text for each byte of it (at 64, 65,536 values and 1 MiB
+  whatever its length), as a topic's Avro record does (also new in this release), and the
+  refusal names the setting: messages of a wide type, a field or two of each written, can want
+  it raised. Checked against records Confluent's Python serializer framed, read as Google's own
+  parser reads the same bytes
+  (`shapeshift-source-kafka/tests/fixtures/registry/write_protobuf.py`). Reference: SPEC §2.9.
+
+- **A schema registry that fails for now is asked again.** A read it may answer on another try
+  (a name lookup or a connection that failed, one that broke off, or a 429, 500, 502, 503 or
+  504) is asked twice more, after half a second and a second and a half (each wait logged as a
+  warning), before the run fails with the last answer. One schema's reads, with the files it
+  imports, are asked again four times in all, and take 2 minutes at most: a read is cut short at
+  what is left of them, and then the run fails. Reference: SPEC §2.9.
+
+- **One side of a spec, opened alone** (`shapeshift-transition`, `run::with_side`): the
+  named side (old or new) with its topic prefix, the other not opened. For a tool that reads one
+  cluster, such as one that checks a new cluster after the old one is gone.
+
+- **`sample.records: none`** (`shapeshift transition check`): a run that compares no record,
+  for when the records are checked elsewhere. It reads the ends, the fence, groups, schemas and
+  settings, and no range: not even each partition's first and last, which `records: 0` still
+  reads. Having compared nothing, it is never `proven`: at most `fenced`, with "no record
+  compared by this run" in its report and `records_not_compared: true` in `--summary-json`.
+
+- **A rebuild's start is held before its first commit.** A rebuild's first step over a log
+  (`sync --into`) writes where it starts, the log's head as its source opens, to `log-start.json`
+  beside it before it reads anything, and the table's prune keeps from there until that step
+  commits its position. Before, a prune during a long first step (its first seed chunk) could
+  delete what the rebuild started at, and it was made again. The step's note that a `retain`
+  under an hour could prune it is gone. The rebuild's next step removes the file, and so does
+  `sync adopt` once the rebuild is the table's. SPEC §5c.
+
+- **A signed post's id is remembered as long as a copy of it could be taken.** Past the 4,096
+  ids a connector remembers, a signed post's id is kept for ten minutes whatever the count (its
+  timestamp is good five minutes either side of the clock), up to 262,144 ids: a copy of a busy
+  connector's signed post, sent again within its time, is acknowledged and not added.
+
+- **A post journal is kept before the posts a shortened spool lost are forgotten.** The journal
+  as it was is copied beside it (`posts.jsonl.<ms>.bak`, synced) first, and the loss is said as
+  an error, not a warning: should the spool come back whole (a volume mounted late), the copy
+  can be put back. A copy that cannot be written stops the recovery, and the connector takes no
+  post.
+
+- **Debezium Server posts straight to a connector.** A connector may be given a signing secret
+  (`POST /api/connector/webhook`, shown once; `off` takes it away): a post with no token is
+  then taken when it is signed as Standard Webhooks sign one (`webhook-id`,
+  `webhook-timestamp` within five minutes, `webhook-signature`: the HMAC-SHA256 of
+  `<id>.<timestamp>.<body>`), which is what Debezium Server's HTTP sink sends with
+  `authentication.type=standard-webhooks`. A signed post is named by its `webhook-id` for its
+  retries. `connectors.json`, which keeps the secret, is written owner-only. Checked end to end
+  with Debezium Server 3.7 reading a Postgres table into a connector with a log, killed and
+  started again between rounds (`examples/changes/log/verify_debezium.py`). SPEC §2.10,
+  shapeshift-serve's README.
+
+- **A second stream is refused on a log another stream prunes.** A stream with
+  `source.log.retain` is refused beside another stream on the same log, at plan, at apply and
+  through the API, as a prune follows the one table that reads its log; two streams that keep
+  every segment may share one. Readers the check cannot see (another table, a link to the same
+  directory) are not refused.
+
+- **`sync.verify.settle` checked when a stream is saved through the API** (`position`, `none` or
+  a duration), as a manifest's is, not first at the verify's run. A loss met during schema
+  inference on a resumed run is a conflict to run again when the table's position moved, as one
+  met in the run's own pass is.
+
+- **A retried post is taken once across a console restart.** A connector's post journal
+  (`spool/<connector>/posts.jsonl`) gets each post's id (`Idempotency-Key`, `ce-id` or
+  `x-dagron-event-id`, with its body) before its records, with where they go in the spool: a post
+  retried after the console restarts is acknowledged and not added (the last 4096 per connector,
+  as before within one process). A post the console was writing when it stopped, never
+  acknowledged, is cut back whole when it starts, so the producer's retry lands it once, named or
+  not; before, its whole lines stayed and landed twice. For a connector with a log as for one
+  with a dataset. A spool cut short outside the console, so that it no longer holds posts it
+  acknowledged, has those posts forgotten when it starts, so their retries are taken. SPEC
+  §2.10, shapeshift-serve's README.
+
+- **A translated range compared from a known anchor** (`shapeshift-transition`,
+  `check::compare_from_anchor`). The walk a run does over a range of a copy that doesn't keep
+  offsets (repeats, losses, differences and foreign records one by one, past a repeat longer
+  than it looks ahead), for an embedder that already knows where the range starts on the new
+  side. `Compared::next_new` says where the walk ended there.
+
+- **MirrorMaker 2's offset syncs, read** (`shapeshift-transition`, `offsetsync`). A reader of
+  the `mm2-offset-syncs.<alias>.internal` topic, through any `Log`: for one old-side topic, the
+  old-side offsets MirrorMaker 2 recorded with the new-side offset the same record landed at.
+  A sync is exact for the offset it names, and nothing between two syncs is guessed. A topic
+  holding anything else fails the read, naming where.
+
+- **A log of sealed segments, and `source.log`** (`--features log`). A console connector made
+  with `log: true` seals its spool into a segment of a log instead of a batch: one file of
+  records, named by their sequence numbers, renamed in whole and never changed. `shapeshift
+  shape` reads the log with `source.log` from the position its table records, as a change feed
+  (`changes:`) or appended, each record once, and prunes the segments the table has passed
+  (`retain`). A record missing between the position and the log's end fails the run. So a
+  pushed feed (an outbox's poster, a trigger's table read out) can land as the table's current
+  state; a post cut off mid-line by a crash is cut back when the console starts, and a spool
+  with a line that is not a JSON object is never sealed. SPEC §2.10.
+
+- **A log in an object store: the shared log** (`--features log,object_store`).
+  `source.log.path` can be an `s3://`, `gs://`, `az://` or `file://` URL, and a console
+  connector made with `log: true` and `log_url` seals into that prefix, under one the console
+  was started with (`serve --log-urls`; none given, none). So the machine that takes the posts
+  and the one that applies them need not be the same. A log has one writer, which claims it
+  once, on a store shown to refuse a second conditional create; each seal checks the claim just
+  before its put, so nothing posted after it was removed is put. Segments and `log.json` are put
+  once with a conditional create, never replaced. A run reads segments in ranged reads and checks
+  the log's id at its start and end, and a prune deletes passed segments there as on a disk. A
+  seal puts a staged copy of the spool with no lock held, posts going on meanwhile; one cut
+  short is finished within a tick of the console starting, posts or none, and never put twice.
+  A post never makes a request to the store: the flusher lists the log on a thread of its own.
+  SPEC §2.10, shapeshift-serve's README.
+
+- **A run reads the log it pinned, its listing included.** On a disk the log's directory is
+  held open and its segments listed through it, so a directory swapped in at the path, even one
+  swapped back before the run checks, is never listed or taken for the log's head (`sync
+  verify`'s mark and a rebuild's start included). A segment is a regular file: a directory or a
+  link named as one is refused, and the log is not read until it is put back as a file (restore
+  a log's segments as files, not links). In an object store, the log's id is read again after each
+  listing. A table's prune keeps what a rebuild beside it (under its `resync/`, at
+  any depth) has yet to read, and says so (`source.pruned.held`); a rebuild over a log is made beside
+  the others, never inside one, and one that cannot be read stops the prune, said as
+  `source.pruned.held.error`. `sync adopt` refuses a rebuild over a log that no longer holds
+  every record from the rebuild's position on, or whose log was made again. A rebuild's first step over a log notes that
+  the capture must have posted past the hole and the connector flushed. A log that no longer
+  holds what a table has yet to read (records missing, its start pruned first, a position past
+  its end) fails the run as `position_lost`, as a topic's retention does; met while the table's
+  own position moved (another run of it committed and pruned), it is a conflict to run again.
+  SPEC §2.10, §5c.
+
+- **`shapeshift sync` follows a log** (`--features log,postgres`). A spec with `sync:` can
+  follow `source.log` (on a disk or in an object store) as it follows `source.kafka`: a seed
+  read in chunks while the table changes, then the changes a capture posted to a console
+  connector, applied from the log. `sync status` reads the table's position in the log. A
+  rebuild (`sync --into`) starts at the log's head, as a topic's starts at its end, and prunes
+  nothing of the log. `sync verify` settles against a log by a duration
+  longer than the connector's `flush_seconds` (a change past the capture's slot may still be in
+  its spool), and refuses to settle by position. SPEC §5c.
+
+- **A Postgres table of changes, read to its settled horizon** (`source.postgres.horizon: true`,
+  Postgres 13 or later). A table a trigger or the application's outbox fills with one row per
+  change (`seq` the change's version, `txid xid8 default pg_current_xact_id()` its
+  transaction) is read only below the oldest transaction still running, so a transaction that
+  commits late is read when it does, never skipped as it is under a plain cursor. Rows come in
+  transaction order and then by key; a bounded run goes on from where it stopped. Each run
+  logs the horizon and how many changes wait past it, and warns when it reads nothing while
+  changes wait (held back by a transaction still open that has written, or a prepared one),
+  with the query that finds it. A position past the server's horizon (a database restored
+  from a dump, or moved to a new server) is refused. `xid8` columns are read as numbers; an
+  `xid8` cursor is refused without `horizon`, as a plain cursor on it skips a late commit.
+  Recipes (the trigger, the outbox, the spec) and an end-to-end check against DuckDB:
+  `examples/changes/table/`. SPEC §2.8.
+
+- **`shapeshift transition`, a referee for a topic copied to a new cluster** (a basic version,
+  for 0.7). `transition check --spec transition.yaml` reads both sides, two Kafka clusters (TLS,
+  SASL PLAIN or SCRAM) or two directories of topic dumps, compares a sample of their records,
+  their consumer groups' positions, topic settings and schemas, and rules `copying`, `level`,
+  `fenced`, `proven` or `diverged`. A side's schema registry is read over HTTP (`registry:`,
+  the API Confluent's Schema Registry, Karapace, Redpanda and Apicurio serve; basic auth or a
+  bearer token from the environment, over HTTPS): every schema id the compared records carry
+  must name the same schema on both sides, and each topic's `-key` and `-value` subjects the
+  same versions. It
+  changes nothing on either side; its journal makes it resumable, and shows a change against the
+  head a run printed (`transition journal verify`). `--require level|proven` sets the
+  exit status; `--summary-json` and `--metrics-file` as for the other commands. A build with
+  `--features transition` (its own feature: `kafka` no longer brings it); the lean release and
+  image are unchanged. Reference: `shapeshift-transition/README.md`; an example:
+  `examples/transition/`.
+
+- **lz4 and zstd Kafka topics.** The Kafka source and `transition check` read lz4 (LZ4's frame
+  format, as Kafka writes it) and zstd batches, as they read gzip and snappy: in pure Rust
+  (`lz4_flex`, `ruzstd`), no C codec, each batch inflated to 256 MiB at most. A zstd frame whose
+  header asks for a window past 128 MiB (the most any zstd level writes) is refused before it
+  inflates. They were refused by name. Checked against topics Kafka's own producer compressed,
+  on Kafka 3.9.2 and 4.4.0. Reference: SPEC §2.9.
+
+- **Quality rules (`quality:`).** Rules a run checks on every row it writes, as the rows
+  stream: `not_null`, `unique` (by default on `output.merge_on`), `range`, `accepted_values`,
+  `matches` (a regular expression) and `max_lateness` (an event time against the run's start).
+  Each is `warn` (the default), `quarantine` (the row goes to the rejects sidecar with the rule)
+  or `error` (the run fails, committing nothing). Each rule's checked and failed rows, first
+  failure and examples go to `<output>.quality.json` and `--summary-json`'s `quality`, the
+  console shows them, and an Iceberg write records the counts in its snapshot
+  (`shapeshift.quality.*`). SPEC §7a.
+- **Where a Kafka record was, as columns, and arrival as a version.** `source.kafka.metadata`
+  adds each record's partition, offset, key and timestamp as fields, for columns to read
+  (`from: $.kafka_offset`). A feed that carries no version of its own (Flink's
+  `debezium-json`) can be ordered by the offset (`changes.order_by`), and `preset: flink-cdc`
+  now takes such a version from the envelope. A table ordered by the offset refuses a topic
+  whose partitions are not the ones it recorded, since a key may have moved.
+
+- **`shapeshift check`: quality rules on a table another engine writes.** A spec's `quality:`
+  rules, run against an Iceberg table Spark, Flink or PyIceberg writes: only the columns the rules
+  name, only from the data files the snapshots since `--since` added, with the rows a position
+  delete removed skipped. A compaction since then that rewrote only older rows is not read
+  again. A column a file holds no id of reads, in Iceberg's order, as its identity partition
+  value, the column the table's name mapping names, or its initial default. It reports each rule as `shape` does, each first failure by its data file and position,
+  the table's freshness (the newest event time read) and what each snapshot added, and exits 1
+  when a `quarantine` or `error` rule broke (2 when it could not run). The table is a directory,
+  its current `.metadata.json` (a catalog's table, with no version hint), an object-store URL or
+  a REST catalog's table; `--summary-json` and `--metrics-file` (`shapeshift_check_last_*`,
+  labelled by the table, and three alert rules in `docs/monitoring/`). Read-only. Checked
+  against PyIceberg's tables in CI and Spark's by hand (`examples/check/`). Reference: SPEC §7b.
+
+- **A merge's key map spills to disk.** Past `SHAPESHIFT_MERGE_MEMORY` (1 GiB of keys by default),
+  a merge writes its keys to partition files and still scans the table once, through a Bloom
+  filter of the write's keys, then judges a partition at a time, as an in-memory merge does: same
+  deletes, same tombstones, same report (tested so). A merge of 2,000,000 changes peaked at 105 MiB instead
+  of 239 MiB with a 64 MiB budget, in the same time. `SHAPESHIFT_SPILL_DIR` says where (the
+  spill is readable by its owner alone); the summary's `merge.key_map_spilled_bytes` says how
+  much. Reference: BENCHMARKS §7, CONFIG.
+
+- **A merge reads one large file with every reader.** A data file of 16 MiB or more is read a row
+  group per reader, so a table compacted into one large file no longer merges at one reader's
+  pace: 100,000 changes into a 10,000,000-row, one-file table took 0.37 s instead of 1.05 s on 4
+  cores. Reference: BENCHMARKS §7.
+
+- **`shapeshift sync`: seed and follow a database table.** A `sync:` block seeds a table from
+  Postgres in chunks by its primary key (any type: composite, text in its collation, uuid), while
+  the dataset's `source.kafka` follows the changes Debezium writes. `shapeshift sync --spec` is
+  one bounded step of both, committed in one snapshot with both positions and the state
+  (`seeding`, `catching-up`, `level`); `sync status` prints what the table records. A seed row
+  goes in as a Debezium snapshot read (`op: r`), so a change to its key wins in either order of
+  arrival. A seed is kept to its table (schema-qualified, of its database and server), not the
+  host or role that reaches it, so a failover or a rotated role reads on. Checked against a real
+  Postgres and Kafka 3.9.2 and 4.4.0. Not yet: a MySQL seed, the
+  replica check, `--replay-from`. Reference: SPEC §5c.
+
+- **`shapeshift plan`: what a changed spec would do to the live table.** It reads the table's
+  metadata alone. Its verdict is `create`, `unchanged`, `evolving` (a new optional column),
+  `replace` or `breaking`. A breaking change exits 1: a dropped or retyped column, another
+  partitioning, a merge key the table lacks, another change order, an unordered feed onto
+  remembered deletes, or another source's table. Each breaking finding says what would work
+  instead. `--table` plans against another location, and `--summary-json` is available.
+  Reference: SPEC §7c.
+
+- **`explode:` one row per element of an array.** An order's line items become a row per line,
+  the record's other fields repeated on each. Each element's row is filtered, checked by the
+  quality rules and rejected on its own; a rejected element goes to the sidecar with its whole
+  record and its index. `keep_empty` keeps one row for a record with no element. The record is
+  read in place, not copied. Reference: SPEC §6b.
+
+- **`output.overwrite: partitions` replaces the partitions a run writes.** A run that rebuilds
+  one day leaves every other day as it was. One Iceberg `overwrite` snapshot removes the table's
+  files in the written partitions (their delete files with them) and keeps every other file,
+  delete files included; a manifest with nothing in a written partition is carried unchanged.
+  An unpartitioned table is one partition. Local, object-store and catalog tables; a catalog
+  commit another writer beats is refused, not rebuilt. `plan` reports the write as
+  `overwrite-partitions`. Read back by PyIceberg, DuckDB and Spark, and Spark commits onto it.
+  Reference: SPEC §2.3.
+
+- **Avro and Parquet input.** `--format avro` reads an Avro Object Container File with the schema
+  it carries (null, deflate, snappy and zstandard blocks, pure Rust), and `--format parquet` a
+  Parquet file a batch of rows at a time. Records, arrays, maps, enums and unions read as JSON,
+  and the logical types as what they mean: dates, times and timestamps (Spark's INT96 included)
+  as ISO text, decimals as numbers, a `float` as the decimal its writer meant, bytes as base64.
+  `infer`, `shape`, `convert` and `cost` read both. A Parquet or Avro file read as JSON by mistake
+  is named, with the flag that reads it. Checked record for record against fastavro's reading of
+  its own files, and against files pyarrow and Spark wrote. A malformed file is refused, never
+  read on past what it declares: a sized array or map block (a negative count with its size in
+  bytes) is read within that size, and one whose items would run past it is an error.
+  Reference: SPEC §2.2.3.
+
+- **`shapeshift mcp --allow-write` and `--allow-destructive`.** The write tier adds
+  `shapeshift_shape` and `shapeshift_compact` under `--root` (in console mode
+  `shapeshift_run_dataset`, `_save_dataset`, `_flush_connector`, `_resolve_incident`); the
+  destructive tier adds `shapeshift_expire` and `shapeshift_relocate`, each a dry run that returns
+  a token, then the call with it. The token is good once, for 10 minutes, for the same call,
+  and only while the table is unchanged; an expiry expires before its dry run's own instant.
+  Each tool runs the command itself, so it does what the command does. A spec an agent gives
+  reads the file it names: one that pulls from a source, follows a feed or commits to a catalog
+  is refused, and a table is written only when every file its snapshots name is under the root.
+  A shape writes a new file or table, or onto a table (`append`, a merge or an overwrite of
+  partitions), never over a file and never replacing a table; a console dataset saved by a tool
+  appends, and a Parquet one is not saved over its file; a dry run cut to fit a result gets no
+  token; and a tool's run past `--call-timeout` (default 30m) is stopped.
+  Reference: docs/MCP.md.
+
+- **`shapeshift check --since latest`, and a lost position named.** `--since latest` starts
+  from the table's current snapshot: it reads nothing and reports that snapshot as where the next
+  check reads on from, so a scheduler's first check of a table skips its history. A `--since`
+  snapshot the table no longer leads back to (expired, rolled back past, on another branch) is
+  its own error, `since_lost` in the JSON summary, so a scheduler can start that check over
+  instead of retrying it. Reference: SPEC §7b.
+
+- **`shapeshift lag`: a consumer group's lag on a Kafka topic** (`--features kafka`), whichever
+  engine reads it. Per partition, the high watermark against the group's committed offset, the
+  partitions it has committed nothing in, those whose offset retention has passed, and the age
+  of the oldest record it has yet to read (or the partitions where that could not be read). It
+  joins no group and commits nothing. `--max-lag` exits 1 past a bound, and for a group with no
+  committed offset in any partition (its lag cannot be told); a look it could not make exits 2.
+  The topic and how to reach it are a spec's
+  `source.kafka`, TLS and SASL included. For library users, `shapeshift-source-kafka`'s
+  `group_lag` does the look and `lag_of` the arithmetic. Its arithmetic is unit-tested; its live
+  test against a broker (`tests/live.rs`, with `SS_KAFKA_BROKERS`) has not run yet.
+  Reference: SPEC §7d.
+
+- **A feed that let go of what a table never read is its own error.** A Kafka source whose
+  recorded offset the topic no longer holds (retention let it go before the table read it, or
+  while a run read it) fails with `position_lost` in the JSON summary, so a scheduler can tell a
+  table that must be read from its source again (for `sync`, a resync) from a run worth
+  retrying. And a pulled source's error that ends a run part-way through its records keeps its
+  kind in the summary, where it was `other`. Reference: SPEC §2.9.
+
+- **`shapeshift transition check --drill SHARE`: a drill.** The check alters a share of the
+  records it reads from the new side (0.001 is one in a thousand) as it reads them, chosen by
+  `--seed`, and writes nothing to either side.
+  - It shows that a fault at that rate is caught on this stream, at the rate the sample's
+    bound gives, or, read in full, exactly.
+  - The report, `--summary-json` (`drill`) and the metrics file
+    (`shapeshift_transition_drill`) say it is a drill.
+  - A drill is never `proven` (one that would be says `fenced`), always exits 1, and is not
+    given with `--require`.
+  - Its journal is its own: a check never carries on a drill's journal, or a drill a check's.
+  Reference: `shapeshift-transition/README.md`.
+
+- **`shapeshift job`: a Flink job's health in one look** (`--features http`), from its
+  JobManager's REST API: its state, its checkpoints (counts, the latest's age and duration, the
+  latest failure), its restarts, and each operator's backpressure and records in and out. By
+  name, the job is the one running. It changes nothing on the cluster. It exits 1 when the job
+  is not running, or past `--max-checkpoint-age`; 2 when it could not look. Its requests are an
+  HTTP source's (credential from the environment, `--source-hosts`). For library users,
+  `shapeshift-source-http`'s `JsonClient` reads one endpoint's JSON documents that way. Tested
+  against a fake JobManager. Reference: SPEC §7e.
+
+- **A sync step says when its table is due a compaction.** Its report gains
+  `sync.deletes_since_compaction`, the deletes its current snapshot carries (the rows the
+  table's merges removed since its last compaction, and another engine's equality deletes),
+  which every step and every reader pays for, and
+  `sync.compaction_due`, set once they reach `sync.compact_after` (default 1,000,000). Run
+  `shapeshift compact` on it from your loop. Reference: SPEC §5c.
+- **A sync step reads the capture's replication slot.** With `sync.slot.name` (Debezium's
+  `slot.name`), each step reports `sync.slot`: whether the seed's server has the slot, whether a
+  reader is attached, its `wal_status`, the WAL it keeps, and what the server may write before it
+  is lost under `max_slot_wal_keep_size`. That is the one budget the feed cannot show. New
+  metrics: `shapeshift_sync_slot_retained_bytes` and `shapeshift_sync_slot_safe_wal_size_bytes`.
+  `shapeshift sync slot --spec … [--max-retained SIZE]` reads it alone, and exits 1 for a slot
+  gone, lost, past its cap or past `--max-retained`, or not on a seed server that is a standby.
+  Postgres 13 or later. Reference: SPEC §5c.
+- **Sizes take `T`/`TiB` too.** Every flag that takes a size (`--target-file-size`,
+  `--max-retained`) reads `K`, `M`, `G` and now `T`, and a size printed past 1024 GiB is given in
+  TiB.
+- **`shapeshift sync verify`: a synced table against its database.** It reads the source as
+  the seed does (by primary key, a chunk at a time, each row shaped by the spec) and the table's
+  live rows, and compares them by key and by a hash of each row: `missing`, `extra` and
+  `differ`, with a row changed after the read counted as `moved`. A difference counts once the
+  table has applied what the database held (`--settle position`, by the capture's slot and the
+  topic's end; a duration; or `none`) and a second read finds it again. `--sample N` and
+  `--limit N` bound it. It reports keys, never rows, and exits 1 on a confirmed finding.
+  `--no-keys` leaves the keys out of the report, and only the report: the second read still
+  asks the source for each difference by its key, an `extra`'s included, and a warning on stderr
+  says so when an `extra`'s key is sent. `--summary-json`'s `extra_keys_sent` counts those
+  keys (0 when none is sent), so a run whose stderr is not kept can tell. Reference: SPEC §5c.
+
+- **`shapeshift job` reads a Spark Structured Streaming query** (`job.spark`), from its
+  checkpoint, as Spark's REST API does not give a structured query's progress: the batches it
+  planned and committed, when its latest committed, a batch in flight, and where each source
+  stands; with `kafka:`, a Kafka source's lag against the topic's end (`--features kafka`). A
+  local checkpoint needs no feature; one in object storage, `--features object_store`. Under
+  `--max-checkpoint-age` it exits 1 when the latest batch is older, unless its Kafka sources hold
+  nothing it has not read. For library users, `shapeshift_core::parse_spark_offsets` reads a
+  batch's offsets file, `shapeshift_source_kafka::offsets_lag` a reader's lag from offsets it
+  keeps itself, and `shapeshift_objstore::list_files` and `read_file` a directory's files.
+  Tested on checkpoints Spark 4.0.1 wrote and on a query as it ran; a Kafka source's lag against
+  a live broker has not been run. Reference: SPEC §7e.
+
+- **Remembered deletes cost a merge a tenth of what they did.** A change-feed table's tombstone
+  file is now written as `shapeshift-tombstones-v2`: the tombstones in 64 runs by a hash of the
+  key, each sorted by key. A merge looks up the keys it changes by a search of their runs, and
+  writes the new file by streaming each run beside its changes, copying a run it does not change
+  as its bytes. Before, every merge decoded every tombstone into a map and wrote them all
+  again. Now it holds the file as read and decodes only the runs its keys fall in, and any run
+  holding a tombstone past the retention, which it rewrites; it copies every other run as its
+  bytes. The run measured below is the worst case for that: 100,000 changes to random keys fall
+  in all 64 runs.
+  A run of 100,000 changes on a 1,000,000-row table holding 5,000,000 tombstones took 1.4 s and
+  226 MiB, against 12.7 s and 1,374 MiB: each million tombstones now adds 0.13 to 0.19 s and
+  about 30 MiB to a run, against 2.5 s and 260 MiB. Reference: SPEC §5b.
+
+- **A dashboard for each kind of work, and what a run costs.** `docs/monitoring/` gains four
+  Grafana dashboards beside the overview, each linked to the others:
+  - sync: a table's state, its lag, the seed, the capture's headroom and its slot's WAL;
+  - migration: a topic's move refereed by `transition check`, and `relocate`;
+  - parity and quality checks: `sync verify` and `check`;
+  - performance: each run's time, CPU, memory and throughput, and the console's.
+  On Unix, every `--metrics-file` now holds the run's CPU time and peak memory
+  (`shapeshift_run_last_cpu_seconds`, `shapeshift_run_last_peak_memory_bytes`, from
+  `getrusage`), and `serve --metrics-addr` serves the standard `process_cpu_seconds_total` and
+  its peak memory; `process_resident_memory_bytes` on Linux only. `process_start_time_seconds`
+  is served everywhere. Windows has none of the others.
+  `sync verify --metrics-file` writes its comparison: `shapeshift_sync_verify_last_*`, for keys
+  missing, extra and differing. The alert rules gain six: a synced table lagging, its feed's
+  headroom or its slot's WAL running out, a verify finding differences, and a moved topic
+  diverging or a transition check finding problems. The workshop kit's Grafana loads every
+  dashboard. Reference: docs/METRICS.md.
+- **`shapeshift-mcp`: a tool named when its server is made.** `Tool::named` takes an owned name
+  and description, for a server that names a tool after what it acts on (one tool per table,
+  say). `Tool::name` and `Tool::description` are now `Cow<'static, str>`; `Tool::new` is
+  unchanged.
+- **A `binary` column type: bytes as they are.** A value arrives as a base64 string, as Avro
+  `bytes` and Parquet binary already do, and lands decoded. Arrow writes it as `Binary`,
+  Parquet as `BYTE_ARRAY` and Iceberg as `binary`, and DuckDB reads it back as a `BLOB`, byte
+  for byte. Every byte value lands, invalid UTF-8 included, and null stays apart from empty.
+  - A value that isn't base64 fails coercion.
+  - A `binary` column is never inferred: declare it.
+  - It is refused as a merge key or partition column.
+  - `check` reads it with `not_null` and `unique`, and refuses `range`, `accepted_values` and
+    `matches` on it.
+
+  Reference: SPEC §3.
+- **`source.kafka.format: raw`: a topic copied as it is.** Each record lands as a row of a
+  fixed schema, with no columns to declare: `partition`, `offset`, `timestamp_ms`, the `key` and
+  `value` as `binary`, and the `headers` as `json` (`[{"name", "value"}]`, values base64, in
+  order). The table is partitioned by `partition`, and each run appends.
+  - A tombstone is a row, its value null, where `format: json` skips it: a copy of a compacted
+    topic keeps them.
+  - Offsets retention lets go of before the copy reads them are a hole, not a failure. The run
+    records `{"partition", "from", "to"}` and reads on from what the topic still holds. The
+    hole is reported in a `hole:` line, in `--summary-json`'s `source.holes`, and in the
+    commit's `shapeshift.copy.holes`. A `json` source still fails there.
+  - Each commit records how its records were timestamped, `shapeshift.copy.timestamp-types`.
+  - DuckDB reads the keys, values and headers back byte for byte.
+
+  Reference: SPEC §2.9.
+- **Resync: a table rebuilt beside itself, and adopted in one snapshot.** A synced table whose
+  changes have a hole the feed cannot fill (a failover that lost changes, a truncate, a feed
+  that outran its retention) is rebuilt without stopping its readers.
+  `shapeshift sync --spec s.yaml --into <table>/resync/<name>` steps a rebuild in a new
+  directory under the table's `resync/` (a seed from the start, the same feed) until it is
+  `level`. `shapeshift sync adopt --spec s.yaml --from <table>/resync/<name>` then commits to
+  the table one `overwrite` snapshot: the table's live files out, the rebuild's in. The
+  rebuild's feed position, seed, state, change order and tombstones become the table's on that
+  snapshot, so nothing comes back from the history with the hole. Readers see the old rows up
+  to it and the new from it, and the table's steps go on from the rebuild's position. The files
+  the rebuild's metadata names and no snapshot of the table names are deleted; the directory
+  then holds the table's files, so keep it. Refused: a rebuild not `level` or not of the
+  table's seed or feed, outside the table's `resync/`, or of another schema, partitioning or
+  change order; a second adoption of the same rebuild while one runs, and a step's commit to a
+  rebuild once its adoption has begun (the adoption claims the rebuild's next version, so a
+  step racing it lands nothing); exit 75 when another writer committed meanwhile (pause the
+  table's steps while `adopt` runs, and step the rebuild just before it). A marker in the
+  rebuild lets `adopt` run again after one stopped short, to finish it or begin it again.
+  Local tables for now. A rebuild without tombstones leaves the table none, recorded as an
+  empty `shapeshift.tombstones`: an older build refuses to merge onto it, and its `expire`
+  reports the empty key as one file it could not delete (the table's own directory, which it
+  does not remove). Checked on tables the tests make; a run against a live Postgres and Kafka
+  is still to come. Reference: SPEC §5c.
+- **`sync --replay-from <snapshot>` reads a table's feed again from an earlier snapshot's
+  position**, for changes a step rejected once the spec is fixed: those the table applied pass
+  as stale, a deleted key's tombstone refuses its older changes, and the rejected ones land.
+  Refused, writing nothing: a snapshot the table no longer holds or that is off its current
+  history, one with no position of the feed, one whose position is past the table's (a
+  topic's partition by partition, a log's by record), and with `--into`. Reference: SPEC §5c.
+- **A seed from a standby waits until it has replayed past where the capture started.** The
+  table records the lowest WAL position of a change it has read (`from_lsn` in
+  `shapeshift.sync.seed`), and a step reads a seed chunk from a server in recovery only once
+  its replay is at or past it, read on the chunk's own connection before its snapshot.
+  Meanwhile the step follows its feed, and `sync.seed.waiting` says why it read no chunk. A
+  primary is read at once. Checked by hand against a streaming standby whose replay the test
+  pauses (`SS_POSTGRES_STANDBY_URL`); CI runs no standby, and skips that test.
+  `shapeshift_source_postgres::PostgresSource::seed_chunk_past` and `Seeded` are the library's
+  form of it.
+- **A seed from MySQL (`sync.seed.mysql`, with `changes.preset: debezium-mysql`).** A table is
+  seeded from a MySQL table as from a Postgres one: in chunks by its primary key, composite or not,
+  while its changes are followed from a topic or a log. Each key column is compared by MySQL in its
+  own type: integers (to 2^64), decimals, dates, datetimes and timestamps (in UTC), and text
+  (`CHAR`, `VARCHAR`) in its character set and collation. A key of another type (a float, a time, a
+  binary string, an enum, a set, a bit, JSON), a key on a column's prefix (which cannot order the
+  seed), a zero date in a date key (which MySQL binds back as NULL), a table with no primary key
+  and a key changed while the seed pages are refused. The seed records the table by its database
+  and name. A server that looks like a replica (`read_only` or `super_read_only` on, or a row of
+  `SHOW REPLICA STATUS`) is read only with `sync.seed.from_replica: true`, set once the replica is
+  past where the capture started; until then the seed waits, saying why, and the step follows its
+  feed. `sync.slot`, a Postgres replication slot, is refused with a MySQL seed. Checked against
+  MySQL 8.4 with the capture played by the test into a log while the seed pages; the checks that
+  set the server's `read_only` and time zone (a replica held off, timestamp keys across a
+  daylight-saving change) run only with `SS_MYSQL_ALLOW_GLOBAL_CHANGES`, on a server the run has
+  alone. `shapeshift_source_mysql::MysqlSource::seed_chunk`, `seed_chunk_checked` and
+  `seed_identity` are the library's form of it. Reference: SPEC §5c.
+- **`sync verify` of a table seeded from MySQL.** It reads the MySQL table as its seed does,
+  compares it key by key with the table, reads each candidate again by its key (each part bound
+  in its column's own type), and counts only those that differ again. It settles by a duration
+  or `none` (a MySQL capture has no slot, and `--settle position` or none given is refused,
+  saying so). A MySQL read states no source position, so no row is counted `moved`: the second
+  read is what tells a change since the first from a difference, and `source_lsn` is null. Its
+  key is of integers or `CHAR`/`VARCHAR` text. `shapeshift_source_mysql::MysqlSource::rows_by_key`
+  is the library's second read. Reference: SPEC §5c.
+- **`sync verify` of a table in a REST catalog** (`output.catalog`). It reads the table's live
+  rows through the catalog, loading the table for each read, so the second read sees it as it
+  then is; `--insecure-catalog` is as for `shape`. `sync status` names such a table by its name
+  in the catalog (it printed an empty one), never the catalog's URI. Checked against Iceberg's
+  own REST catalog and a live Postgres. Reference: SPEC §5c.
+- **`sync verify --from KEY --to KEY`: a range of the key.** It compares only the keys from one
+  (included) to before the other (not included), either left out: the source reads only the range,
+  and the table's rows are kept to the same keys, so a key only the table has inside it is still
+  `extra`. A bound is the key's columns, comma-separated (`--from 7,1000`), and `--from` and `--to`
+  name the same number of columns. Keys of integers only for now: a key with a text column orders by
+  its collation, which the table does not hold, and it and any other key not of integers are
+  refused. The report gives `range`. The Postgres and MySQL sources' `seed_chunk_between` is the
+  library's ranged read. Reference: SPEC §5c.
+- **A MySQL seed from a replica waits until the replica has applied where the capture
+  started.** The table records the GTID of the first change it reads (Debezium's `source.gtid`,
+  `from_gtid` in `shapeshift.sync.seed`), and a step reads a chunk from a server that looks like
+  a replica only once its `gtid_executed` holds every transaction of that source through it
+  (`GTID_SUBSET`), asked on the chunk's own connection, and only where it applies its source's
+  transactions in their order (one applier, or `replica_preserve_commit_order` ON, the default
+  since 8.0.27): a source numbers each GTID tag apart, so out of order a replica could hold
+  that set and lack an earlier transaction of another tag. Meanwhile the step follows its
+  feed, and `sync.seed.waiting` says through what. Before the table's first change, with a
+  capture that records no GTID (or one that is not a MySQL GTID), on a server with no
+  `GTID_SUBSET` (MariaDB), or on a replica that does not keep its source's order, it waits for
+  `sync.seed.from_replica` as before, saying which. Reference: SPEC §5c.
+- **A table in an object store is resynced as one on a disk is** (`sync --into`, `sync adopt`,
+  in a build with `--features object_store`). Reference: SPEC §5c.
+  - **Where.** The rebuild is `<url>/resync/<name>`, the table's URL as the spec writes it and a
+    plain name, and one name deep as the store keys it, where the table's prune looks. A table
+    named by a URL with a `#` or a `?`, which a store's key drops, is refused: its rebuild would
+    be keyed to the table itself. So is a rebuild's name with one: two names, one rebuild.
+  - **The adoption.** One `overwrite` snapshot, with the same checks and the same files: the
+    lock, the marker and the claim are made with the store's conditional create.
+  - **Commits to a rebuild.** Every commit to a rebuild in a store (a step's, a compaction's, an
+    expiry's) now looks for an adoption's marker first (one more request per commit, and one as
+    a step's write opens, retried by the store's client as any), and refuses to land while one
+    is there, or while whether one is there cannot be told (see Upgrading). A table elsewhere is
+    never adopted, and its commits make no such look.
+  - **An outcome not told.** A commit whose outcome cannot be told keeps the adoption's marker
+    and files: `adopt` run again finishes it or begins it again, keeping the marker while the
+    first commit may land yet (and finishing it should that commit land late, taking the version
+    its own wanted, its record naming that commit's claim).
+  - **Once adopted.** A rebuild keeps its record (`adopted.json`): `sync adopt` run again says it
+    finished, on a disk too (it said there was no rebuild), and `sync --into` refuses it.
+  - **A commit after the adoption.** A commit to a rebuild that lands after its adoption finished
+    (a step stalled across it) finds that record just after its create. It is taken back when
+    the adoption did not read it: it came at or past the adoption's claim, is another table's,
+    or was made at the version the adoption read once the clean-up had removed the commit there
+    (the record names the version the claim took, the rebuild's `table-uuid`, and a digest of
+    the commit read's metadata file). It is kept as committed when it is the commit the
+    adoption read. It fails keeping its files and metadata file when the record cannot tell (a
+    commit below the version read) or cannot be read, on a disk and in a store. On a disk
+    without hard links, a commit whose metadata file was written whole and whose sync then
+    failed keeps its files too, though the file is removed: an adoption may have read it while
+    it was there.
+  - **Over a log.** The table's prune holds for each rebuild under `<url>/resync/`, as on a disk,
+    reading several at once: one listing of `resync/`, then for each rebuild a look for its
+    record and, for one not adopted, a read of its marker, then of its version and metadata or,
+    before its first commit, of its start.
+    - **A rebuild's start.** A first step writes its start only where none is, on a disk and in
+      a store: one there already, another first step's, is kept, not moved on past what that
+      step reads. One that holds nothing of the log (part-written, as a step stopped as it wrote
+      it on a disk without links leaves it, or another log's, one made again at the same path)
+      is mended by the next first step, moved back to the log's first record. A start is read
+      as the prune reads it, 64 KiB at most on a disk as in a store: one past that, which no
+      first step writes, holds the prune back until the next first step mends it.
+    - **What the prune deletes.** Nothing past the log's head as it read it before the
+      rebuilds, so a rebuild begun after that read keeps every segment it reads, whatever the
+      segments' times say (to the second on S3). It tells a segment's age at a time taken then
+      too, and a segment whose time reads at that time or after is never old, even with
+      `retain` 0: on S3 one sealed just after it can read as older, and it is the head that
+      keeps it.
+  - **The library.** `shapeshift_objstore::adopt_in_store_checked` is its entry.
+    `check_rebuild_place` refuses a rebuild the store would not key as `<table>/resync/<name>`,
+    `create_file` writes a file only where none is (a conditional create), and
+    `read_file_within` reads a file up to a size, telling one past it by its size. The parts both
+    adoptions share (`adoption_shape`, `adoption_artifacts`, `AdoptionMarker`, …) are exposed by
+    `shapeshift-iceberg` for `shapeshift-objstore` only, hidden from its docs: they are no
+    stable API, and change with that crate.
+- **Resync of a table in a REST catalog** (`output.catalog`). `sync --into` and `sync adopt`
+  load the table from the catalog and take its rebuild under the location the catalog gives it,
+  `<location>/resync/<name>`: a table at that URL, in no catalog, which its steps write as a
+  table in an object store. Everything on the rebuild's side is as for a table in an object store
+  (the marker, the lock, the claim, the record, the take-back); the table's side goes through the
+  catalog.
+  - **Made with the table's schema.** A catalog may number a new table's columns its own way, so
+    a rebuild's first step makes its table from the table's current schema, partition spec and
+    sort order, with no snapshot and a `table-uuid` of its own, only where none is, before its
+    source opens. Its writes take the table's columns by name, and the adoption's schema check
+    holds.
+  - **One catalog commit.** The adoption's manifests, manifest list and tombstone file are put
+    under the table's `metadata/`, and it commits through the catalog asserting the table's
+    `table-uuid` and its `main` as loaded. A step of the table's that committed meanwhile has the
+    catalog refuse it (exit 75), and what it put is taken back. A lost answer is settled as every
+    catalog commit's is, the commit sent again while `main` has not moved.
+  - **Run again**, the earlier attempt is judged by the `main` and `table-uuid` its marker records
+    (`base_main`, `base_uuid`) in place of a version: landed (the clean-up is finished), begun
+    again as the same snapshot (`main` not moved), or begun afresh (`main` moved on another
+    line). A table made again, or a history that no longer reaches back to that `main`, is
+    refused.
+  - **The report** names the table as `namespace.name` and gives no version (`"version": null`),
+    in the text summary as in `--summary-json`. `sync adopt` takes `--insecure-catalog`.
+  - **Over a log**, the table's prune loads the location from the catalog and holds for each
+    rebuild under it; a catalog that cannot be read leaves the log unpruned, saying why.
+  - **A location of `file:/…`** (one slash, as Iceberg's Java catalog gives a local warehouse's)
+    is taken as the `file://` URL of the same path where an output, a rebuild or a log is named
+    (`--output`, `output.path`, `source.log.path`), as it is parsed. A table whose location is a
+    plain path is refused for a resync.
+  - **The library.** `shapeshift_objstore::adopt_in_catalog_checked` adopts, `make_rebuild_like`
+    makes a rebuild's table with a table's schema, `rebuilds_in_catalog` reads a catalog table's
+    rebuilds for its prune, and `for_each_live_batch_in_catalog` reads a catalog table's live
+    rows. A table made with no snapshot yet is written onto by a step as one with a snapshot is.
+    `AdoptSummary.version` is an `Option`: none for a table in a catalog, as a compaction's is.
+  - **What an attempt that never lands leaves.** Of two attempts at one adoption (an answer lost,
+    then a run again), the one that never lands leaves its manifest list, manifests and tombstone
+    file in the table's `metadata/`, named by no snapshot, in a catalog and in a store alike.
+    `sync adopt` warns once it knows; an orphan-file clean of the table removes them, and
+    `expire` does not.
+  - **The catalog is trusted with the place**: the location it gives decides where the run writes
+    and an adoption's clean-up deletes, with the run's store credentials. A location that is not a
+    URL is refused by the prune too. `--insecure-catalog` is refused for a table in no catalog, by
+    `sync --into` and `sync adopt` as by `shape`.
+- **The log's `retain`, as it is measured** (SPEC §5c, the `retain` row). A segment's age is
+  from the time its store gives it (the file's modification time on a disk, the object's
+  last-modified time in a store, to the second on S3), and with `retain` 0 the newest segments
+  sealed may wait for the next run. The prune measures as it did before this release; the row,
+  reworded with the resync of a catalog's table above, is where that is written down.
+- **Where a catalog's tables may be** (`SHAPESHIFT_CATALOG_LOCATIONS`, SPEC §5a). The variable
+  takes the URLs of directories, separated by commas. Set, a table whose location the catalog
+  gives under none of them is refused as it is loaded or made, before anything is read, written
+  or deleted there, by every command that reaches a catalog. It bounds where a run writes and
+  deletes; a table under a place can still name files elsewhere in its store, and those are
+  read, so store credentials scoped to the warehouse remain what bounds reads. A place matches
+  the same directory or one under it, both read as the store opens them (a `..` resolved
+  however it is spelled, `%2e%2e` and a `file:` URL's `..\` too), and a location that cannot be
+  read so matches none.
+  A place that is not the URL of a directory in a store, written as it is meant, is refused
+  before any request; a bucket on its own is a place, a `file:` URL with a host is not. A table
+  the catalog makes elsewhere stays in the catalog, empty, and the error says to drop it; one
+  found after a create that said nothing of it may be another writer's, so the error says that
+  only if it is empty and nothing else uses it, and never of one holding data. Unset,
+  the catalog is trusted with the place, as before; set to nothing (empty, or only commas), the
+  variable is refused rather than read as unset.
+  `CatalogConnection` gains a `locations` field, and `shapeshift_objstore::locations_from_vars`
+  reads the variable.
+- **An adoption into a catalog's table made again under its name deletes nothing** (SPEC §5c).
+  Its clean-up keeps what the table names, so it now runs only on the table the adoption
+  committed to (the `table-uuid` its marker records): one made again after the commit stops it,
+  with nothing deleted and the marker kept, and a run again refuses. A commit whose answer was
+  lost, its snapshot then found under another table by that name, is not taken as landed.
+- **`shapeshift check` applies equality deletes** (SPEC §7b). A table Flink writes in upsert mode
+  carries them, and `check` refused it; it now skips the rows they delete, as Iceberg's readers
+  do: a row whose values in the delete's columns equal one of its rows (a null equal to a null),
+  in a file committed before the delete, of the delete's partition or anywhere for a delete of an
+  unpartitioned spec. Only the deletes that can reach a file read are read (of its partition, and
+  newer than it), so a check since a recent snapshot reads few. A data file that lacks a delete's
+  column takes its identity partition value, its initial default, or null. The keys are held in
+  memory up to 512 MiB; a table past that is refused, with the advice to compact it first with an
+  engine that applies them in parts. The report counts the delete files read and the rows they
+  removed (`files.equality_deletes`, `rows.equality_deleted`). Checked against tables Iceberg's
+  own Java writers made, their commits modelled on Flink's upsert mode: with a partition spec that
+  evolved, and in format version 3 with two-column keys that older files lack a column of. Each is
+  held to the rows Iceberg's own reader reads (`examples/check/verify_equality.py`, by hand; a
+  copy in the tests). A merge and a compaction apply them too (below).
+- **`shapeshift compact` applies equality deletes.** A table Flink writes in upsert mode collects
+  an equality-delete file every commit, and `compact` refused it. It now applies them as `check`
+  does, with the same code: every data file one can reach is rewritten without the rows it
+  deletes, and the `replace` snapshot removes every delete file, position and equality ones. The
+  table it leaves has none. The report and `--summary-json` add `equality_delete_files_removed`
+  and `equality_deletes_applied` (the rows they removed that no position delete had); the snapshot
+  summary adds `removed-equality-delete-files` and `removed-equality-deletes`, and its delete
+  manifest lists each as an equality delete (with its `equality_ids`). A compaction now also
+  writes back another engine's `int`, `float` and `timestamptz` columns as they are, reads an
+  `int` or `float` column since promoted to `long` or `double`, and takes a table with an identity
+  partition on one of them or a year, month, day or hour partition on a `timestamptz`. The keys
+  are held within the same 512 MiB as `check`'s. Checked against tables Iceberg's own Java writers
+  made, one partitioned with a migrated file and an `int` column, and one partitioned on an `int`,
+  a `float` and a `timestamptz` (identity) and on another `timestamptz` (hour), with a file
+  migrated without the first three, and one keyed by an `int` promoted to `long`, with deletes of
+  either width reaching files of the other: the files written hold exactly the rows Iceberg's
+  reader reads, Iceberg's own Java reader reads them back, and its planner reads from the
+  manifests written the partitions it read before (`examples/check/verify_equality.py`, by hand; a
+  copy in the tests).
+- **A merge applies another engine's equality deletes.** A table Flink writes in upsert mode
+  carries them, and a merge (`--merge-on`, a change feed, a sync step) refused it. It now applies
+  them as `check` does, with the same code: a row one deletes is not live, so the merge neither
+  matches it nor deletes it again, a key Flink deleted comes back as an insert, and a change is
+  judged stale against live rows only. The deletes stay until `shapeshift compact` removes them,
+  and their keys are held within the same 512 MiB, beside the key map's budget
+  (`SHAPESHIFT_MERGE_MEMORY`), which a spill does not lower; a `debug` log line says how many
+  delete files and keys it holds, and their bytes. A key column promoted from `int` to
+  `long` is matched in a file written before the promotion, and that file's bounds prune it. A
+  sync step's `deletes_since_compaction` counts both kinds of delete, and `compaction_due` follows
+  the count. Checked against a table Iceberg's own Java writers made: its own reader reads exactly
+  the merged rows (`examples/check/verify_equality.py`, by hand; a copy in the tests). Reference:
+  SPEC §2.3 (`merge_on`), §5c.
+- **Column types `int32`, `float32` and `timestamptz`.** Another engine's tables often have
+  `int`, `float` and `timestamptz` columns (Flink's `INT`, `FLOAT` and `TIMESTAMP_LTZ`), and an
+  append or a merge into one was refused: a spec could only write `long`, `double` and
+  `timestamp`. A spec can now declare the narrower type. Each reads as its wider type does, then
+  must fit: a value past `int32`'s range, or a finite one that would round to an infinity as a
+  `float32`, is a bad value (`number 2147483648 out of int32 range`). A `float32` is rounded to
+  the nearest `float` as it is read, so quality rules judge the value written (a rule's bound
+  is rounded the same way), and one too small for a `float` is its nearest, a subnormal or
+  zero; a `timestamptz` is the instant, labelled UTC. An
+  `int32` or `timestamptz` column is a merge key and a change's version (`changes.order_by`); a
+  `float32` is no key, as a `float64` is not. A partition buckets an `int32` or a `timestamptz`
+  and truncates an `int32`, with the spec's arithmetic; a `timestamptz` is an event time for
+  `max_lateness` and `check --event-time`. A spec that declares such a column `int64`, `float64`
+  or `timestamp` is still refused as a type change, and the message names the type to declare.
+  Inference never picks them. Checked against tables Iceberg's own Java writers made: a merge
+  into one with an `int` column, and one partitioned on an `int`, a `float` and a `timestamptz`,
+  is read back by Iceberg's own reader as the model's rows (`examples/check/verify_equality.py`,
+  by hand; a copy in the tests). Reference: SPEC §3, §4.
+- **A topic's Avro and JSON Schema records, typed by their schemas.** `source.kafka.format:
+  avro` and `json-schema` read what a registry-aware serializer writes: a zero byte, the
+  schema's id, then an Avro datum or a JSON document. `source.kafka.registry` names the schema
+  registry (Confluent Schema Registry's API: `url`, basic auth or a bearer token from the
+  environment, `ca_file`); each id is looked up once a run, and a datum reads to the values an
+  Avro file's does (a schema of `bytes` alone is its payload, with no length, as the serializer
+  writes it). An inferred schema takes its columns' types from the schemas the sampled
+  records (those inference read and `where` kept) were written with, not from what the values
+  look like: bytes are `binary`, a
+  timestamp `timestamptz` (a `local-` one `timestamp`), a string stays a string, and a field
+  null throughout the sample still has its type. A field a version leaves open (a union of
+  several types), and every field within it, is still inferred from its values, and so is the
+  whole row where a version leaves the row open. Each version adds its columns; Avro's `int`
+  and `long` are both `int64`, so a version that widens a field keeps its column. With
+  `registry.keys: true`, the key `metadata.key` asks for is framed too and decoded with its own
+  schema's type; without it, a key is read as with `json`. A value that is not
+  framed, an id the registry has not got, or an Avro datum that does not fit its schema (an
+  `int` past 32 bits among them) fails the run, naming its partition and offset, as does a
+  datum that decodes to more than `registry.values_per_byte` values (64 unless it says) or 16
+  times as many bytes of text for each byte of it (at 64, any datum may decode to 65,536 values
+  and 1 MiB). A JSON
+  Schema document is not validated against its schema (a `minimum` is not checked): its values
+  are coerced to the types the schema declares, and one that cannot be is a bad value, as any
+  is. `--max-wait` also stops a batch before a record whose schema the registry would be asked
+  for. The registry's host is asked of `--source-hosts`, a registry with a credential over
+  plain HTTP fails the run unless `--insecure-source`, and no redirect is followed. A proxy
+  the environment names (`HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, and `NO_PROXY`) carries
+  the registry's requests, except to `localhost` or a loopback address (one this machine serves
+  at another address goes through it unless `NO_PROXY` names it); one set to what is not a
+  proxy URL fails the run, naming it, rather than being passed over (unless the registry is on
+  this machine or `NO_PROXY` names it). Checked against datums Apache
+  Avro's own Java writer framed (`shapeshift-source-kafka/tests/fixtures/registry`), shaped as
+  a run shapes them. Reference: SPEC §2.9.
+
+- **Epoch-unit transforms**: `epoch_s`, `epoch_ms`, `epoch_us` and `epoch_ns` read a count since
+  the Unix epoch in that unit as the instant it is, RFC 3339 text in UTC that a `timestamp`,
+  `timestamptz` or `date` column reads (`1700000000` under `epoch_s` is `2023-11-14T22:13:20Z`).
+  An integer with no transform is still read as milliseconds. A number or a string holding one
+  (as CSV, TSV and XML give one, `-12` or `1.5`) is read exactly, a fraction in the same unit: a
+  string to a nanosecond (finer digits go to the earlier one), and a number with a fraction by
+  the digits it prints as, so `1700000000.123` is `.123` to the microsecond. Anything else
+  passes through. A count outside the years 1 to 9999 becomes its own text, which such a column
+  refuses rather than reading it as milliseconds. Reference: SPEC §5.
+
+- **A column's `default:`**: the value a row holds when its own is missing or null once the
+  column's transform has run (`empty_to_null`'s null among them). It is coerced to the column's
+  type but not transformed, and checked when the spec is read: one the type does not take fails
+  there, naming the column. A present value that does not coerce is not replaced; the schema mode
+  decides it, as before. Quality rules see the default, and a merge key with one matches a record
+  that lacks it, so that record is replaced on the next run instead of written again beside a
+  null key. Under `changes:`, a merge key or `changes.order_by` column takes no default, and the
+  spec is refused: each change's key and version come from the change. Reference: SPEC §2.4.
+
+- **A registry's Avro and JSON Schema references.** A schema whose `references` name other
+  schemas is read with them, as a Protobuf file's imports already were: each by subject and
+  version, once a run, of the schema's own type. An Avro schema's references define the named
+  types it names but does not define, each read before the ones that name its types, whatever
+  order the registry lists them in. A JSON Schema's `$ref` to another document names one of
+  the references of the document it is in, by the reference's name, as written or as both
+  resolve (as RFC 3986 resolves URIs) against that document's base, its `$id` or else the name
+  it was reached by; a `$ref` within that document names a part of it. One to a document no
+  reference gives stays open. A run keeps referenced schemas for the next schema that refers to
+  them, up to 64 MiB, then reads them again; it keeps every schema its records were written
+  with, at most 256 MiB of text (with an Avro or Protobuf schema's references, which its parse
+  keeps a copy of, and the property names a JSON Schema's declarations keep), and past it fails,
+  naming it. Reference: SPEC §2.9.
+
+### Changed
+
+- **The console reads only the files a spec may name** (`serve --allow-sources`). A CA
+  certificate a pulled spec names (`source.kafka.tls.ca_file`, `source.kafka.registry.ca_file`,
+  a database's `ca_file`) must be a file in the console's data dir, or in a directory the new
+  `--allow-file DIR` names (repeatable); any other, a link or `..` out of them included, is
+  refused, in the same words whether or not a file is there, and a listed path that is not a
+  directory stops the console from starting. `--allow-file` is taken only with
+  `--allow-sources`, and a program that starts the console through the crate (`ServeConfig`'s
+  `allow_files` without `allow_sources`) is refused the same way. The console has no login, so a
+  spec could otherwise have it read any file on its machine. Reference: shapeshift-serve's README.
+- **An Avro file is read straight onto the tape: about 1.5× faster, the same output.** Each datum
+  was built as a JSON value, written out as text and parsed onto the tape the shaper reads; it is
+  now decoded onto that tape itself, no value built and no text parsed, its strings pointing into
+  the block they were read from. 1M rows into Parquet by a strict spec: 1.91 s →
+  1.23 s on one machine (JSON Lines: 0.97 s), memory unchanged (BENCHMARKS §7). The Parquet it
+  writes is byte for byte what it wrote before (the same files shaped by release builds before
+  and after).
+- **A Parquet file is read straight onto the tape too: about 1.5× faster, the same output.** A
+  row was built as a JSON value from its batch, written out and parsed onto the tape; it is now
+  written onto the tape from the batch's columns, its strings pointing into the batch. 1M rows
+  into Parquet by a strict spec: 1.73 s → 1.16 s on one machine (JSON Lines: 1.01 s), memory as
+  before (BENCHMARKS §7). The Parquet it writes is byte for byte what it wrote before, checked
+  the same way.
+
+### Upgrading
+
+- **A console whose datasets name a CA certificate outside its data dir** refuses them now: move
+  the file into the data dir, or start the console with `--allow-file <its directory>`.
+- **Rust 1.85, and arrow and parquet 58.** The crates build on arrow-rs and parquet 58, which
+  need Rust 1.85, so the workspace's `rust-version` is 1.85 (it was 1.80); the release binary
+  and image are built with stable Rust, as before. A program that links the crates and hands
+  them Arrow arrays or record batches builds them with arrow 58, as the crates' types are its.
+  shapeshift's own code still keeps to Rust 1.80's standard library, which clippy checks
+  (`clippy.toml`).
+- **An Avro file holding a value its type cannot hold is refused.** An `int` (a `date`, a
+  `time-millis`) past 32 bits, or a `boolean` byte other than 0 or 1, was read as the wider
+  number or as `true`; no writer that keeps to the format writes either, and a topic's datums
+  are read by the same decoder, so the read now fails there.
+- **The console sends a pulled source's credentials only where it is told.** With
+  `--allow-sources`, a spec may name only credential variables named `SHAPESHIFT_…`, or ones
+  the console is started with `--allow-env NAME` for; and a source that would send a credential
+  the console holds needs `--source-hosts host[:port],…`, to which every connection is then
+  held. A console that pulled with credentials in other variables, or without a host list,
+  refuses those datasets until it is started with the flags (or the variables are renamed).
+  `shapeshift shape` is unchanged: whoever runs it owns its environment.
+
+- **`SourceSpec::credential_env()` lists a Kafka source's SASL variables** (`sasl.username_env`,
+  `sasl.password_env`); it left them out. A program that checks the variables a spec names
+  before running it now sees them.
+
+- **A Kafka-fed table's position gains its turn.** A table written by this build records
+  `{"at": {"offsets": {…}, "turn": p}}`; this build reads the plain offset map earlier builds
+  wrote, but an earlier build refuses the new shape. Upgrade every writer of a table before its
+  next run, and do not roll one back once this build has committed to the table (SPEC §2.9).
+
+- **`compact`, `expire` and `relocate` label their `--metrics-file` series by table**
+  (`{table="…",command="compact"}`, the table as given without a URL's credentials, as `check`
+  already did). Before, every table's file carried `{command="compact"}` alone, so two tables'
+  files in one textfile directory were one series twice, which node_exporter refuses. A query
+  or alert that matched these series by `command` alone still matches; one that expects no
+  `table` label, or sums across files, sees a series per table. The shipped alert rules name
+  the table in their summaries.
+
+- **Library users of `shapeshift-core` and `shapeshift-iceberg`:** `ShapeError` has a new
+  variant, `SinceLost` (a check's `--since` snapshot the table no longer leads back to), and
+  `CheckOptions` a new field, `latest` (`--since latest`). An exhaustive `match` on `ShapeError`
+  needs an arm for it, and a `CheckOptions { … }` literal sets `latest: false` for what it did
+  before. The CLI's JSON names the new error `since_lost`. `Exploded::reject_line` takes the
+  record as a closure, called only when there is a line: pass `|| record`.
+- **`ShapeError::PositionLost`** is new too (a feed's recorded position no longer held): an
+  exhaustive `match` on `ShapeError` needs an arm for it. A script that read `error.kind` of a
+  pulled run that failed part-way through its records as `other` now reads the engine's kind
+  (`source`, `position_lost`, …), and its `error.message` is the engine's own, without the
+  `read error:` before it.
+- **A change-feed table's tombstones are written in a new format.** This build reads the
+  `shapeshift-tombstones-v1` file 0.6 wrote, and writes `shapeshift-tombstones-v2` the next time
+  a merge changes the tombstones. A 0.6 merge refuses a table once that has happened (the file
+  holds no `v1` blob), so upgrade every writer of a change-feed table together, and do not roll
+  one back after this build has merged into it. 0.6's appends, compactions, `expire` and
+  `relocate` do not read the file, and keep it as before. The table's `statistics` entry for
+  the file names its blob type as the table records it for that file, at the newest version
+  recorded (a 0.6 write labels any file it carries `v1`). The first merge that rewrites a `v1`
+  file decodes it whole, as a 0.6 merge did, so it needs about the memory a 0.6 merge of that
+  table did; the merges after it, the new rate. To other engines the file is what it was, one
+  statistics file the current snapshot names; their snapshot expiry and orphan-file cleanup
+  were checked against the `v1` file and have not been run again against `v2`. As with `v1`,
+  PyIceberg 0.12 refuses a change-feed table's `statistics` list over the blob type, which it
+  does not know.
+- **`shapeshift_iceberg::TOMBSTONES_KEY` is no longer public.** A snapshot's
+  `shapeshift.tombstones` may now be empty, saying the table has no tombstones from it on (a
+  resync of a table that had none), and read raw an empty key names the table's own location.
+  Read a table's tombstones through `shapeshift_iceberg::table_tombstones`, which reads it so.
+  (Only that key: the count, size and footer keys beside it hold numbers, and are read as
+  before.)
+  `SnapshotTags` gains `tombstones_none`: a caller building it as a whole literal sets it
+  `false` to write as before (`true` writes that empty key, for a write that leaves the table
+  none).
+
+- **`shapeshift_core::FollowReport` gains `retention_ms`** (the feed's, from its `Head`), which a
+  caller building it as a literal sets; `FollowReport::new` fills it.
+- **`shapeshift_core::SeedSpec` gains `mysql`** (the seed's MySQL table, beside `postgres`) and
+  `from_replica`, which a caller building it as a literal sets (`None` and `false` for a
+  Postgres seed).
+- **A `sync:` spec's preset must be its seed's.** A spec seeding from `seed.postgres` needs
+  `changes.preset: debezium-postgres`, and one seeding from `seed.mysql` needs
+  `debezium-mysql`. Before, any preset whose seed rows rank lowest passed, so a spec pairing
+  `seed.postgres` with `debezium-mysql` validated, and now is refused: name the preset of the
+  database the capture reads. (`flink-cdc` was refused before as now: its seed rows would take
+  no version below a change's.)
+- **`shapeshift_iceberg::MergeWriter::order_by` refuses an empty order.** Only a change feed
+  orders a merge, and it makes the merge the feed's; a caller passing none called it for a
+  plain merge, which it must not.
+- **A `sync:` step is refused when its tombstones last less than its feed keeps a change.** A
+  spec that ran before, with `changes.tombstone_retention` (default 7 days) shorter than its
+  topic's `retention.ms` or its log's `retain`, now fails each step, writing nothing: set
+  `changes.tombstone_retention` to at least the feed's (the message names the least that
+  covers it) before upgrading a loop that runs it.
+- **`source.postgres.horizon` refuses a table whose recorded position is not a transaction id.**
+  Such a table was read without `horizon`; the run now fails at the guard rather than past it.
+  Read it into a new table.
+- **A resync of a table in an object store reads under the table's `resync/` too.** A table's
+  own commits look for nothing new; a rebuild's (`<table>/resync/<name>`) do. On S3:
+  - each write to a rebuild looks for its `metadata/adoption.json` as it opens and before its
+    commit (one `HEAD` each, most often answered "not there"): `s3:GetObject` on that key, and
+    `s3:ListBucket` for its 404 (403 without). A look refused fails the step before it commits;
+  - each commit to a rebuild looks for its `adopted.json` just after its create:
+    `s3:GetObject` on `<table>/resync/<name>/adopted.json`, and `s3:ListBucket` for its 404.
+    A look refused keeps the commit and fails the step;
+  - the table's prune over a log lists `<table>/resync/` and reads, for each rebuild, its
+    `adopted.json`, its `metadata/adoption.json`, and its metadata or its `log-start.json`:
+    `s3:ListBucket` on that prefix and `s3:GetObject` under it. A read refused leaves the log
+    unpruned, and the step's report says why (`source.pruned.held.error`).
+
+  These take two grants, to be checked apart: `s3:GetObject` under the table's prefix, and
+  `s3:ListBucket`, which is granted on the bucket (for the prune, over `<table>/resync/`), not
+  on the table's keys. Access to every object under the table's prefix does not give it, and
+  without it a key not there is answered 403, so a look for the marker fails every write to a
+  rebuild. A role scoped to the table's `metadata/` and `data/` needs `<table>/resync/` added
+  to both before a resync of it starts, and before upgrading
+  a loop whose table follows a log with `retain`: its prune lists `resync/` on every step,
+  resync or not, and leaves the log unpruned while it may not. A rebuild is told by its key
+  alone: any table directly under a directory named `resync` (`s3://bucket/resync/orders`
+  too) is taken for one, and makes both looks. Upgrading such a table, give its role
+  `s3:GetObject` on those two keys and `s3:ListBucket` on the bucket first, or move it: a
+  look refused fails every write to it. Each adopted rebuild kept beside a table (as it must
+  be, its files the table's) adds one request to that table's every prune over a log: the look
+  for its record.
+- **A table's prune holds its log for a rebuild in an object store only from this version on.**
+  Upgrade what runs the table's own steps (its prune) before a rebuild of it in a store starts
+  over a log, and do not roll it back while one runs: an earlier version sees only rebuilds on a
+  disk, and may prune what such a rebuild has yet to read.
+- **A rebuild's first step on a disk stages its start under a name of its own**
+  (`log-start.json.<id>.tmp`) before linking it into place. An earlier version neither reads
+  such a staged copy (left by a step stopped as it wrote it) as a start nor removes it. Beside a
+  rebuild with a commit it is a harmless orphan, removed by this version's next step of that
+  rebuild. In a rebuild with no commit yet, an earlier version takes it for a file of its own
+  and refuses the rebuild's first step there: delete the copy, or the rebuild's directory
+  (it holds no commit), and run the step again.
+- **A rebuild's first step in an object store writes its start with a conditional create**, as
+  the rebuild's commits are written; an earlier version put it over whatever was there. A store
+  with conditional creates turned off (S3 with `AWS_CONDITIONAL_PUT=disabled`) refuses that
+  step, saying so, as it refuses the rebuild's commits.
+- **A table in a REST catalog that follows a log now prunes as a table in a store does.** Its
+  prune loads the table's location from the catalog and lists `<location>/resync/` on every
+  step that prunes, resync or not, where an earlier version read no rebuilds of a catalog's
+  table. Its store credentials need to list that prefix and read under it (on S3,
+  `s3:ListBucket` on it and `s3:GetObject` under it), as a store table's do: a read refused
+  leaves the log unpruned, and the report says why (`source.pruned.held.error`).
+- **A REST catalog that gives a table's location as a plain path now holds that table's log.**
+  A location that is a path on this machine (`/warehouse/ns/t`), not a URL (`file:/…`,
+  `s3://…`), is refused by the prune over the log, which then leaves the log unpruned and says
+  why (`source.pruned.held.error`), as it is by `sync --into` and `sync adopt`. An earlier
+  version pruned such a log without reading the table's rebuilds. Have the catalog give its
+  tables' locations as URLs.
+- **A compaction reads a column of a file with no field ids by the table's name mapping.** In a
+  table with `schema.name-mapping.default`, a field the mapping does not name is read from such
+  a file as null, as Iceberg's readers read it, where an earlier version took the file's column
+  of the field's current name; a required one refuses the compaction, naming the file and the
+  field. A table whose mapping leaves out a field such files hold: add the field's names to the
+  mapping before compacting it.
+- **A table 0.6 appended or merged onto after another engine's equality deletes** says
+  `total-equality-deletes: 0` in that snapshot's summary, and counts those deletes in
+  `total-position-deletes`. This version carries the count it finds, so the miscount lasts until
+  a compaction, which removes every delete. The total of the two, and so a sync step's
+  `deletes_since_compaction`, is right either way. Run `shapeshift compact` to set the counts
+  right at once.
+- **For library users, `ColumnSpec` has a field `default`, and `Transform` four variants.** A
+  `ColumnSpec` written as a struct literal sets `default: None`, and a `match` on `Transform` that
+  names every variant adds `EpochS`, `EpochMs`, `EpochUs` and `EpochNs` (or uses
+  `Transform::as_str`). A spec file is unchanged: `default` is optional.
+
+### Fixed
+
+- **`sync verify` reads a table with a `timestamptz` column.** It stopped with `Invalid timezone
+  "UTC"` on any such table, before comparing a row. A `timestamptz` in the key is still refused,
+  as it was.
+
+- **A CA certificate file that does not parse is refused without quoting it.** Kafka's TLS
+  (`source.kafka.tls.ca_file`), the Postgres source and the MySQL source passed on the PEM
+  parser's own words, which can quote a line of the file; each now says the file is not PEM
+  certificates, as the schema registry's already did. A read of the file that fails (a
+  directory named as one, say) keeps the system's words. A MySQL CA with no PEM in it is still
+  read as one DER certificate.
+- **A catalog `add-files` run no longer refuses a name mapping written again in other JSON.**
+  The re-check before the commit compared the property's text, so another writer's same
+  mapping with other spacing or key order refused the run (exit 75); it now compares the JSON
+  it holds. Reference: SPEC §7f.
+- **A damaged Parquet input is an error naming its column, not a panic.** A list's or a map's
+  offsets past their items, or a dictionary key past its values, were read as indexes, which a
+  damaged file could put out of range; both are now refused as the input's error, as any value
+  with no reading is.
+- **`add-files` records no null count where a file's footer claims more nulls than a count can
+  hold.** Summed over the row groups, such counts wrapped to a wrong number (or stopped a debug
+  build); the file's null count is now not known, as where a row group gives none.
+- **A local table reads a file recorded as a local `file:` URL** (`file:///p`, or `file:/p` as
+  Spark records one) at the path it names, rather than looking for a file of that name.
+- **A run recorded to a tape compares the sides' schema registries as the run itself does**
+  (`shapeshift-transition`, `tape`). A recorded side now passes on `subject`,
+  `resolves_schemas` and `lists_subjects`, and the tape holds their answers. Before, a run
+  through a tape, and its replay, compared no subjects, and counted a schema id the new side
+  lacks as unresolved rather than as a finding. A tape is now of version 3; one of version 2 is
+  still read, its sides answering as sides without a registry, as when it was made.
+  `Recorder::side` returns a `Result`: it writes the side's answers before the first call.
+- **A console connector's spool is cut back to its last whole line when the console starts.** A
+  post the console was writing when it stopped (never acknowledged) could leave half a line, and
+  the next post ran on from it into one line that no batch could read.
+- **A change feed ordered by `changes.order_by` whose run reads no change** (its source caught
+  up) no longer fails as "a plain merge" against the table's recorded order: it commits as the
+  feed's merge.
+- **A pulled source without `merge_on` kept only its last run's rows.** This affects a
+  source that reads on from the table's position into an Iceberg table:
+  - a Kafka topic;
+  - a database with a `cursor` (`strict: true`, since a `lookback` already needs `merge_on`);
+  - an endpoint with `incremental`.
+  Each such run read only what was new since the last, then replaced the table with it. The
+  position had moved past the earlier rows, so they were never read again. A run with nothing
+  new left the table empty. Such a run now adds to the table. A run with nothing new writes in
+  the table's own columns and leaves its rows as they are. A pull without a position re-reads
+  everything each run, and still replaces the table.
+- **`inspect` of a path that is not there names the path**, not a bare "No such file or
+  directory".
+- **`compact` or `expire` of a catalog's `<namespace>.<name>` without `--catalog`** says the
+  flag is needed, not only that the directory has no `metadata/version-hint.text`.
+- **A broken quality rule whose policy is `error` says "quality" once**:
+  `quality rule broken: record 2: rule …`, not `… record 2: quality: rule …`.
+- **A pulled run whose table's position moved while it read commits nothing.** An incremental
+  run (a topic, a database's table) resumes from the position its table records; if another
+  writer commits a different one before this run's commit (a resync's adoption, another run),
+  this run's rows, read from the old position, would have landed on a table that no longer
+  records it. It now exits 75, writing nothing, to be run again. (The check reads the table's
+  metadata once more before the commit: on an object store or a catalog, one more request.)
+- **A local commit whose metadata file could not be removed after a failed write keeps the
+  files it names.** On a file system without hard links a commit makes its metadata file, then
+  writes it; when that write or its sync failed, the commit removed its manifests and manifest
+  list and left the metadata file, which a reader could take for the table's, naming files
+  gone. It now removes that file. When it cannot, it keeps its manifests (the file may name
+  them) and says which file is left: whole, whether the version is published cannot be told;
+  part-written, the table cannot be read past it until it is removed by hand.
+- **A sync step's tombstones last as long as its feed keeps a change, or it is refused.** A
+  change read again for a key deleted before it is refused only while the key's tombstone
+  lasts, so a step whose `changes.tombstone_retention` (default 7 days) is shorter than the
+  topic's `retention.ms` (read with its head) or the log's `retain` now writes nothing and
+  names the least retention that covers it. A feed kept for good is held to nothing.
+- **`source.postgres.horizon` fails closed on a position it cannot compare.** A table's position
+  that is not a transaction id, or a horizon that does not read as one, stops the run instead
+  of skipping the check that a restored or moved database would otherwise pass. A server older
+  than Postgres 13 is refused by its version, and a table with no index that starts with its
+  `xid8` column is said in the run's log (each run then reads the whole table).
+- **A connector's signed ids sent early by the cap are counted, per connector.** The console's
+  log says which connector, and how many, once a minute.
+- **A prune that reads a rebuild as its first commit lands holds for it.** The prune reads a
+  rebuild's commit and, with none, its start; the rebuild's next step removes the start once a
+  commit names its position. A prune whose two reads crossed that commit and that step found
+  neither, held for nothing, and could delete what the rebuild had yet to read. Finding neither,
+  it now reads the rebuild's commit again, on a disk and in a store. SPEC §5c.
+- **A rebuild's first step that stops as it stages its start leaves no copy.** The start is
+  written under a name of its own and then linked into place. A write or sync of it that failed
+  (a full disk, say) left that copy beside the rebuild until the next step cleared it; the step
+  now removes it before it stops.
+- **A catalog commit whose answer was lost, its table made again meanwhile, keeps its files.**
+  Loaded again, the catalog's table by that name was another (another `table-uuid`), and the
+  commit was taken as refused: its files were deleted (an append's data files, an adoption's
+  manifests, tombstone file and marker), though the table it was sent to, renamed or dropped
+  with its files kept, may hold it. It is now an outcome that cannot be told: nothing is
+  deleted, nothing sent again, and the error says the table is another now. A run again of an
+  adoption whose own commit is refused by such a table keeps the earlier attempt's marker too.
+- **A compaction keeps the partition value of a file that left its partition column out.** A
+  file migrated into a table (from Hive, whose files keep their partition values in directory
+  names) often has no column for an identity partition field. A compaction rewrote its rows
+  with that column null, though Iceberg's readers read the value the file's manifest entry
+  records, and refused it outright when the column was required. It now writes that value, as
+  `check` and Iceberg's readers read it; so does `sync verify`'s read of the table's rows.
+- **A compaction finds a column of a file written with no field ids by the name mapping.** In
+  a file imported from Hive (no field ids), a compaction found a column only by its current
+  name, so one renamed since the import, which the table's name mapping records, was rewritten
+  as nulls; and in a file with ids, it took a column of the same name but another id (one
+  dropped and added again) for the field. It now places each column as `check` and Iceberg's
+  readers do: by id, else the partition value, else, in a file with no ids, by the names the
+  mapping gives (or the current name, with no mapping). So does `sync verify`'s read.
+- **A `double` column's bounds put `-0.0` before `0.0`.** A data file that held both recorded
+  whichever came first as both its lower and its upper bound, where Iceberg's spec orders
+  `-0.0` first, so a reader that prunes on `x = -0.0` could skip the file. The bounds now
+  follow IEEE 754's total order, as the spec has them.
+- **A snapshot onto a table with equality deletes counts them apart.** An append or a merge onto a
+  table another engine had written equality deletes into recorded `total-equality-deletes` as 0,
+  and counted those deletes in `total-position-deletes`. Each snapshot now carries its prior's
+  equality-delete count, and counts the rest of its delete manifests' deletes as position deletes.
+  A prior count past what the manifests hold (another writer's summary gone wrong) is warned of on
+  stderr, and taken as all of them; so is a prior summary that does not count them at all, whose
+  deletes are then all counted as position deletes. A table an earlier version wrote such a
+  snapshot onto keeps the count it wrote (the two totals still add up to every delete) until a
+  compaction, which removes them all.
+- **A merge matches a row in a file migrated without its partition columns.** A file migrated
+  into a table (from Hive, say) often leaves out its identity partition's columns, whose values
+  its manifest entry records. A merge keyed on such a column took the file for one that predates
+  it, with every key null, and skipped it: the merged row was written beside the one it should
+  have replaced. It now takes the column's value from the file's partition, as Iceberg's readers
+  do. A table merged into this way holds both rows: merge them again, or remove the older with
+  another engine.
+
+### Known limitations
+
+- **`sync verify --no-keys` keeps keys out of the report, not out of the source's reach.** To
+  confirm a difference, the second read asks the source for it by its key, an `extra`'s
+  included: a key the table holds and the source did not return. A source that logs statements
+  with their parameters records that key. A warning on stderr says so before it is sent, the
+  report's `extra_keys_sent` counts it, and no flag skips that read.
+
 ## [0.6.0] - 2026-11-29
 
 Cut from 0.6.0-rc.1, unchanged but for the version: what follows is what the release candidate
-held. The image is tagged `0.6.0` and `latest`.
+held. The image is tagged `0.6.0` and `latest`. What is under [Unreleased] above came after the
+candidate, and is 0.7's.
 
 ### Upgrading
 
@@ -1262,7 +2438,8 @@ build musl-static and ships as a single binary.
 - **Not in the engine:** no incremental / CDC, no scheduling, and no connectors — those
   belong to an orchestrator.
 
-[Unreleased]: https://github.com/lucheeseng827/shapeshift/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.3.0...v0.4.0

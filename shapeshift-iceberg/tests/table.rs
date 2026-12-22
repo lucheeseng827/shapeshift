@@ -19,6 +19,7 @@ fn build_batch() -> (shapeshift_core::SchemaRef, shapeshift_core::RecordBatch) {
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "amt".into(),
@@ -26,6 +27,7 @@ fn build_batch() -> (shapeshift_core::SchemaRef, shapeshift_core::RecordBatch) {
             ty: ColumnType::Float64,
             transform: None,
             required: false,
+            default: None,
         },
         ColumnSpec {
             name: "day".into(),
@@ -33,6 +35,7 @@ fn build_batch() -> (shapeshift_core::SchemaRef, shapeshift_core::RecordBatch) {
             ty: ColumnType::Date,
             transform: None,
             required: false,
+            default: None,
         },
     ];
     let mut sh = Shaper::new(cols, false).unwrap();
@@ -56,6 +59,7 @@ fn batch_ids(ids: &[i64]) -> (shapeshift_core::SchemaRef, shapeshift_core::Recor
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "amt".into(),
@@ -63,6 +67,7 @@ fn batch_ids(ids: &[i64]) -> (shapeshift_core::SchemaRef, shapeshift_core::Recor
             ty: ColumnType::Float64,
             transform: None,
             required: false,
+            default: None,
         },
     ];
     let mut sh = Shaper::new(cols, false).unwrap();
@@ -129,6 +134,57 @@ fn append_adds_a_snapshot_and_keeps_all_rows() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A table with no snapshot yet (one made with a schema and nothing written, as a catalog's
+/// create makes one) is appended to as one with a snapshot is: its first snapshot has no parent,
+/// and it holds the rows written, no others.
+#[test]
+fn append_onto_a_table_with_no_snapshot_writes_its_first() {
+    let dir = tmp_dir("no-snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (schema, batch) = batch_ids(&[1, 2]);
+    let mut s1 = IcebergSink::create(&dir, schema, Compression::Snappy, false, &[]).unwrap();
+    s1.write_batch(&batch).unwrap();
+    s1.finish().unwrap();
+    // Version 2: the same table with no snapshot (what a create with a schema leaves).
+    let v1 = dir.join("metadata/v1.metadata.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(&v1).unwrap()).unwrap();
+    meta["current-snapshot-id"] = json!(-1);
+    meta["snapshots"] = json!([]);
+    meta["snapshot-log"] = json!([]);
+    meta["refs"] = json!({});
+    std::fs::write(
+        dir.join("metadata/v2.metadata.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("metadata/version-hint.text"), "2").unwrap();
+    assert_eq!(inspect(&dir).unwrap().total_records, 0);
+
+    let (schema, batch) = batch_ids(&[3, 4, 5]);
+    let mut s2 = IcebergSink::create(&dir, schema, Compression::Snappy, true, &[]).unwrap();
+    s2.write_batch(&batch).unwrap();
+    assert_eq!(s2.finish().unwrap().rows, 3);
+    assert_eq!(version_hint(&dir), "3");
+    assert_eq!(
+        inspect(&dir).unwrap().total_records,
+        3,
+        "only the rows written"
+    );
+    let meta: serde_json::Value = serde_json::from_reader(
+        std::fs::File::open(dir.join("metadata/v3.metadata.json")).unwrap(),
+    )
+    .unwrap();
+    let snaps = meta["snapshots"].as_array().unwrap();
+    assert_eq!(snaps.len(), 1, "{snaps:?}");
+    assert!(
+        snaps[0]["parent-snapshot-id"].is_null(),
+        "the first snapshot has no parent: {snaps:?}"
+    );
+    assert_eq!(meta["current-snapshot-id"], snaps[0]["snapshot-id"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn append_with_mismatched_schema_is_rejected() {
     let dir = tmp_dir("append-mismatch");
@@ -150,6 +206,7 @@ fn append_with_mismatched_schema_is_rejected() {
         ty: ColumnType::Int64,
         transform: None,
         required: true,
+        default: None,
     }];
     let mut sh = Shaper::new(cols, false).unwrap();
     sh.push(&json!({ "id": 2 })).unwrap();
@@ -190,6 +247,7 @@ fn append_evolves_schema_by_adding_optional_columns() {
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "amt".into(),
@@ -197,6 +255,7 @@ fn append_evolves_schema_by_adding_optional_columns() {
             ty: ColumnType::Float64,
             transform: None,
             required: false,
+            default: None,
         },
         ColumnSpec {
             name: "region".into(),
@@ -204,6 +263,7 @@ fn append_evolves_schema_by_adding_optional_columns() {
             ty: ColumnType::String,
             transform: None,
             required: false,
+            default: None,
         },
     ];
     let mut sh = Shaper::new(cols.clone(), false).unwrap();
@@ -285,6 +345,7 @@ fn append_refuses_type_changes_and_new_required_columns() {
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "amt".into(),
@@ -292,6 +353,7 @@ fn append_refuses_type_changes_and_new_required_columns() {
             ty: ColumnType::String,
             transform: None,
             required: false,
+            default: None,
         },
     ];
     let sh = Shaper::new(cols, false).unwrap();
@@ -307,6 +369,7 @@ fn append_refuses_type_changes_and_new_required_columns() {
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "amt".into(),
@@ -314,6 +377,7 @@ fn append_refuses_type_changes_and_new_required_columns() {
             ty: ColumnType::Float64,
             transform: None,
             required: false,
+            default: None,
         },
         ColumnSpec {
             name: "must_have".into(),
@@ -321,6 +385,7 @@ fn append_refuses_type_changes_and_new_required_columns() {
             ty: ColumnType::String,
             transform: None,
             required: true,
+            default: None,
         },
     ];
     let sh = Shaper::new(cols, false).unwrap();
@@ -365,6 +430,7 @@ fn partitioned_table_writes_a_spec_and_a_file_per_partition() {
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "region".into(),
@@ -372,6 +438,7 @@ fn partitioned_table_writes_a_spec_and_a_file_per_partition() {
             ty: ColumnType::String,
             transform: None,
             required: false,
+            default: None,
         },
     ];
     let mut sh = Shaper::new(cols, false).unwrap();
@@ -428,6 +495,7 @@ fn hidden_partitioning_day_transform_end_to_end() {
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "event_at".into(),
@@ -435,6 +503,7 @@ fn hidden_partitioning_day_transform_end_to_end() {
             ty: ColumnType::Timestamp,
             transform: None,
             required: false,
+            default: None,
         },
     ];
     let mut sh = Shaper::new(cols, false).unwrap();
@@ -493,6 +562,7 @@ fn batch_id_region(
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "region".into(),
@@ -500,6 +570,7 @@ fn batch_id_region(
             ty: ColumnType::String,
             transform: None,
             required: false,
+            default: None,
         },
     ];
     let mut sh = Shaper::new(cols, false).unwrap();

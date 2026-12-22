@@ -7,7 +7,12 @@
 //! "snap"]`, so the zstd/brotli C codecs are never linked.
 //!
 //! Also exposes [`inspect`], a read-back that reports schema + row count — used by
-//! `shapeshift inspect` and as a self-contained round-trip check.
+//! `shapeshift inspect` and as a self-contained round-trip check — and [`ParquetRecords`],
+//! a Parquet file read as JSON records (`format: parquet` input).
+
+mod records;
+
+pub use records::ParquetRecords;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -117,6 +122,7 @@ impl Sink for ParquetSink {
             rows: self.rows,
             bytes,
             merge: None,
+            overwrite: None,
         })
     }
 }

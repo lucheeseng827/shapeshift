@@ -268,6 +268,25 @@ TSV and XML readers, `convert`, change feeds (`changes:`, tombstones), `--metric
 `postgres`), the console (`serve`), object storage and zstd stay behind off-by-default features:
 the lean binary links no network client and no database driver.
 
+**0.7 (main on 6 Dec 2026), with rustc 1.97.0:** 8,924,160 bytes (8.51 MiB) against 0.6.0's
+6,359,616 bytes (6.07 MiB) built the same way, **+40%**: still `static-pie` with no program
+interpreter, and still no network client, database driver or C code in it. Its dependency tree
+has 123 crates, shapeshift's own six among them, against 114. Thirteen are new, all pure Rust:
+`regex-lite` for `matches`, `ruzstd` for reading zstd-compressed Avro files, `arrow-ord`;
+`sha2` (which names a table's commits) with the six crates it depends on (`block-buffer`,
+`cpufeatures`, `crypto-common`, `digest`, `generic-array`, `typenum`); and `md-5` (the row
+digest of `sync verify`'s checksum) with `hybrid-array` and `const-oid`. Re-measured with them
+on 22 Dec, from a fresh `--locked` build of the release's code, the release binary is the same
+8,924,160 bytes: that digest is reached only by `sync verify`, whose code is compiled only with
+the `postgres` or `mysql` feature, so the linker drops it. Four are gone (`num`, `num-iter`,
+`num-rational`, `static_assertions`). Most of the growth is 0.7's own code in the default build:
+Avro and Parquet input, quality rules, and the `check`, `plan`, `add-files` and `sync` commands.
+The sources `sync` reads (Postgres, MySQL, Kafka), the log source and the referee stay behind
+their features.
+
+**The runs.** They were measured on the earlier, ~4.0 MB build named above, and have not been
+re-run since; the sizes in the paragraphs above are later builds':
+
 | bench | rows | input | wall | rows/s | input MB/s | peak RSS |
 |---|---|---|---|---|---|---|
 | jsonl→parquet | 10,000 | 1.5 MB | 0.06s | 157,980 | 24.3 | 9.9 MiB |
@@ -507,6 +526,70 @@ arms equally; the figure is the median of 6.
 - The drifting rows here are cheaper in absolute terms because that spec declares one column
   (`id`) instead of eight — compare down the `vs ignore` column, not across the rows.
 
+### Quality rules: what a typical rule set costs
+
+`quality:` checks every row a run writes against the spec's rules. **A different machine from the
+tables above: Intel Xeon @ 2.10 GHz (4 cores), rustc 1.97.0, the lean glibc release build
+(`cargo build --release -p shapeshift-cli`), 1,000,000 rows / 157 MB of the
+`benchmarks/bench.py` shape → Parquet, `schema: strict` with seven declared columns.** The run is
+clean: every row passes every rule, the case every healthy run is. Runs are interleaved A/B/A/B,
+the figure is the median of 6, peak RSS by `wait4` (29 Nov 2026).
+
+| run | median wall | vs no rules | peak RSS |
+|---|---|---|---|
+| no rules | 1.93s | 1.00× | 21.5 MiB |
+| six rules: `not_null`, `range`, `accepted_values`, `matches`, `unique`, `max_lateness` | 2.80s | **1.45×** | 48.6 MiB |
+
+Each rule alone, the median of 4:
+
+| rule | vs no rules | peak RSS |
+|---|---|---|
+| `not_null(id)` | 1.02× | 21.4 MiB |
+| `range(amount)` (`min: 0, max: 1000`) | 1.04× | 22.6 MiB |
+| `accepted_values(plan)` (three values) | 1.02× | 21.0 MiB |
+| `max_lateness(event_at)` | 1.03× | 21.7 MiB |
+| `unique(id)` | 1.14× | 48.9 MiB |
+| `matches(name)` (`^[A-Z][a-z]+$`) | 1.29× | 21.5 MiB |
+
+- **Four of the six cost a few percent each**, near the noise: a rule compares a cell the shaper
+  has already coerced, and allocates nothing.
+- **`unique` costs about 10–14% and 27 MiB** (another round of the same runs gave 1.10×): it
+  hashes each key once (seeded afresh each run) into a set of at most 1,000,000 keys, which holds
+  18 MiB and briefly 27 MiB as it last grows. Past a million keys it checks no more rows, and says
+  so.
+- **`matches` costs about 22–29%** (the other round gave 1.22×). Its engine is `regex-lite`, which
+  has no lazy DFA: about 0.27 µs to match a five-letter name, 1 µs an email address. The full
+  `regex` crate matched the same in 21 ns and 37 ns in a micro-benchmark, and would add 0.64 MiB to
+  the lean binary, where `regex-lite` and the rest of `quality:` add 108 KiB (6,317,504 → 6,428,400
+  bytes). The lean binary's size won; a spec that needs fast patterns on every row should know
+  the price.
+- With no `quality:`, the hot loop does no quality work at all: the shaper holds no rules.
+
+### Checking a table (`check`): the rules without the parsing
+
+`check` runs the same rules over a table's rows as Parquet holds them, with no JSON to parse in
+front of them. **The machine of the quality table above (Intel Xeon @ 2.10 GHz, 4 cores), the
+lean release build, an Iceberg table of the same 1,000,000 rows (one 20 MB data file, written by
+`shape`).** Median of 5, peak RSS by `wait4`, process start included (29 Nov 2026).
+
+| check | median wall | peak RSS |
+|---|---|---|
+| no rules, freshness only (`event_at`) | 0.043s | 14.0 MiB |
+| `not_null(id)` | 0.042s | 14.2 MiB |
+| `range(amount)` | 0.044s | 14.2 MiB |
+| `accepted_values(plan)` | 0.039s | 14.2 MiB |
+| `max_lateness(event_at)` | 0.043s | 14.2 MiB |
+| `unique(id)` | 0.160s | 35.6 MiB |
+| `matches(name)` | 0.463s | 14.2 MiB |
+| the six together | 0.731s | 38.2 MiB |
+
+- **A cheap rule costs what reading its column costs**: one column of a million rows in about
+  40 ms, near the process's own start. Only the columns the rules name are fetched.
+- **`unique` and `matches` are the whole of the rest**, as in a run: `unique` hashes each key
+  into its bounded set (21 MiB more), and `matches` is `regex-lite` at about 0.42 µs a name.
+- A check of the whole table reads every live row. `--since` reads only the files the newer
+  snapshots added, so a check every few minutes reads what those minutes wrote.
+
 ### Row filter (`where`): what testing every record costs
 
 `where` is tested on every record before it is shaped. **A different machine from the tables above
@@ -546,6 +629,64 @@ as shipped)**, the binary before and after the check, interleaved, median of the
   above it.
 - The same input with one line nested 50,000 deep: before, `stack overflow, aborting`; after,
   `parse_errors=1` and the other rows land.
+
+### Avro and Parquet input: what a binary format costs
+
+The same 1,000,000 rows (an id, two strings, a float, a timestamp) as JSON Lines (108 MB), as
+Parquet from pyarrow (Snappy, 20 MB) and as an Avro container file from fastavro (Snappy, 18 MB),
+each shaped by the same strict spec into Parquet. **The machine of the quality tables (Intel
+Xeon @ 2.10 GHz, 4 cores), the lean release build, a local disk.** Median of 3 (29 Nov 2026).
+
+| input | wall | peak RSS |
+|---|---|---|
+| JSON Lines | 1.02 s | 27 MiB |
+| Parquet | 1.95 s | 32 MiB |
+| Avro | 1.96 s | 25 MiB |
+
+- **Memory is bounded the same way:** a Parquet input is read 8,192 rows at a time, an Avro one a
+  block at a time (a block may inflate to 256 MiB at most).
+- **The binary formats are slower than JSON for now.** A record from either is built as a JSON
+  value, written out and taped, as a CSV or XML row is, while JSON Lines are taped as they are
+  read. Decoding alone (`convert … -o /dev/null`) takes 1.07 s for the Parquet file and 1.11 s for
+  the Avro one, against 1.36 s for the JSON Lines. Writing each record straight onto the tape, with
+  no value in between, is the next step: taken for Avro and for Parquet (below).
+
+**Avro straight onto the tape (5 Dec 2026).** An Avro datum is now decoded onto the tape itself:
+no value is built and no text parsed, and its strings point into the block they were read from.
+The same shape of files, made again by the same recipe (fastavro, Snappy: 20.6 MB of Avro, 115 MB
+of JSON Lines), the same strict spec into Parquet. **Another machine: Intel Xeon @ 2.30 GHz, 4
+cores, the lean release build, a local disk.** Median of 3; the binaries before and after are
+built from consecutive commits.
+
+| input | wall | peak RSS |
+|---|---|---|
+| JSON Lines | 0.97 s | 27 MiB |
+| Avro, a value written out and taped (before) | 1.91 s | 25 MiB |
+| **Avro, straight onto the tape** | **1.23 s** | **25 MiB** |
+
+- **The same output, byte for byte.** The Parquet each binary shaped from this file is the same
+  file, and so it is for a file of every Avro type (records within records, maps with their keys
+  out of order and one given twice, arrays, unions, enums, decimals, dates, times, timestamps,
+  bytes), shaped by a spec and inferred.
+- **What is left between Avro and JSON Lines** is building the tape as the value path left it:
+  each object's entries in key order (a record's fields are reordered for every datum, from an
+  order worked out once from its schema), and a timestamp's text, which the reader makes.
+
+**Parquet straight onto the tape (5 Dec 2026).** A Parquet row is now written onto the tape from
+its batch's columns: no value is built, and its strings point into the batch. The same rows as a
+Parquet file (pyarrow, Snappy, 18.4 MB), the same strict spec, the same machine as the Avro run
+above; median of 3, the binaries before and after built from consecutive commits.
+
+| input | wall | peak RSS |
+|---|---|---|
+| JSON Lines | 1.01 s | 25 MiB |
+| Parquet, a value written out and taped (before) | 1.73 s | 30 MiB |
+| **Parquet, straight onto the tape** | **1.16 s** | **31 MiB** |
+
+- **The same output, byte for byte**, again: this file, and a file of every kind of column (structs
+  with their fields out of order and structs within them, lists, maps with their keys out of
+  order and maps of integer keys, a dictionary, decimals, dates, times, timestamps, binary,
+  unsigned integers past `i64::MAX`), shaped by a spec and inferred.
 
 ### Upsert (`--merge-on`): what a merge costs over an append
 
@@ -589,6 +730,55 @@ rows (10 MB): 50,000 updates to keys already in the table and 50,000 new keys. T
 - Correctness is checked separately, by
   [`examples/merge/verify_duckdb.py`](./examples/merge/verify_duckdb.py) (randomized deltas against a
   plain-Python model, every snapshot time-travelled through DuckDB).
+
+### A merge whose keys outgrow memory: the key map spilled
+
+A merge holds an entry for each distinct key its write changes. Past `SHAPESHIFT_MERGE_MEMORY`
+(1 GiB of keys by default), it writes them to 64 partition files by key hash. Its one scan of the
+table then sends the rows a Bloom filter of the write's keys may hold to their key's partition,
+and the partitions are judged one at a time. **The machine of the quality tables (Intel Xeon @
+2.10 GHz, 4 cores), the lean release build, a local disk: 2,000,000 changes at random keys
+(1,460,160 distinct, 973,198 of them in the table) merged into a 2,000,000-row table.** Median of
+3, a fresh copy of the table each run, peak RSS by `wait4` (29 Nov 2026).
+
+| `SHAPESHIFT_MERGE_MEMORY` | wall | peak RSS | spilled |
+|---|---|---|---|
+| default (1 GiB): held in memory | 3.44 s | 239 MiB | 0 |
+| 256 MiB: still under it | 3.38 s | 240 MiB | 0 |
+| 64 MiB | 3.32 s | **105 MiB** | 75 MB |
+
+- **The same merge, in less than half the memory, in the same time.** The spilled run reported the
+  same counts (the tests below hold the deletes themselves to the in-memory result). What it still holds is the write path's own row
+  groups, the filter (10 bits a change), one partition at a time, and the positions it deletes
+  (8 bytes each).
+- **The spill costs a write and two reads of its own files**, sequential and on local disk; here
+  that cost no measurable time.
+- Checked by running every merge test, and both DuckDB model-checks
+  (`examples/merge/verify_duckdb.py`, `examples/changes/verify_duckdb.py`), with
+  `SHAPESHIFT_MERGE_MEMORY=0`, which spills from the first key. A unit test also holds a
+  spilled change feed (deletes, repeated keys, stale versions, tombstones) to the in-memory result,
+  spilled from the first key and part-way through the write.
+
+### One large file, read by every reader
+
+A merge reads the table's key columns a file per reader, so a table compacted into one large file
+was read by one reader while the others waited. A file its manifest records at 16 MiB or more is
+now read a row group per reader: its footer first, then each row group a piece of work, each
+starting at its own position in the file and skipping the positions already deleted there. **The
+machine of the quality tables (Intel Xeon @ 2.10 GHz, 4 cores), the lean release build, a local
+disk: a 10,000,000-row table in one 63 MB data file, merged with 100,000 changes at random keys
+(99,489 of them in the table).** Median of 5, a fresh copy each run (29 Nov 2026).
+
+| readers | wall | peak RSS |
+|---|---|---|
+| 1 (`SHAPESHIFT_READERS=1`: the old reading of one file) | 1.046 s | 37 MiB |
+| 4 (the local default), a row group each | **0.366 s** | 44 MiB |
+
+- **2.9× on 4 cores**, for 7 MiB: each reader holds one row group's key chunks.
+- The same rows replaced either way. A test holds the deletes of a file read in pieces (a row
+  group each, by 3, 4 and 8 readers, in memory and spilled) to one reader's; a mutant that starts
+  each piece at position 0 fails it.
+- Smaller files are read whole, as before: opening every footer first would hold one per file.
 
 ### Merging into an object-store table: reads in parallel
 
@@ -789,6 +979,274 @@ merges) so every file it names lives under it. Sizes are every file under the ta
 - The model-check expires after every compaction (keeping the newest 1-3 snapshots), time-travels
   every snapshot before it goes and every one left after, on local, `file://` and S3 (moto).
   A build that deletes files a retained snapshot still reads fails it with a missing manifest.
+
+### Following a Kafka topic: lag under a burst
+
+A table follows a topic the way a scheduler runs it: `shape --from kafka://…` every 5 s, while
+[`examples/kafka/soak.py`](./examples/kafka/soak.py) produces 200 records a second for 300 s,
+and 2,000 a second from 60 s to 180 s (shapeshift-kafka's `steady` example: 3 partitions,
+JSON records of about 60 bytes, uncompressed). Each run's `sync` report gives the lag. The
+machine above (4 vCPU Intel Xeon @ 2.10 GHz, local disk), the glibc release build with the
+`kafka` feature, rustc 1.97.0; one Apache Kafka 3.9.2 broker (KRaft) on the same machine.
+
+| runs | produced, and in the table | lag before the burst | lag at its peak | lag back where it was | one run, steady / in the burst |
+|---|---|---|---|---|---|
+| bounded: `--max-records 5000`, so 1,000 records a second at most | 276,000; 276,000, each once | ≤ 21 records, 0.0 s | **118,556 records, 122 s** | **146 s** after the burst ended | 1,000 records in 0.019 s / 5,000 in 0.14 s |
+| unbounded | 276,000; 276,000, each once | ≤ 20 records, 0.0 s | 207 records, 0.1 s | at the next run | 1,000 records in 0.022 s / 10,000 in 0.062 s |
+
+- **A bound is a capacity, and the lag says when the load passes it.** At 1,000 records a
+  second, the burst's 2,000 built a backlog of 1,000 a second for 120 s, and the 800 a second
+  left after it drained that in 146 s, as the arithmetic says (150 s). The lag in seconds went
+  on rising after the backlog peaked: runs read oldest first, so the burst's last records
+  waited longest.
+- **Unbounded, a run takes what it finds, and the lag is about one run's length.** At the
+  burst's height a run took 10,000 records in 0.062 s: about 150,000 records a second of run
+  time, with the process start, the topic's head and the commit in it. The bounded runs, at
+  5,000 records each, applied about 40,000 a second of their run time.
+- **Nothing lost or doubled:** in both, the table held each record produced once
+  (`shapeshift inspect`'s count, and the runs' new records added up).
+- **The newest record's age** stayed under 0.11 s while the producer ran, and grew by the
+  second once it stopped. That is what tells a stopped capture from a quiet source: with
+  nothing waiting, the lag reads 0 either way.
+- **Not measured here:** an object store or a catalog (each run is one commit there too), a
+  change feed merged by key (`changes:`), a broker across a network, and hours of load.
+
+```bash
+cargo build --release -p shapeshift-cli --features kafka
+cargo build --release -p shapeshift-kafka --features write --example steady
+python3 examples/kafka/soak.py --bin target/release/shapeshift \
+    --steady target/release/examples/steady --brokers 127.0.0.1:9092 \
+    --rate 200 --seconds 300 --burst-at 60 --burst-for 120 --every 5 --max-records 5000
+```
+
+### Refereeing a copied topic (`transition check`): two clusters
+
+How fast `shapeshift transition check` compares a topic with its copy on another cluster, as in
+a move from one Kafka cluster to another. Two Apache Kafka 3.9.2 brokers (KRaft), one for each
+side. shapeshift-kafka's `load` example writes the same records to both: 3 partitions, 200-byte
+JSON values, one millisecond apart. So the copy is exact and keeps its offsets. Each
+configuration runs once, with every journal entry synced, through
+[`shapeshift-transition/examples/broker_rate.py`](./shapeshift-transition/examples/broker_rate.py),
+which takes the peak memory from the operating system.
+
+The machine: 16 threads of an AMD Ryzen 9 8945HS, 39 GiB, a local disk, Podman on
+Windows (WSL 2). The release build with the `transition` feature, rustc 1.100.0. Both brokers
+and the referee share the machine, so the times are all of them. Every run was `proven`.
+
+| Records | Compression | Run | Ranges | Time | Records a second | Peak memory | Journal |
+|---|---|---|---|---|---|---|---|
+| 1,000,000 | none | a sample of 300,000 | 302 | 1.6 s | 187,000 | 12 to 14 MiB | 136 KiB |
+| 1,000,000 | none | all, `range: 1000` | 1,002 | 5.3 s | 189,000 | 15 to 17 MiB | 447 KiB |
+| 1,000,000 | none | all, `range: 10000` | 102 | 3.4 to 3.6 s | 280,000 to 291,000 | 17 MiB | 47 KiB |
+| 1,000,000 | snappy | a sample of 300,000 | 302 | 1.3 s | 228,000 to 233,000 | 28 MiB | 136 KiB |
+| 1,000,000 | snappy | all, `range: 1000` | 1,002 | 4.0 to 4.2 s | 241,000 to 249,000 | 28 MiB | 447 KiB |
+| 1,000,000 | snappy | all, `range: 10000` | 102 | 2.3 to 2.4 s | 422,000 to 437,000 | 31 MiB | 47 KiB |
+| 10,000,000 | snappy | all, `range: 1000` | 10,002 | 40.7 s | 246,000 | 64 MiB | 4.4 MiB |
+| 10,000,000 | snappy | all, `range: 10000` | 1,002 | 22.2 s | 450,000 | 31 MiB | 452 KiB |
+| — | — | a finished journal, asked again | — | 0.004 to 0.012 s | — | 12 MiB | — |
+
+The 1,000,000-record rows ran twice each, and ranges show both runs.
+
+- **Two clusters cost about what one does.** The same runs with the topic and its copy on one
+  broker, in the same session, were within 7% of these: on one machine, a second cluster is
+  a second client and its own fetches.
+- **Snappy reads faster than plain:** fewer bytes cross for the same records.
+- **A full read of a large topic wants a larger `range`.** At 10,000,000 records, `range: 10000`
+  read twice as fast as `range: 1000` and held a flat 31 MiB, where `range: 1000` held 64 MiB.
+  A run keeps each range's entry until its verdict, so memory grows with the ranges read, not
+  with the records.
+- **A sample's time hardly moves with the topic:** 300,000 records took 1.3 s from a topic of
+  1,000,000 and 1.35 s from one of 10,000,000.
+- **Not measured here:** brokers across a network (each range is at least two round trips),
+  TLS, hundreds of partitions, larger records, and a copy that does not keep its offsets.
+
+```bash
+cargo build --release -p shapeshift-cli --features transition
+cargo build --release -p shapeshift-kafka --features write --example load
+python3 shapeshift-transition/examples/broker_rate.py --bin target/release/shapeshift \
+    --load target/release/examples/load --brokers old-0:9092 --new-brokers new-0:9092 \
+    --records 1000000 --compression snappy
+```
+
+### Copying a topic as it is (`source.kafka.format: raw`)
+
+What a copy of a topic costs (SPEC §2.9), against landing the same topic the usual way, each
+value a row. [`examples/kafka/copy_rate.py`](./examples/kafka/copy_rate.py) produces 1,000,000
+records with shapeshift-kafka's `load` example: 3 partitions, keys `k<n>`, 200-byte JSON
+values, uncompressed. It then copies them in runs of at most 100,000, one after another, until
+a run finds nothing new. Two kinds of value: padded with `x` (compresses to almost nothing),
+and padded with letters and digits that hardly compress (`LOAD_PAD=random`).
+[`examples/kafka/soak.py`](./examples/kafka/soak.py) `--raw` measures the lag. Same machine as
+above (16 threads of an AMD Ryzen 9 8945HS, Podman on Windows), the release build with the
+`kafka` feature, rustc 1.100.0, one Apache Kafka 3.9.2 broker (KRaft) on the same machine. Each
+row ran four times (the JSON rows five), in sessions of the same day, and gives the range. The peak is the
+largest any one copy run reached, each run measured on its own. The machine is a laptop shared
+with other work, and its rates moved between sessions by up to three times (most for the raw
+copy of values that hardly compress), so the lower end is the one to plan by.
+
+| Values | Landed as | Runs | Time | Records a second | Records' bytes a second | Peak memory | On disk |
+|---|---|---|---|---|---|---|---|
+| padded with `x` | `raw` | 11 | 8.2 to 10.2 s | 98,000 to 121,000 | 19.4 to 23.9 MiB | 61 to 65 MiB | 33 MB, 0.16 of the records' bytes |
+| padded with `x` | `json` | 11 | 4.1 to 5.8 s | 171,000 to 242,000 | 33.8 to 47.8 MiB | 33 to 34 MiB | 6 MB |
+| hardly compressible | `raw` | 11 | 8.8 to 26.0 s | 38,000 to 114,000 | 7.6 to 22.5 MiB | 60 to 64 MiB | 208 MB: **0.96 of the topic's 218 MB log** |
+| hardly compressible | `json` | 11 | 4.6 to 6.3 s | 160,000 to 217,000 | 31.5 to 42.7 MiB | 45 to 46 MiB | 189 MB |
+
+- **A copy keeps up with a busy topic.** Under a steady 10,000 records a second
+  (`soak.py --raw --rate 10000 --burst-for 0 --every 5 --max-records 100000`), for 120 s twice
+  and 90 s twice, a run took a median of 0.36 to 0.43 s for its 41,000 to 50,000 records. The
+  copy was `level` after every run, the lag peaked at 4,109 to 5,285 records (0.4 to 0.5 s),
+  and the copy held as many rows as were produced (1,200,000 twice, 900,000 twice); in the
+  900,000-record soaks, no identity twice and every partition the topic's (what that shows,
+  below).
+- **A raw record costs one and a half to nearly six times a JSON one:** its key and value
+  cross as base64 and are decoded back to bytes, and its headers are a JSON column; the more
+  of the value there is to carry as bytes, the more it costs. At 38,000 to 121,000 records a
+  second it still has four to twelve times the 10,000 a second asked of it, so the copy goes
+  through the shaper as it is: building the batch straight from the records is not needed for
+  this.
+- **On disk, a copy is about the topic.** Values that hardly compress land at 0.96 of the
+  topic's log segments: Parquet's columns and Snappy against Kafka's uncompressed batches with
+  their per-record headers. Values that compress land smaller, as Parquet finds the repeats.
+- **What each run's check shows,** in the last two sessions' copies and in the 90 s soaks:
+  - the table held as many rows as were produced, and the runs' new records added up to that;
+  - `shapeshift check` found no identity twice (`unique` on a raw copy's `partition` and
+    `offset`, on a JSON row's `id`);
+  - in the last session it also found every identity within bounds (`range`): a JSON row's `id`
+    below the count; in the raw copies, the partition among the topic's and the offset within
+    the largest partition's; in the raw soak, the partition only (its producer does not say
+    how many records each partition got, so there is no offset bound to give). The JSON copies
+    were checked again with every `id` present (`not_null`). A raw copy's `partition` and
+    `offset` are required columns, never null.
+
+  For JSON rows that proves every record landed once: N present, distinct ids below N are the N
+  produced. For a raw copy it is a bound, not a proof that every record landed: no identity
+  twice, and none out of the bounds checked; with partitions of unequal counts (or, in the
+  soak, no offset bound at all) the bounds admit identities no record has. Equal totals
+  alone would not show even that, as a lost record and a doubled one cancel out. `unique` keeps
+  at most 1,000,000 keys, and the scripts refuse a check it cut short, so a run checked this way
+  holds at most 1,000,000 records: hence the 90 s soaks. The first two sessions, and the 120 s
+  soaks, checked the totals only.
+- **Not measured here:** a producer's compressed batches (the copy reads them decompressed),
+  larger records, many partitions, an object store, and a broker across a network.
+
+```bash
+cargo build --release -p shapeshift-cli --features kafka
+cargo build --release -p shapeshift-kafka --features write --example load --example steady
+LOAD_PAD=random python3 examples/kafka/copy_rate.py --bin target/release/shapeshift \
+    --load target/release/examples/load --brokers 127.0.0.1:9092 \
+    --records 1000000 --value-bytes 200 --max-records 100000 --format raw
+python3 examples/kafka/soak.py --bin target/release/shapeshift \
+    --steady target/release/examples/steady --brokers 127.0.0.1:9092 \
+    --rate 10000 --seconds 90 --burst-for 0 --every 5 --max-records 100000 --raw
+```
+
+### Memory and CPU over a session: shape, push ingest, sync
+
+What one session asks of the machine, process by process. This is the baseline that later runs
+change one parameter at a time against: partitions, topics, Kafka nodes, chunk sizes, record
+counts. [`examples/bench/session/`](./examples/bench/session/) runs it: one Postgres 16, one
+Apache Kafka 3.9.2 node (KRaft) and the feed topic with one partition, all on the same machine.
+CPU time and wall time are each process's whole life, from the kernel's accounting (`times`
+in a shell that only waits for it); mean CPU is the one over the other, and 100% is one core.
+Memory is sampled every 200 ms from `/proc`. Peak is the kernel's `VmHWM`, so a spike between
+two samples still counts; the mean RSS is over the samples. The peak CPU (~) is the highest
+rate between two samples, an estimate.
+
+The machine: 16 threads of an AMD Ryzen 9 8945HS, 39 GiB, a local disk, Podman on Windows
+(WSL 2). The glibc release build with `serve`, `postgres` and `kafka` (the workshop's lab image),
+0.7.0-dev. One run, checked as it ends: every posted record in the table, and the table's rows
+and changed rows as many as were seeded and fed. Earlier runs of `shape` held the same memory
+to within 1 MiB.
+
+| Scenario | Peak memory | Mean memory | CPU mean / peak (~) | CPU time | Wall |
+|---|---|---|---|---|---|
+| `shape`, 1,000,000 records, appended | 21 MiB | 17 MiB | 132% / 144% | 1.09 s | 0.82 s |
+| `shape --merge-on id`, 1,000,000 new keys | 156 MiB | 74 MiB | 150% / 197% | 1.95 s | 1.30 s |
+| `shape --merge-on id`, the same 1,000,000 keys updated | 173 MiB | 97 MiB | 138% / 197% | 2.34 s | 1.70 s |
+| `serve --ingest-addr`: 100 posts of 5,000 records (500,000), flushed at 4 MiB or 5 s | 44 MiB | 39 MiB | 37% / 106% | 1.68 s | 4.58 s (posted in 3.1 s, all in the table at 4.5 s) |
+| `sync`, the first step (the first seed chunk of 30,000, before any change) | 85 MiB | 48 MiB | 85% | 0.27 s | 0.32 s |
+| `sync`, the whole session: a 500,000-row table seeded in chunks of 30,000, with 50,000 changes fed after the first step, 17 steps to level | 85 to 92 MiB (each step) | 52 MiB | 87% / 97% | 4.78 s | 5.50 s in the steps; 8.9 s elapsed |
+
+- **An append holds about 20 MiB whatever its size.** A merge holds its key map and the matched
+  rows. That is the 156 to 173 MiB here, for a million keys; [the merge above](#upsert---merge-on-what-a-merge-costs-over-an-append)
+  and [the spilled key map](#a-merge-whose-keys-outgrow-memory-the-key-map-spilled) give the cost
+  as keys grow.
+- **The ingest listener stays flat at about 44 MiB** while it takes 500,000 records in 3.2 s.
+  Batches are spooled to disk and committed in the background, and the last was in the table
+  1.4 s after the last post. Three posts met a full spool (HTTP 503) and were sent again with the
+  same `Idempotency-Key`. All 500,000 records landed, each once. The run stops at the last
+  commit, so its mean CPU includes the start and the wait for the last batch.
+- **A sync session is mostly its steps' work:** 4.78 s of CPU in 5.50 s over 17 processes,
+  about 0.3 s each, start and exit included. The session took 8.9 s by the clock: the rest is
+  the harness making and producing the 50,000 changes, and starting each step. Sampled every 200 ms, the same steps had read as
+  3.5 s; a short process does much of its work before the first sample or after the last.
+- **A sync step's memory follows its chunk, not the table.** Each step reads one chunk of the
+  seed and the changes that came in meanwhile, merges them, and exits. Every step held 85 to
+  92 MiB. With `chunk: 50000`, each step held 131 to 137 MiB, but that session stopped at its
+  eleventh step on an open bug: a seed whose last chunk is full (500,000 rows in chunks of
+  50,000) is refused as a plain merge into a table ordered by `cdc_lsn`.
+- **Three Kafka nodes and three partitions changed nothing at this size.** The same sync, with
+  the feed over three partitions on three nodes (replication 3, changes keyed by id): 17 steps
+  to level, every row and change in the table, 86 MiB at most, 4.63 s of CPU in 5.49 s. Fifty
+  thousand changes are a small feed; this is the first point of that axis, not its answer.
+- **Short steps are coarsely sampled.** At 200 ms, a step of 0.3 s has one or two samples, so
+  its mean memory and peak CPU are rough. Its peak memory (`VmHWM`) and its CPU and wall time
+  are not: the kernel keeps them over the whole process.
+- **Not measured here:** more partitions or topics in the feed, more Kafka nodes, a broker
+  across a network, an object store or a catalog as the target, and the seed and changes of
+  several tables at once. Partitions and nodes are parameters the harness already takes, and
+  the next rows to add.
+
+```bash
+examples/bench/session/run.sh                          # this baseline
+BROKERS=3 PARTITIONS=6 examples/bench/session/run.sh    # one parameter at a time from here
+```
+
+#### Latency: how long a record takes to be readable
+
+The same session's third dimension. A record's latency runs from its own start to the commit of
+the first snapshot that holds it, so it is the time until a reader can see it.
+[`latency.py`](./examples/bench/session/latency.py) reads the table as of each snapshot, oldest
+first, and takes the commit time where each key first shows. The start is:
+
+- **write (`shape`):** when the run began. All of a run's records become readable at its one
+  commit.
+- **push ingest:** when the record's post was first sent. A post sent again after a 503 counts
+  the wait.
+- **sync:** when the change was made in Postgres (`clock_timestamp()` in the update).
+
+All clocks are the same machine's. One run of the baseline, the machine and build above, and
+every record and change accounted for (none missing):
+
+| Scenario | Records | Commits | p50 | p90 | p99 | Max |
+|---|---|---|---|---|---|---|
+| `shape`, 1,000,000 appended | 1,000,000 | 1 | 0.81 s | | | |
+| `shape --merge-on id`, 1,000,000 new keys | 1,000,000 | 1 | 1.09 s | | | |
+| `shape --merge-on id`, 1,000,000 keys updated | 1,000,000 | 1 | 1.51 s | | | |
+| push ingest: 100 posts of 5,000, sent as fast as taken, flushed at 4 MiB or 5 s | 500,000 | 4 | 0.82 s | 1.25 s | 1.78 s | 1.80 s |
+| push ingest: the same, a post every 200 ms (`POST_EVERY_MS=200`) | 500,000 | 11 | 1.22 s | 2.11 s | 5.81 s | 6.03 s |
+| sync, changes made during the seed (50,000 at once after the first step; steps back to back) | 50,000 | 17 | 1.45 s | 1.61 s | 1.65 s | 1.65 s |
+| sync, following once level: 200 changes a second for 30 s, a step every 5 s | 5,880 | 8 steps | 2.57 s | 4.57 s | 5.03 s | 5.04 s |
+| sync, following: the same, a step every 1 s (`SYNC_EVERY=1`) | 5,880 | 31 steps | 0.54 s | 0.94 s | 1.03 s | 1.03 s |
+
+- **A batch write's latency is its run.** `shape` makes every record readable at once, when it
+  commits, so its latency is its wall time.
+- **Push ingest seals on size or on time.** Posted as fast as they were taken, 4 MiB filled
+  quickly: four commits, and no record waited more than 1.8 s. Spaced 200 ms apart, the batches
+  were smaller and more numerous (11 commits). The tail is the last batch: nothing came after it
+  to fill it, so it waited the full `flush_seconds` (5 s). `FLUSH_SECONDS` sets that tail.
+- **Following, latency is the schedule.** A change waits for the next step, then for that
+  step's run. With a step every 5 s, the median change waited about half the interval and the
+  slowest the whole of it. With a step every 1 s, every change was readable within 1.03 s. A step
+  that finds the table level and a little behind takes 0.03 to 0.2 s and about 13 MiB. It merges
+  only the changes it reads, not the table.
+- **A step reads up to the head it saw when it started.** A change that arrives during a step
+  waits for the next one. That is why the first following step can find nothing new.
+
+```bash
+SCENARIOS=ingest POST_EVERY_MS=200 FLUSH_SECONDS=2 examples/bench/session/run.sh
+SCENARIOS=sync SYNC_EVERY=1 CHANGE_RATE=2000 examples/bench/session/run.sh
+```
 
 ---
 

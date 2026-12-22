@@ -15,6 +15,7 @@ fn cols() -> Vec<ColumnSpec> {
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "amt".into(),
@@ -22,6 +23,7 @@ fn cols() -> Vec<ColumnSpec> {
             ty: ColumnType::Float64,
             transform: None,
             required: false,
+            default: None,
         },
     ]
 }
@@ -150,6 +152,7 @@ fn append_evolves_schema_object_store() {
         ty: ColumnType::String,
         transform: None,
         required: false,
+        default: None,
     });
     let mut sh = Shaper::new(wide, false).unwrap();
     sh.push(&json!({"id": 3, "amt": 3.0, "note": "evolved"}))
@@ -204,6 +207,7 @@ fn append_with_mismatched_schema_is_rejected_object_store() {
         ty: ColumnType::Int64,
         transform: None,
         required: true,
+        default: None,
     }];
     let sh = Shaper::new(one_col, false).unwrap();
     let err = ObjectStoreIcebergSink::create(&url, sh.schema(), Compression::Snappy, true, &[]);
@@ -226,5 +230,75 @@ fn append_with_mismatched_schema_is_rejected_object_store() {
         "the rejected append uploaded no orphaned data file"
     );
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// What a raw Kafka copy records in each commit (`shapeshift.copy.*`) an object-store table
+/// records too, as a local one does: both sinks hold a write's summary keys to one list.
+#[test]
+fn a_write_to_an_object_store_table_records_a_copys_keys() {
+    let dir = std::env::temp_dir().join(format!("ss-ice-obj-copy-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let url = format!("file://{}", dir.display());
+    let (schema, b) = batch(&[1, 2]);
+    let mut sink =
+        ObjectStoreIcebergSink::create(&url, schema.clone(), Compression::Snappy, false, &[])
+            .unwrap();
+    let holes = r#"[{"partition":0,"from":3,"to":9}]"#;
+    sink.set_summary(&[
+        ("shapeshift.copy.holes".to_string(), holes.to_string()),
+        (
+            "shapeshift.copy.timestamp-types".to_string(),
+            "CreateTime".to_string(),
+        ),
+    ])
+    .unwrap();
+    sink.write_batch(&b).unwrap();
+    sink.finish().unwrap();
+    let meta: serde_json::Value = serde_json::from_reader(
+        std::fs::File::open(dir.join("metadata/v1.metadata.json")).unwrap(),
+    )
+    .unwrap();
+    let summary = &meta["snapshots"][0]["summary"];
+    assert_eq!(summary["shapeshift.copy.holes"], holes, "{summary}");
+    assert_eq!(summary["shapeshift.copy.timestamp-types"], "CreateTime");
+
+    // Read back through the store, from only the files a reader keeps.
+    let (files, table) = shapeshift_objstore::open_iceberg(&url).unwrap();
+    let mut rows = 0;
+    shapeshift_iceberg::for_each_live_batch_where(
+        &files,
+        &table.metadata,
+        &table.manifests,
+        |_| true,
+        |b| {
+            rows += b.num_rows();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(rows, 2);
+    let mut none = 0;
+    shapeshift_iceberg::for_each_live_batch_where(
+        &files,
+        &table.metadata,
+        &table.manifests,
+        |_| false,
+        |b| {
+            none += b.num_rows();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(none, 0);
+
+    // And a key of the table's own is refused, as a local table refuses it.
+    let mut sink =
+        ObjectStoreIcebergSink::create(&url, schema, Compression::Snappy, true, &[]).unwrap();
+    let err = sink
+        .set_summary(&[("total-records".to_string(), "1".to_string())])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not a property a write records"), "{err}");
     std::fs::remove_dir_all(&dir).ok();
 }

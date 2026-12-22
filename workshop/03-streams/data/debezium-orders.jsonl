@@ -1,0 +1,5 @@
+{"before": null, "after": {"id": 101, "status": "paid", "amount": "12.50"}, "source": {"connector": "postgresql", "snapshot": "true", "lsn": 26843544, "ts_ms": 1793869200000}, "op": "r", "ts_ms": 1793869200100}
+{"before": null, "after": {"id": 102, "status": "pending", "amount": "3.00"}, "source": {"connector": "postgresql", "snapshot": "last", "lsn": 26843544, "ts_ms": 1793869200000}, "op": "r", "ts_ms": 1793869200100}
+{"before": null, "after": {"id": 105, "status": "new", "amount": "8.00"}, "source": {"connector": "postgresql", "snapshot": "false", "lsn": 26844016, "ts_ms": 1793869260000}, "op": "c", "ts_ms": 1793869260050}
+{"before": null, "after": {"id": 102, "status": "paid", "amount": "3.00"}, "source": {"connector": "postgresql", "snapshot": "false", "lsn": 26844232, "ts_ms": 1793869320000}, "op": "u", "ts_ms": 1793869320050}
+{"before": {"id": 101, "status": null, "amount": null}, "after": null, "source": {"connector": "postgresql", "snapshot": "false", "lsn": 26844480, "ts_ms": 1793869380000}, "op": "d", "ts_ms": 1793869380050}

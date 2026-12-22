@@ -1,0 +1,25 @@
+# The current state of `orders`, from the table of changes its trigger keeps (trigger.sql), read
+# to its settled horizon: a change is read only once its transaction, and every one that began
+# before it, has ended. A transaction that commits late is read when it does, never skipped.
+dataset: orders
+source:
+  postgres:
+    # The password comes from SHAPESHIFT_POSTGRES_PASSWORD.
+    url: postgres://reader@db.internal:5432/shop
+    table: orders_changes
+    cursor: txid      # each change's transaction id (xid8); its `seq` orders one transaction's
+    horizon: true
+changes:
+  op: op
+  insert: [c]
+  update: [u]
+  delete: [d]
+  row: row            # the row after the change (as it was, for a delete)
+  order_by: [change_seq]
+schema: strict
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: status, type: string }
+  - { name: amount, type: int64 }
+  - { name: change_seq, type: int64, from: $.seq }   # the change's `seq`, its version
+output: { format: iceberg, path: PATH, merge_on: [id] }

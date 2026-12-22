@@ -18,4 +18,4 @@ tracing = { workspace = true }
 url = { workspace = true }
 chrono = { workspace = true }
 # The client the console's alerts already link: rustls with bundled roots, no async runtime.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { workspace = true }

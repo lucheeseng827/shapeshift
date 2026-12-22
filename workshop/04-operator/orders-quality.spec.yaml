@@ -1,0 +1,15 @@
+# Module 4: what every row written must be. Each rule says what a broken row does: `warn` (the
+# default) writes it and counts it, `quarantine` keeps it out, in the rejects sidecar, and
+# `error` stops the run, committing nothing.
+dataset: orders
+source: { format: jsonl }
+output:
+  format: iceberg
+  path: tables/orders_checked
+schema: infer
+quality:
+  - { rule: not_null, column: email }
+  - { rule: matches, column: email, pattern: '^[^@]+@[^@]+$' }
+  - { rule: range, column: amount, min: 0, policy: quarantine }
+  - { rule: accepted_values, column: status, values: [new, paid, shipped] }
+  - { rule: unique, columns: [id] }

@@ -174,7 +174,7 @@ pub(crate) struct AheadFile<'s, 'a, F: TableFiles> {
 
 enum AheadSource<'s, 'a, F: TableFiles> {
     /// One reader: the caller's own thread reads each row group when it asks for it.
-    Inline(RangedParquet<'a, F>, &'s ProjectionMask),
+    Inline(RangedParquet<'a, F>, ProjectionMask),
     /// Readers on threads of their own; the row groups wait in `Ahead`.
     Shared(&'s Ahead, usize),
 }
@@ -317,12 +317,24 @@ impl Drop for StopWhenDone<'_> {
     }
 }
 
+/// The columns [`read_ahead`] reads of a file, chosen once its footer is read (the file's
+/// place among the inputs, its Arrow schema, with each column's `PARQUET:field_id`, and its
+/// Parquet schema): files of one table can lay their columns out differently, and need
+/// different columns.
+pub(crate) type Projection<'p> =
+    &'p (dyn Fn(usize, &SchemaRef, &SchemaDescriptor) -> ProjectionMask + Sync);
+
+/// Every column of every file.
+pub(crate) fn all_columns(_: usize, _: &SchemaRef, _: &SchemaDescriptor) -> ProjectionMask {
+    ProjectionMask::all()
+}
+
 /// One reader: take the next file, open it, fetch its row groups in order, repeat.
 fn read_files<F: TableFiles>(
     ahead: &Ahead,
     files: &F,
     inputs: &[(&str, Option<u64>)],
-    mask: &ProjectionMask,
+    project: Projection<'_>,
 ) {
     let _stop = StopOnPanic(ahead);
     loop {
@@ -346,6 +358,8 @@ fn read_files<F: TableFiles>(
             Err(e) => return ahead.hand((i, 0), Err(e), footer, footer),
         };
         let groups = pq.num_row_groups();
+        let mask = project(i, pq.schema(), pq.parquet_schema());
+        let mask = &mask;
         let opened = Ok(Got::Opened(pq.schema().clone(), groups));
         ahead.hand((i, 0), opened, footer, pq.footer_bytes());
         for rg in 0..groups {
@@ -365,7 +379,7 @@ fn read_files<F: TableFiles>(
 
 /// Read the Parquet files `inputs` (each a path and the size its manifest records) ahead of
 /// `consume`, which gets them one at a time, in the order given, each with its row groups
-/// (projected to `mask`) in file order. Up to `files`' readers take the next file and fetch
+/// (projected to the columns `project` chooses of it) in file order. Up to `files`' readers take the next file and fetch
 /// its footer and row groups while `consume` works through the earlier ones. About `budget`
 /// bytes of fetched data (footer reads and compressed column chunks, as fetched) wait for it,
 /// and the row group it needs next is always fetched, however large. What `consume` sees never
@@ -375,7 +389,7 @@ fn read_files<F: TableFiles>(
 pub(crate) fn read_ahead<'a, F: TableFiles>(
     files: &'a F,
     inputs: &[(&'a str, Option<u64>)],
-    mask: &ProjectionMask,
+    project: Projection<'_>,
     budget: u64,
     mut consume: impl FnMut(usize, &mut AheadFile<'_, 'a, F>) -> Result<()>,
 ) -> Result<()> {
@@ -383,6 +397,7 @@ pub(crate) fn read_ahead<'a, F: TableFiles>(
     if workers <= 1 {
         for (i, &(path, size)) in inputs.iter().enumerate() {
             let pq = RangedParquet::open(files, path, size)?;
+            let mask = project(i, pq.schema(), pq.parquet_schema());
             let mut file = AheadFile {
                 schema: pq.schema().clone(),
                 row_groups: pq.num_row_groups(),
@@ -402,7 +417,7 @@ pub(crate) fn read_ahead<'a, F: TableFiles>(
         // Done, failed or panicking, the readers stop; one that panicked panics the scope.
         let _stop = StopWhenDone(&ahead);
         for _ in 0..workers {
-            scope.spawn(|| read_files(&ahead, files, inputs, mask));
+            scope.spawn(|| read_files(&ahead, files, inputs, project));
         }
         (|| {
             for i in 0..inputs.len() {
@@ -446,14 +461,39 @@ impl LocalTableFiles {
     }
 
     /// The local path a recorded file path resolves to: under the table's directory for a
-    /// path under one of its anchors, else the path as recorded. A path that would lead out
-    /// of the table is refused (see [`Anchors::key`]).
+    /// path under one of its anchors, else the path as recorded, a local `file:` URL as the
+    /// path it names. A path that would lead out of the table is refused (see
+    /// [`Anchors::key`]).
     pub fn resolve(&self, path: &str) -> Result<PathBuf> {
         Ok(match self.anchors.key(path)? {
             Some(key) => self.dir.join(key),
-            None => PathBuf::from(path),
+            None => PathBuf::from(local_path(path)),
         })
     }
+}
+
+/// The local path a recorded path names: a plain path as it is, and a `file:` URL with no host
+/// (`file:///p`, or `file:/p` as Spark records a local file) as its path; on Windows, one on a
+/// drive (`file:///C:/p`) as the drive's path (`C:/p`). The URL is read as written, not
+/// percent-decoded, as Iceberg's own writers record a path (`%20` is three characters).
+pub(crate) fn local_path(path: &str) -> &str {
+    let Some(p) = path
+        .strip_prefix("file://")
+        .or_else(|| path.strip_prefix("file:"))
+        .filter(|p| p.starts_with('/'))
+    else {
+        return path;
+    };
+    let b = p.as_bytes();
+    if cfg!(windows)
+        && b.len() >= 3
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && b.get(3).map_or(true, |&c| c == b'/')
+    {
+        return &p[1..];
+    }
+    p
 }
 
 impl TableFiles for LocalTableFiles {
@@ -633,6 +673,21 @@ impl<'a, F: TableFiles> RangedParquet<'a, F> {
         self.meta.metadata().num_row_groups()
     }
 
+    /// The rows of row group `rg`.
+    pub fn row_group_rows(&self, rg: usize) -> u64 {
+        self.meta.metadata().row_group(rg).num_rows().max(0) as u64
+    }
+
+    /// The file's footer, parsed: its row groups, their column chunks and statistics.
+    pub fn metadata(&self) -> &parquet::file::metadata::ParquetMetaData {
+        self.meta.metadata()
+    }
+
+    /// The file's size in bytes, as it was opened at.
+    pub fn file_size(&self) -> u64 {
+        self.footer.len
+    }
+
     /// The file's own key-value metadata (an engine's `iceberg.schema`, the Arrow schema).
     pub fn key_value_metadata(&self) -> Option<&Vec<parquet::file::metadata::KeyValue>> {
         self.meta.metadata().file_metadata().key_value_metadata()
@@ -741,6 +796,32 @@ mod tests {
 
     fn tmp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("ss-files-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn a_local_file_url_is_read_at_the_path_it_names() {
+        assert_eq!(local_path("/w/a.parquet"), "/w/a.parquet");
+        assert_eq!(local_path("file:///w/a.parquet"), "/w/a.parquet");
+        assert_eq!(local_path("file:/w/a.parquet"), "/w/a.parquet");
+        // A drive's path on Windows; elsewhere a directory named like one.
+        let drive = local_path("file:///C:/w/a.parquet");
+        assert_eq!(
+            drive,
+            if cfg!(windows) {
+                "C:/w/a.parquet"
+            } else {
+                "/C:/w/a.parquet"
+            }
+        );
+        assert_eq!(local_path("file:///a:b/x.parquet"), "/a:b/x.parquet");
+        // Read as written, not percent-decoded.
+        assert_eq!(local_path("file:///w/a%20b.parquet"), "/w/a%20b.parquet");
+        // A host is not a local path: left as recorded.
+        assert_eq!(
+            local_path("file://host/w/a.parquet"),
+            "file://host/w/a.parquet"
+        );
+        assert_eq!(local_path("s3://b/a.parquet"), "s3://b/a.parquet");
     }
 
     #[test]
@@ -1072,6 +1153,39 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_projection_fetches_no_column_and_counts_each_row_groups_rows() {
+        // A merge's scan of a file whose every key its metadata gives (a migrated file without
+        // its partition's columns) projects no column: the batches still count the rows the
+        // footer gives each row group, and nothing past the footer is read.
+        let paths = parquet_files("empty-projection", &[25_000], 10_000);
+        let local = LocalTableFiles::new("/", Anchors::default());
+        let files = Counting::new(&local);
+        let pq = RangedParquet::open(&files, &paths[0], None).unwrap();
+        assert!(files.size(&paths[0]).unwrap() > FOOTER_PREFETCH);
+        let opened = Counting::get(&files.requests);
+        let mask = ProjectionMask::roots(pq.parquet_schema(), std::iter::empty());
+        let rows: Vec<u64> = (0..pq.num_row_groups())
+            .map(|rg| {
+                let mut n = 0u64;
+                for b in pq.row_group(rg, &mask).unwrap() {
+                    let b = b.unwrap();
+                    assert_eq!(b.num_columns(), 0);
+                    n += b.num_rows() as u64;
+                }
+                assert_eq!(n, pq.row_group_rows(rg));
+                n
+            })
+            .collect();
+        assert_eq!(rows, [10_000, 10_000, 5_000]);
+        assert_eq!(
+            Counting::get(&files.requests),
+            opened,
+            "no column chunk is fetched"
+        );
+        std::fs::remove_file(&paths[0]).ok();
+    }
+
+    #[test]
     fn a_range_that_was_not_fetched_is_an_error_not_a_guess() {
         let cache = RangeCache {
             len: 100,
@@ -1138,7 +1252,7 @@ mod tests {
             Field::new("pad", DataType::Utf8, false),
         ]));
         let props = WriterProperties::builder()
-            .set_max_row_group_size(group)
+            .set_max_row_group_row_count(Some(group))
             .build();
         rows.iter()
             .enumerate()
@@ -1199,7 +1313,7 @@ mod tests {
             .map(|p| (p.as_str(), std::fs::metadata(p).ok().map(|m| m.len())))
             .collect();
         let mut seen = Seen::new();
-        read_ahead(files, &inputs, &ProjectionMask::all(), budget, |i, file| {
+        read_ahead(files, &inputs, &all_columns, budget, |i, file| {
             assert_eq!(file.schema().field(0).name(), "id");
             let mut groups = Vec::new();
             while let Some(group) = file.next_group()? {
@@ -1264,7 +1378,7 @@ mod tests {
                 let e = read_ahead(
                     &Slow::new(&local, readers),
                     &inputs,
-                    &ProjectionMask::all(),
+                    &all_columns,
                     1 << 20,
                     |i, file| {
                         if Some(i) == give_up_at {
@@ -1304,16 +1418,10 @@ mod tests {
             let local = LocalTableFiles::new("/", Anchors::default());
             let inputs: Vec<(&str, Option<u64>)> =
                 paths.iter().map(|p| (p.as_str(), None)).collect();
-            read_ahead(
-                &Slow::new(&local, 4),
-                &inputs,
-                &ProjectionMask::all(),
-                1,
-                |i, _| {
-                    assert!(i < 2, "the caller panics");
-                    Ok(())
-                },
-            )
+            read_ahead(&Slow::new(&local, 4), &inputs, &all_columns, 1, |i, _| {
+                assert!(i < 2, "the caller panics");
+                Ok(())
+            })
         });
         assert!(outcome.is_err(), "the caller's panic propagates");
         for p in &all {

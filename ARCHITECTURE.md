@@ -1,15 +1,18 @@
 # shapeshift — Architecture
 
 The internal design of record for **shapeshift**, a streaming shaper from JSON, CSV, TSV and
-XML (files, or pulled from an endpoint or a database) to Parquet and Iceberg. This document describes how the engine is split into crates, how a record flows from
+XML (files, or pulled from an endpoint or a database, or drained from a Kafka topic or a log) to
+Parquet and Iceberg. This document describes how the engine is split into crates, how a record flows from
 bytes to a columnar file, and the correctness-critical choices (the transactional per-row
 append, the field-id chain, and the hand-rolled Avro encoder) that are easy to get wrong and
 expensive to get wrong.
 
 Scope: this is the **OSS engine** (Apache-2.0) — fully self-hostable, no row cap, no telemetry.
 Scheduling, run history, and per-vendor connectors sit outside it, behind the boundary described
-in the last section; nothing in this document depends on them. The generic pulled sources of 0.6
-(§10b) are in it, each behind an off-by-default feature.
+in §14; nothing in this document depends on them. The generic pulled sources of 0.6 (§10b) are
+in it, each behind an off-by-default feature. So are 0.7's Kafka and log sources (§10c–§10d),
+synced tables, their rebuilds and adoptions (§8i–§8j), where a catalog's tables may be (§8k),
+and the referee behind `shapeshift transition` (§15).
 
 ---
 
@@ -37,30 +40,39 @@ in the last section; nothing in this document depends on them. The generic pulle
 
 shapeshift is a standalone Cargo workspace with its own `Cargo.lock` (the heavy Arrow / parquet
 / simd-json stack resolves independently of the shared monorepo workspace, the same pattern as
-sibling modules forge/recall/evald). Six crates make the engine; five more (0.5–0.6) are the
-console, the agent server and the pulled sources, each a leaf the CLI links only behind a feature
-(`mcp`'s is the exception: it is in the default binary, and depends on `serde_json` alone):
+sibling modules forge/recall/evald). Six crates make the engine. Five more came in 0.5–0.6: the
+console, the MCP server and the pulled sources. Four came in 0.7: shapeshift's own Kafka client,
+the Kafka source, the log source, and the referee behind `shapeshift transition` (§15). The CLI
+links each of these nine only behind a feature, with two exceptions: `mcp` is in the default
+binary and depends on `serde_json` alone, and `shapeshift-source-log` is linked by `serve` and
+`objstore` whenever either is built (the console's connectors write logs, and a store can hold
+one), adding nothing from outside the workspace but `uuid` and, on Unix, `libc`:
 
 | Crate | Responsibility | Notable deps | I/O backend? |
 |---|---|---|---|
 | `shapeshift-core` | The engine. Spec model, JSON schema inference, the named Transform library, the Shaper (JSON value → Arrow `RecordBatch`), the `Sink` trait, MAR cost arithmetic. | arrow-array/arrow-schema 54, serde/serde_json/serde_yaml, chrono (no `clock`) | **none — by design** |
-| `shapeshift-json` | The file readers. JSON over the simd-json SIMD lexer: `JsonlReader` (one object/line, bounded RAM) and `JsonArrayReader` (streamed element-at-a-time, bounded RAM); and, from 0.6, `CsvReader` (CSV and TSV) and `XmlReader`, each yielding one record a row or element (§10a). | simd-json 0.14, csv, quick-xml | read |
+| `shapeshift-json` | The file readers. JSON over the simd-json SIMD lexer: `JsonlReader` (one object/line, bounded RAM) and `JsonArrayReader` (streamed element-at-a-time, bounded RAM); and, from 0.6, `CsvReader` (CSV and TSV) and `XmlReader`, each yielding one record a row or element (§10a); and, for a topic's registered records, `AvroDatum` (one Avro datum) and `ProtoSchema` (a `.proto` file and the messages it declares, and one message's bytes). | simd-json 0.14, csv, quick-xml | read |
 | `shapeshift-parquet` | `ParquetSink` (RecordBatch → Parquet, one row group per batch, Snappy default) + `inspect()` read-back. | parquet 54 `["arrow","snap"]` | write |
-| `shapeshift-iceberg` | `IcebergSink`: a self-contained Apache **Iceberg v2** table (no catalog server), **append-to-existing / multi-snapshot** (`--append`) + `inspect()`. Owns the hand-rolled Avro encoder **and reader** (the reader carries a prior snapshot's manifests forward on append), and a **backend-agnostic table builder** (`IcebergDataWriter` + `build_metadata_artifacts`, paths anchored at a base location) the object-store sink reuses. | parquet 54, uuid v4 | write |
-| `shapeshift-objstore` | `ObjectStoreParquetSink` **and** `ObjectStoreIcebergSink`: land a Parquet file / a whole Iceberg v2 table (data + manifests + metadata, put 8 at a time) in S3/GCS/Azure — data via a bounded-RAM multipart upload, metadata via `put`, paths anchored at the destination. The driver that reuses other drivers (`parquet`, `iceberg`); opt-in behind the CLI's `object_store` feature. | object_store 0.14, tokio (current-thread) | write (remote) |
+| `shapeshift-iceberg` | `IcebergSink`: a self-contained Apache **Iceberg v2** table (no catalog server), **append-to-existing / multi-snapshot** (`--append`) + `inspect()`. Owns the hand-rolled Avro encoder **and reader** (the reader carries a prior snapshot's manifests forward on append), and a **backend-agnostic table builder** (`IcebergDataWriter` + `build_metadata_artifacts`, paths anchored at a base location) the object-store sink reuses. From 0.7, a rebuild's adoption into a table on a disk (§8j). | parquet 54, uuid v4; sha2 and libc (the adoption, 0.7) | write |
+| `shapeshift-objstore` | `ObjectStoreParquetSink` **and** `ObjectStoreIcebergSink`: land a Parquet file / a whole Iceberg v2 table (data + manifests + metadata, put 8 at a time) in S3/GCS/Azure — data via a bounded-RAM multipart upload, metadata via `put`, paths anchored at the destination. The driver that reuses other drivers (`parquet`, `iceberg`); opt-in behind the CLI's `object_store` feature. Also: the REST catalog client (§8e); from 0.7, a rebuild's adoption into a store's or a catalog's table (§8j), a log kept in a store (§10d), and the bound on where a catalog's tables may be (§8k). | object_store 0.14, tokio (current-thread for writes; one worker for a log in a store), reqwest 0.13 (the REST catalog, §8e), `shapeshift-source-log` | write (remote) |
 | `shapeshift-cli` | The single `shapeshift` binary. Orchestrates source → shaper → sink and owns the CLI surface. | clap 4 (derive), anyhow, tracing | driver |
 | `shapeshift-source-http` | A REST or SOAP endpoint as a `Source` (§10b): paging, the incremental cursor, credentials from the environment, redirects followed by hand. Feature `http`. | ureq 3 (rustls) | read (remote) |
 | `shapeshift-source-mysql` | A MySQL query or table as a `Source`, in one consistent snapshot. Feature `mysql`. | mysql 28 (rustls, ring) | read (remote) |
 | `shapeshift-source-postgres` | The same for Postgres, through a server-side portal. Feature `postgres`. | postgres 0.19, tokio-postgres-rustls (ring) | read (remote) |
-| `shapeshift-serve` | `shapeshift serve`, the local console: a hand-rolled HTTP server on `std::net` (no async runtime), datasets, runs, alerts, push connectors, a read-only catalog browser. Feature `serve`. | ureq 3 (alert webhooks) | driver |
+| `shapeshift-serve` | `shapeshift serve`, the local console: a hand-rolled HTTP server on `std::net` (no async runtime), datasets, runs, alerts, push connectors, a read-only catalog browser. Feature `serve`. | ureq 3 (alert webhooks), `shapeshift-source-log` (its connectors write logs) | driver |
 | `shapeshift-mcp` | `shapeshift mcp`'s core: JSON-RPC on stdio, the read-only tool tier, a path sandbox, capped results. | serde_json | none |
+| `shapeshift-kafka` | shapeshift's own Kafka client, for the reads a consumer makes: metadata, offsets, fetches of record batches (message format v2), topic settings, groups and their offsets. Synchronous, one thread, no async runtime; each request at a version with no tagged fields. TLS on rustls with ring; SASL `PLAIN` and `SCRAM-SHA-256`/`-512`. Reads none, gzip, snappy, lz4 and zstd batches, all in pure Rust, each inflated to 256 MiB at most. Reached through the CLI's `kafka` feature (by way of `shapeshift-source-kafka`) and its `transition` feature. Its own `write` feature (produce, create topics) is for tests only. | flate2 (`rust_backend`), snap, lz4_flex 0.11, ruzstd, rustls 0.23 (ring), webpki-roots 1, rustls-pemfile 2, ring 0.17, base64 | read (remote) |
+| `shapeshift-source-kafka` | A topic as a `Source` (§10c): a bounded drain from the offsets the table records to where each partition ended when the run began, as a `read_committed` reader sees it. The offsets and the turn are the position. Records framed with a schema registry's id (`format: avro`, `json-schema`, `protobuf`) are decoded with the schema the registry gives, each id read once a run (a Protobuf schema with the files its `references` name), and the schemas of the records inference sampled type the inferred columns (`Source::declared`, told which of the records handed on were sampled; the drain notes what each value was read with as it buffers it: its schema id, and for Protobuf the message of it). A read the registry may answer on another try is asked twice more. Feature `kafka`. | `shapeshift-core`, `shapeshift-kafka` (reads only), `shapeshift-json` (an Avro datum, a Protobuf message), ureq 3 (the registry), serde_json, base64, tracing | read (remote) |
+| `shapeshift-source-log` | The log of sealed segments (§10d): its layout, the seal a console connector writes with, the reader behind `source.log` (from the sequence number the table records), and the prune. Its `LogStore` trait lets `shapeshift-objstore` keep the same log in a store. Feature `log` for reading; `shapeshift-serve` and `shapeshift-objstore` link it in every build. | `shapeshift-core`, serde_json, uuid; libc (Unix) | read and write (local disk; a store through `shapeshift-objstore`) |
+| `shapeshift-transition` | The referee (`shapeshift transition`, §15): reads the old and the new side of a topic copy through one read-only trait (`Log`), compares a sample of the records, the consumer groups, the schemas and the settings, and rules `copying`, `level`, `fenced`, `proven` or `diverged`. Its only state is one hash-chained journal file. Feature `transition`, which turns on its `kafka`. | serde/serde_json/serde_yaml, sha2, base64, ureq 3 (a side's schema registry); `shapeshift-kafka` behind `kafka` | read (remote); writes its journal, and a tape or `--keep`'s dumps only when asked |
 
 **Why this shape.** `core` is the I/O-free brain: it can be inference-tested, coercion-tested,
 and cost-tested with no filesystem and no format crate on the dependency graph. `json`,
 `parquet`, and `iceberg` are *drivers* — each depends on `core` (for the `Sink` trait, the error
 type, and the compression enum) but never on each other. `objstore` is the one exception to
 "never on each other": it reuses `parquet`'s `ParquetSink` and `iceberg`'s backend-agnostic table
-builder and adds a remote-upload tail, so it depends on `core`, `parquet`, and `iceberg` — the
+builder and adds a remote-upload tail, so it depends on `core`, `parquet`, and `iceberg` (and,
+from 0.7, on `shapeshift-source-log`, whose `LogStore` trait it implements for a log in a store) — the
 composition pattern for a new backend that reuses existing writers instead of reimplementing them.
 `cli` is the only crate that knows they all exist; it wires a concrete source iterator into the
 `Shaper` into a concrete `Sink`. The record model that crosses every seam is `serde_json::Value`
@@ -71,8 +83,8 @@ changed**, and it is opt-in behind the CLI's `object_store` feature so the defau
 no cloud SDKs.
 
 The pulled sources of 0.6 follow the same pattern from the other end. `core` owns the `Source`
-trait and every rule about positions (§10b); each source crate depends on `core` alone and
-implements the trait, and the CLI links it only behind its feature, so the lean binary links no
+trait and every rule about positions (§10b); each source crate depends on `core` and implements
+the trait (the Kafka source also on `shapeshift-kafka`, the client it shares with the referee), and the CLI links it only behind its feature, so the lean binary links no
 network client and no database driver. `serve` is the second crate that composes others: behind
 the same features it opens a dataset's source and browses a catalog, so a feature turned on in
 the CLI turns on its console half too.
@@ -108,6 +120,9 @@ the CLI turns on its console half too.
    Sink trait (in core):  write_batch(&RecordBatch)  ·  finish() -> SinkSummary
    Both sinks are driven ONLY through this trait; the engine never names a format.
 ```
+
+Not drawn: the object-store sink (§2), and the pulled sources and feeds (§10b–§10d), which enter
+the shaper as the file readers do, as a stream of `serde_json::Value`.
 
 ---
 
@@ -232,11 +247,24 @@ an owned value, and allocates nothing unless it has to describe a type mismatch.
 | `date` | `Date32` | INT32 (DATE) | `date` |
 | `timestamp` | `Timestamp(µs, no zone)` | INT64 (TIMESTAMP) | `timestamp` (not `timestamptz`) |
 | `json` | `Utf8` | BYTE_ARRAY (UTF8) | `string` (nested value kept as a JSON-encoded string) |
+| `binary` | `Binary` | BYTE_ARRAY | `binary` (bytes as they are; the value arrives as base64) |
+| `int32` | `Int32` | INT32 | `int` |
+| `float32` | `Float32` | FLOAT | `float` |
+| `timestamptz` | `Timestamp(µs, "UTC")` | INT64 (TIMESTAMP, adjusted to UTC) | `timestamptz` |
 
-The logical type set is deliberately small — the scalar spine plus two temporal types plus a JSON
-escape hatch — because that is exactly what a JSON→columnar shaper needs and every member maps
+The logical type set is deliberately small — the scalar spine plus two temporal types, a JSON
+escape hatch and bytes (`binary`, given as base64), and three narrower types for another engine's
+tables — because that is exactly what a JSON→columnar shaper needs and every member maps
 cleanly to both Parquet and Iceberg. `date` is days-since-epoch; `timestamp` is
 microseconds-since-epoch, zone-less.
+
+The last three exist for another engine's tables, whose columns are often narrower (Flink's `INT`,
+`FLOAT`, `TIMESTAMP_LTZ`): a table's types are compared by their Iceberg names, so an append or a
+merge into an `int` column must write an `int`. Each reuses its wider type's coercion and cell
+(`Cell::I64`, `Cell::F64`, `Cell::Ts`), so a quality rule, a key and a version read it as they
+read the wider one; only the column builder differs. `int32` refuses a value past its range, and
+`float32` a finite one that would round to an infinity (the builder rounds the rest). Inference
+never picks them.
 
 ### Transforms (value → value, applied before coercion)
 
@@ -249,6 +277,7 @@ microseconds-since-epoch, zone-less.
 | `dollars_to_cents` | number × 100 → integer |
 | `abs` | absolute value |
 | `empty_to_null` | empty string → null |
+| `epoch_s` / `epoch_ms` / `epoch_us` / `epoch_ns` | a count since the Unix epoch in that unit → the instant as RFC 3339 text, for a `timestamp`, `timestamptz` or `date` column |
 
 ---
 
@@ -289,9 +318,10 @@ rows out to one data file per partition under `data/<col>=<value>/`) with this o
 ```
 
 `inspect` reads this back and reports format-version, table-uuid, current-snapshot-id,
-total-records, and columns. The only wall-clock read in the entire engine is the snapshot
-timestamp written here (which is why `chrono` is compiled without the `clock` feature everywhere
-else — all other time is derived from the data).
+total-records, and columns. The snapshot timestamp written here is the only wall-clock time
+written into a table's rows or files. Other reads of the clock (a feed's lag, a log's prune, an
+adoption's lock, the freshness rules of a check, a fresh name for a metrics file) report, decide
+or name; none changes what a row holds.
 
 ### The field-id chain (why the table is genuinely readable)
 
@@ -368,9 +398,11 @@ write phase (streaming; memory follows the delta's keys and the rows it supersed
 
 finish phase
   prior manifests ──► live data files + their already-deleted positions
+                      + another engine's equality deletes that reach them (§8n)
      for each live data file:
        manifest key bounds disjoint from the write's key range? ──► skip (pruned)
-       else read ONLY the key columns; a live row whose key the write carries ──► delete (file, pos)
+       else read ONLY the key columns (and those a delete matches on); a live row whose key
+       the write carries ──► delete (file, pos)
   superseded positions in this write's own files ──► delete (file, pos)
   group by partition ──► data/<partition>/delete-<uuid>.parquet   (file_path, pos), sorted
   delete manifest (content = deletes) + data manifest ──► one snapshot, operation `overwrite`
@@ -447,17 +479,22 @@ delete file every reader loads and applies, one more manifest (two, with the del
 
 ```text
 current snapshot ──► live data files + the positions their delete files remove
+                     + the equality deletes that reach each (another engine's, §8m)
   group by partition, in manifest order
-    a file carrying a delete ─────────────► always rewritten
+    a file carrying a delete ─────────────► always rewritten (a position delete, or an
+                                            equality delete that reaches it)
     a clean file below the target size ───► packed, if its partition has another to pack it with
     any other file ───────────────────────► kept
   bins of up to --target-file-size (by each input's live share of its bytes)
-    each bin ──► read every column, one row group at a time; drop the deleted positions;
-                 lay the rows out as the current schema (a column a file predates → null)
+    each bin ──► read every column, one row group at a time; drop the deleted positions
+                 and the rows an equality delete deletes; lay the rows out as the current
+                 schema (a column a file lacks → its identity partition value, else null;
+                 an int or float since promoted → long or double)
              ──► data/<partition>/<uuid>.parquet   (a bin with no live row writes nothing)
   (readers fetch the bins' files ahead of the one writer, in order — see below)
 one data manifest:   ADDED (new files) · EXISTING (kept, original sequence numbers) · DELETED (inputs)
-one delete manifest: DELETED (every delete file)       ──► one snapshot, operation `replace`
+one delete manifest: DELETED (every delete file, an equality delete as one: content 2, its
+                     equality_ids)                    ──► one snapshot, operation `replace`
 ```
 
 The decisions that make it correct:
@@ -473,7 +510,8 @@ The decisions that make it correct:
   the compaction's own number.
 - **The snapshot is a `replace`.** The rows are unchanged; only the files holding them change. Its
   summary records what it removed (`deleted-data-files`, `removed-delete-files`,
-  `removed-position-deletes`) beside the usual totals.
+  `removed-position-deletes`, and `removed-equality-delete-files` and
+  `removed-equality-deletes` for another engine's) beside the usual totals.
 - **One data manifest, whatever came before.** Every live entry is rewritten into it, so a reader
   of the new snapshot opens one data manifest however many merges built the table. The delete
   manifest records the delete files the snapshot removed and holds nothing live, so the next write
@@ -482,8 +520,13 @@ The decisions that make it correct:
   reads what it read before. Deleting the files only they read is snapshot expiry (§8c), a
   separate operation.
 - **A file is checked as it is rewritten.** The rows read from a file must equal its manifest's
-  `record_count`, and a column it stores must have the type the table says. A mismatch stops the
-  compaction before anything is committed, and the files it already wrote are removed.
+  `record_count`, and a column it stores must have the type the table says, or one Iceberg
+  promotes to it (`int` to `long`, `float` to `double`). A mismatch stops the compaction before
+  anything is committed, and the files it already wrote are removed.
+- **A column a file lacks takes its partition's value.** A file migrated into a table often
+  leaves out its identity partition columns (Hive keeps them in the directory names). The
+  rewritten file holds the value the file's manifest entry records, as Iceberg's readers read
+  it; a column with no such value, which the file predates, is null.
 
 **Reads ahead, writes in order.** One writer copies the bins' files in table order, so the files it
 writes do not depend on how the reads were scheduled. Ahead of it, `TableFiles::readers` readers (8
@@ -851,6 +894,459 @@ given the lowest version of its preset (`cdc_lsn` 0; an empty `cdc_file` at posi
 every change outranks it: a transaction open across the initial snapshot commits after it with
 lower LSNs, and its updates and deletes must still win.
 
+## 8i. Synced tables — `sync` (0.7)
+
+`shapeshift sync --spec …` keeps an Iceberg table level with one database table. It has two
+inputs. The **seed** is the database table, read in chunks by primary key. The **feed** is a
+topic (§10c) or a log (§10d) of that table's changes, as a capture such as Debezium writes them.
+A step is one `shape` run of the spec with `sync_step` set: the next seed chunk, then the feed
+drained, all committed in one snapshot. Nothing is kept between steps but the table, and a step
+is bounded: running it again and again is the orchestrator's job (§14).
+
+```text
+sync step  (a shape run, sync_step = true)
+  table metadata ──► shapeshift.sync.seed ──► next chunk:  WHERE (key) > (after)
+                                                            ORDER BY key LIMIT chunk
+                     each row as a snapshot read: op = r, source.lsn = 0
+                 ──► shapeshift.source.<kafka|log> ──► open the feed there; drain to its end
+  records = seed chunk, then the feed's changes          one iterator, the seed first
+  shaper ──► merge writer (§8a, §8h)
+  table's position moved since the run opened?  ──► conflict (exit 75)
+  Sink::set_source_position(kind, {"at", "of"})
+  no row, position unchanged, seed unchanged?   ──► commit nothing
+  tombstone retention covers the topic's retention.ms?   else refused
+  state = seeding | level | catching-up
+  Sink::set_summary(shapeshift.sync.seed, shapeshift.sync.state)
+  finish()  ──  one snapshot: rows, feed position, seed position, state
+  then: prune the log, if the feed is one (§10d)
+```
+
+**What the table records.** Three snapshot-summary keys, all in the commit that lands the rows:
+
+| Key | Value |
+|---|---|
+| `shapeshift.source.kafka` or `shapeshift.source.log` | `{"at": <position>, "of": <identity>}` (§10c, §10d) |
+| `shapeshift.sync.seed` | `{"of": {system, database, table}, "after": [last key read, as text], "key": [columns], "key_types": [...], "done", "rows", "from_lsn", "from_gtid"}` |
+| `shapeshift.sync.state` | `seeding`, `level` or `catching-up` |
+
+Every snapshot written onto the table carries these keys forward, and a reader takes each from
+the nearest snapshot in the current snapshot's ancestry that has it (`carried`). So an append by
+another writer, a `compact`, or an `expire` of the snapshot that wrote them loses nothing. A
+table records the position of one feed kind only, and a position of another kind is refused.
+
+**The seed.** For Postgres, a chunk is `WHERE (k1, k2, …) > ($after) ORDER BY k1, k2, … LIMIT
+chunk`, a row comparison on the primary key, one short read each (default chunk 50,000). A
+MySQL seed pages by its primary key in the same way, through `shapeshift-source-mysql`. The
+chunk is read whole before the feed opens and chained ahead of it. Each row is written as Debezium writes a read of its snapshot (`op: r`,
+`source.lsn` 0), so the preset gives it the lowest version, and every change to its key
+outranks it (§8h): a change wins whether it lands before the seed row or after. `after` is
+recorded with the key's columns and their types, so a later step compares keys the same way. A
+key recorded without its types reads as none, and a recorded seed of another table is refused:
+seeding on would mix two tables in one.
+
+**A seed from a replica.** The step watches the changes it drains for the lowest `source.lsn`
+(Postgres) and the first `source.gtid` (MySQL) and records them (`from_lsn`, `from_gtid`). A
+seed read from a standby or a replica waits until it has replayed past that point: a row read
+before then could be older than every change the feed holds for it. A waiting step reads no
+chunk; its feed still drains.
+
+**State.** `seeding` while chunks remain. Then `level` when the step applied every change its
+feed held (the head read after the drain shows nothing waiting), or the lag left is within
+`sync.level_within`, and it rejected none; `catching-up` otherwise (`state_of`). The head is
+read before the commit, so the state committed is the state judged.
+
+**Invariants.**
+
+- **A step is safe to run again.** The rows, the feed's position and the seed's position are one
+  commit. A step that fails commits none of them, and the next step starts from the last commit.
+- **A step is never rebased.** Before it sets the position, a resumed run reads the table's
+  position again. If another writer (another step, an adoption) moved it, the run is a conflict
+  (exit 75) and nothing is written. A commit after that read is caught by the commit guard: a
+  write that carries a position is never rebuilt onto another writer's commit, on a disk, in a
+  store or through a catalog.
+- **A lost position is told from a moved one.** A feed's `PositionLost` (records gone between the
+  position and the end) is re-judged by reading the table's position again: moved, it is a
+  conflict to run again; unmoved, the records are gone, and only a resync (§8j) mends the table
+  (`lost_or_moved`).
+- **A step with nothing new commits nothing**: no row, the feed's position unchanged, and the
+  seed unchanged. It still reports the state, and still prunes a log.
+- **Tombstones outlast the feed.** `changes.tombstone_retention` must be at least as long as the
+  feed keeps a change: a log's `retain`, checked before the step reads, or a topic's
+  `retention.ms`, read from the head before the commit. Otherwise a change read again (a replay,
+  or a capture sending it again) for a key deleted earlier would bring the row back. Shorter is
+  refused. A feed that keeps changes for good holds the tombstones to nothing.
+
+**Bounded memory.** One seed chunk (at most `sync.seed.chunk` rows, held as `Vec<Value>`), one
+feed batch (a topic's 500 records) or one line (a log's), and what the merge itself holds
+(§8a).
+
+## 8j. A rebuild and its adoption (0.7)
+
+A synced table whose changes have a hole the feed cannot fill (a failover that lost changes, a
+truncate, the feed's retention outrun) is **rebuilt beside itself**, and the rebuild is made the
+table in one commit, so no reader of the table stops.
+
+```text
+<table>/                            the table: a directory, a store URL, or a catalog's location
+<table>/resync/<name>/              the rebuild: an ordinary table, stepped by `sync --into`
+    log-start.json                  over a log, from its first step until its first commit
+    metadata/adoption.lock          while `sync adopt` runs
+    metadata/adoption.json          the marker: from before the adoption reads, to the end
+    adopted.json                    the record: written by the clean-up, kept after it
+```
+
+**The rebuild.** `sync --into <table>/resync/<name>` is an ordinary step with the rebuild as its
+output and three settings changed: a topic starts at its end, whatever `source.kafka.start`
+says; a log starts at its head; and a rebuild never prunes the log. Its seed reads the database
+from then on, so no change from before the hole is replayed over a seeded row. A rebuild whose
+seed is recorded with no feed position is refused, since its feed would start at the end again,
+past changes to rows already seeded. A rebuild must lie under the table's `resync/`, so its
+files become the table's to expire. For a catalog's table, the rebuild is a table at
+`<location>/resync/<name>` with no catalog, made once by `make_rebuild_like` from the table's
+current schema, partition spec and sort order, with a `table-uuid` of its own and no snapshot.
+The catalog may number columns its own way; made like this, the rebuild keeps the table's field
+ids.
+
+**The log is held for a rebuild.** The table's prune (§10d) must not delete what a rebuild has
+yet to read. A rebuild that has committed records its position. Before that it has none, so its
+first step writes `log-start.json`, `{"at": <the log's head>, "of": "log <id>"}`, before its
+source opens:
+
+- It is staged under a name of its own, synced, then hard-linked into place, which succeeds only
+  where no file is. Where links are not available, it is created in place with create-new. In a
+  store, it is one conditional put.
+- One already there (another first step's, running or stopped) is kept, never moved forward. One
+  that holds nothing of this log (part-written, or another log's) is mended back to record 0.
+- The first step that finds a committed position removes it.
+
+The prune reads each rebuild under `resync/`, walking at most 10,000 directories: its committed
+position; else its start; else its commit, read again (`start_or_commit`). A step removes the
+start only once a commit names its position, so a reader that sees neither has raced a commit,
+and the second read finds it. An adopted rebuild holds nothing.
+
+**The adoption.** `sync adopt --from <table>/resync/<name>` commits one `overwrite` snapshot to
+the table: every live file of the table removed, every live file of the rebuild added. The
+rebuild's feed position, seed, state, change order and tombstones become the table's, recorded
+on that snapshot, so nothing comes back from the table's history with its hole. Files keep
+their content and their paths. They are added with the new snapshot's sequence number (the
+table's last plus one), so a position delete still reaches only the data file it names. The
+steps, in order:
+
+```text
+finished before?  adopted.json beside the rebuild, its snapshot in the table ──► report it, stop
+lock              metadata/adoption.lock, create-new; there already ──► refused
+read the table, then the marker:
+   its snapshot is in the table         ──► clean-up only
+   table version ≠ marker's base        ──► refused: whether it landed cannot be told
+   table version = marker's base        ──► begin again with the marker's snapshot id
+   no marker                            ──► a fresh snapshot id
+marker            metadata/adoption.json: create (or replace, begun again)
+claim             publish the rebuild's version v+1, the same state, create-if-absent
+                  marker += claimed = v+1, claimed_uuid, claimed_from = sha256 of v's metadata file
+read the rebuild (v); the caller's checks (`sync adopt`):
+                  state level · seed done · seed's table = table's · feed's `of` = table's
+                  · over a log, every record from its position to the head still there
+shape             same fields and ids · same partitioning · the table's carried keys ⊆ the
+                  rebuild's · same change order
+files             both tables' live files (an equality delete is refused) · every added file
+                  lies under the rebuild, links resolved, and is no link itself
+tombstones        written again as metadata/tombstones-<fresh uuid>.puffin in the table
+snapshot          overwrite, sequence number = last + 1
+rebuild still v?  else conflict (exit 75)
+commit            the table's guarded commit
+   error: read the table back ── landed: go on · not landed: undo, conflict · unknown: keep all
+clean-up          delete what the rebuild's metadata names and no snapshot of the table names
+                  marker: files_dropped · write adopted.json · remove metadata/, marker last
+```
+
+**Why each part is there.**
+
+- **The lock** makes one adoption of a rebuild run at a time. A run that crashes leaves it, and
+  the next is refused until someone deletes it. It records the process id, the host and the time
+  it was taken, for that judgment; a run removes it on exit only while it still holds what this
+  run wrote.
+- **The marker comes before the read.** From then on every local commit to the rebuild is
+  refused just before it publishes (`refuse_if_adopted`), and `sync --into` refuses to start a
+  step. So the rebuild the adoption reads is the rebuild it adopts.
+- **The claim closes the gap** between a step's look for the marker and its publish. A step that
+  looked before the marker and publishes after finds version v+1 taken, and lands nothing (exit
+  75). A step that published first makes the claim the conflict instead, and the adoption is run
+  again. The claim stays whatever happens: removed, a writer that read it could publish past a
+  hole.
+- **A lost answer.** A commit whose call fails is judged by reading the table back: its snapshot
+  there is landed; absent, nothing landed, and the run undoes what it made (its tombstone file
+  and its marker; the claim stays); unreadable, the marker and the files are kept. A run again
+  reads the marker as above. Begun again, it uses the same snapshot id onto the same base, so at
+  most one of the two commits can land.
+- **Run again after it finished.** The clean-up writes `adopted.json` (the marker's content)
+  beside the rebuild's files before it removes any metadata. A run again finds it and the
+  snapshot in the table's history, and reports the earlier result.
+- **A late commit to the rebuild.** A step that looked before the marker can stall until the
+  clean-up has removed the rebuild's metadata (the claim among it), and then publish. So every
+  local commit, after it publishes, reads `adopted.json` if there is one (`take_back_if_adopted`,
+  `read_by_adoption`):
+
+  | The commit | Verdict | What happens |
+  |---|---|---|
+  | at or past `claimed`, or of another `table-uuid` | not read | its metadata file is removed; it fails |
+  | at the version the claim was made from, its metadata file's SHA-256 = `claimed_from` | read | kept; its files are the table's |
+  | at that version, another SHA-256 | not read | removed; it fails |
+  | below that version, or a record with no `claimed_from` | unknown | kept, and it fails |
+
+- **Only names it made.** The tombstone file goes under a name the run makes fresh, created only
+  where none is. A name in a marker proves nothing (anyone who can write the rebuild can write a
+  marker), so nothing a marker names is written or deleted.
+- **The clean-up never deletes a table's file.** It deletes only what the rebuild's metadata
+  names and no snapshot of the table names; nothing is found by walking a directory. Before it
+  removes `metadata/`, it checks the directory is still the one it checked (device and inode on
+  Unix), so one put in its place is not emptied. A clean-up that stops short is reported
+  (`clean_up_stopped`); the adoption stands, and a run again finishes it.
+
+**In an object store.** The same rules and the same snapshot, in `shapeshift-objstore`'s
+`adopt`. The lock, the marker, the claim and every metadata file are created with the store's
+conditional create (`If-None-Match: *` on S3). Only a table directly under a `resync/` makes the
+two looks, one `HEAD` for the marker before its commit and one `GET` for the record after
+(`is_rebuild`), so other tables pay nothing. A store may apply a write after it answered, so a
+commit whose answer was lost is never taken as not landed from a read just after it: the marker
+and files are kept for a run again.
+
+**Through a REST catalog.** The catalog names its own metadata files, so the marker records what
+the adoption was built on in place of a version: the snapshot `main` named and the table's
+`table-uuid` (`CatalogBase`). A run again judges the earlier attempt from the table as loaded:
+
+| What the table shows | Verdict | Next |
+|---|---|---|
+| the attempt's snapshot is in it | landed | clean-up only |
+| `main` where it was | may land | begun again as the same snapshot onto the same base |
+| `main` moved past it on another line | never | begun afresh |
+| history no longer reaches the base, or another `table-uuid` | cannot be told | refused |
+
+A table made again under the same name (another `table-uuid`) names none of the rebuild's files,
+while the one adopted into may still hold them: the clean-up stops, deleting nothing, and keeps
+the marker. When a commit was refused and an earlier attempt of the same snapshot id may have
+landed, the snapshot's manifest-list file name, made fresh by each attempt, tells whose commit
+the table holds (`whose`).
+
+**Bounded memory.** The adoption holds both tables' live-file lists and the file names their
+metadata name, never their data. A rebuild's start is read to 64 KiB at most.
+
+## 8k. Where a catalog's tables may be (0.7)
+
+A REST catalog says where a table is (its `location`). A run writes the table's files there with
+this machine's store credentials, and deletes only what it wrote there. A catalog that can give
+a table any location therefore points those credentials at whatever they reach.
+`SHAPESHIFT_CATALOG_LOCATIONS` bounds the location.
+
+- **Read once**, with the catalog's other variables, into `CatalogConnection.locations`
+  (`locations_from_vars`). It is a comma-separated list of directory URLs in a store (`s3://`,
+  `gs://`, `az://`, `file:/`). A place with a `.` or `..` part, or with `%2e`, `%2f` or `%5c` in
+  a part, is refused, so the place matched is the one written. A store with no bucket (`s3://`)
+  and `file:/` alone are not places. Set to nothing (blank, or only commas) is refused, not read
+  as unset, which would trust the catalog with every place. A value that is not UTF-8 is refused.
+- **Matched as the store opens it.** `within(place, location)` reads both with `StorePlace::of`,
+  resolved and decoded as the store client opens them. A location is under a place when the
+  scheme, user, host and port are the same (the bucket, or the container and account) and the
+  place's key is a prefix of the location's, part by part. So `file:///x` and `file:/x` are one,
+  and `…/wh/%2e%2e/etc` is `…/etc`, under no place `…/wh`. A location that does not read so
+  matches none.
+- **Applied where a table enters a run.** `RestCatalog::placed` runs on every load, on a
+  create's answer, and on the load after a create whose answer said nothing, before anything of
+  the table is read, written or deleted. Every command that reaches a catalog comes through
+  those calls: a write, `compact`, `expire`, `check`, a resync's rebuild and adoption, and the
+  prune over a log. A refused table stays in the catalog. The error says to drop it only when
+  this run made it, or when it is empty and nothing else uses it; a table that holds data is
+  another writer's and is left.
+- **What it does not bound: reads.** A table under a place can name files elsewhere in the same
+  store, and a run reads them. Store credentials scoped to the warehouse bound reads, in the
+  store itself.
+- **Unset**, the catalog is trusted with the place, as its own writers trust it.
+
+## 8l. Equality deletes in `check` (0.7)
+
+`check` (SPEC §7b) reads tables other engines write, and Flink's upsert mode writes equality
+deletes: files of key values, their columns named by field id (`equality_ids`), each deleting
+every older row with those values. `check` only reads, so it applies them
+(`shapeshift-iceberg/src/equality.rs`); a compaction applies them as it rewrites, and removes them
+(§8m), and a merge applies them to the rows it matches (§8n).
+
+```text
+manifests ─▶ live data files to read ──────────▶ the lowest data sequence number, of all of
+         │                                     them and of each partition
+         └─▶ live equality-delete files ──▶ load: only those above it in their scope
+                                             (columns, spec + partition | everywhere)
+                                             key ─▶ highest sequence number listing it
+data file ─▶ for_file(spec, partition, seq): the scopes that reach it, with a key above seq
+batch     ─▶ deleted_rows: each row's key per set of columns ─▶ with the position deletes ─▶ rules
+```
+
+- **Which delete reaches which row.** Iceberg's rule: the delete file's data sequence number is
+  above the data file's (each upsert commit deletes the keys it writes, and must not delete the
+  rows it writes with them), and the delete file is of the data file's spec and partition, or
+  of a spec that partitions nothing (no field, or only `void` ones), which reaches every file.
+  A key is held once per scope with the highest sequence number of a file listing it, so a key
+  deleted, written again and deleted again deletes up to its last listing.
+- **Keys by Iceberg's types, not Arrow's.** A key is each column's kind, then its value: an
+  `int` promoted to `long` and a `float` to `double` compare as one, a timestamp in any unit as
+  nanoseconds, NaN equal to NaN and `-0.0` apart from `0.0` (as Iceberg's Java readers compare
+  them), a null equal to a null. Strings and binaries carry their length, so two columns never
+  run together.
+- **A column a data file lacks** takes its value as a rule's column does: the file's column by
+  field id, else its identity partition value from the manifest, else a column the name mapping
+  finds, else the field's initial default, else null. A value from the metadata is encoded once
+  per file (`value_key`), as the same value read from a file would be.
+- **Bounded memory.** Only the delete files that can reach a file read are opened: of a
+  partition a file read is of (or of every partition), above the lowest sequence number among
+  those files. Only their key columns are read, and a data file reads its key columns only
+  where a delete reaches it. A check since a recent snapshot reads few. The keys count against
+  512 MiB (`MAX_KEY_BYTES`, an estimate: each key's bytes and 112 for its slot in the map and
+  its allocation; while the map grows it briefly holds both tables); past it the check is
+  refused and says to compact the table first with an engine that applies them in parts.
+- **No value guessed.** A delete's column that the caller did not place for a file is an
+  error, not a null that would delete every null-keyed row.
+- **Counted, never guessed.** A manifest's row count includes the rows a delete removes, so a
+  table with equality deletes reads their columns even when no rule reads any. The report counts
+  the delete files read and the rows they removed that no position delete had.
+- **Checked against Iceberg itself.** `examples/check/EqualityTables.java` writes tables with
+  Iceberg's own Java writers, their commits modelled on Flink's upsert mode (Flink's own
+  writers are not run), and their live rows by Iceberg's own reader: one with a partition spec
+  that evolved, and one in format version 3 whose two-column keys older files lack a column
+  of (a migrated file without its partition column, files from before a column with an initial
+  default). `shapeshift-iceberg/tests/equality.rs` checks a
+  copy of them; `verify_equality.py` writes them afresh (zstd, Iceberg's default) and checks
+  them, by hand.
+
+## 8m. Equality deletes in `compact` (0.7)
+
+A table Flink writes in upsert mode collects an equality-delete file every commit, and every
+reader applies each to every older file in its scope. A compaction (§8b) applies them the way
+`check` does (§8l), with the same code, and removes them: the table it leaves has no delete file
+of either kind.
+
+```text
+live data files ──▶ (spec, partition, data sequence number) of each
+live equality-delete files ──▶ EqualityDeletes::load: those that can reach one of them
+data file ──▶ for_file: the deletes that reach it ──▶ none: kept, or packed as usual
+                                                 └▶ some: rewritten
+bin ──▶ each batch: Placement::place (its columns, or its partition value) ──▶ deleted_rows
+                    ∪ its position deletes ──▶ dropped ──▶ conform ──▶ the bin's file
+replace snapshot ──▶ DELETED: every position-delete and equality-delete file
+```
+
+- **Every file a delete reaches is rewritten,** even one that loses no row to it. Whether a
+  key matches is only known by reading the file, and the plan is made before any is read. Once
+  each file a delete reaches is rewritten, the delete reaches nothing live, so every
+  equality-delete file can go, the ones that reach no file at all (a commit's own delete,
+  no newer than the files it wrote) included. The cost follows: in an unpartitioned table a
+  delete reaches every older file, so each compaction of one Flink upserts rewrites all of it
+  (`bytes.rewritten` in `--summary-json`). Compact such a table as often as rewriting it whole
+  allows, or partition it, so that a delete reaches its own partition only.
+- **The files written are out of every delete's reach.** They take the compaction's sequence
+  number, above every delete's. A file kept keeps its own, and no delete reaches it.
+- **Bins are sized before any file is read.** A file's live share of its bytes counts its
+  position deletes only: how many rows an equality delete removes is known once the file is
+  read. So a bin of files equality deletes reach is planned as if they lost none, and the file
+  it writes comes out smaller than planned, not larger.
+- **The same placement as `check`.** `equality::Placement` holds the rule of §8l for a column a
+  file lacks (by field id, else the identity partition value, else the name mapping, else the
+  initial default, else null), shared by `check`, `compact` and a merge (§8n); the helpers it
+  reads the metadata with are in `columns.rs`, `FileNames` among them (the names a file with no
+  ids holds a field by). A file is placed only for the columns the deletes that reach it match on,
+  so a value no delete of its own compares with cannot refuse it. The columns a compaction writes
+  (`column_map`) follow the same order, with the same names, but for the initial default: a
+  compaction refuses format version 3, the only one with initial defaults, so it writes none. A
+  compaction of a version 3 table would have to add that step first.
+- **Removed as what they are.** The delete manifest lists each equality-delete file as one:
+  content 2, with its `equality_ids` (field 135 is added to the manifest's schema only when it
+  lists one). Each entry written carries the content its file was read with, never one
+  inferred from its other fields. The summary counts them apart from position deletes.
+- **Another engine's column types.** Flink's tables have `int`, `float` and `timestamptz`
+  columns, which a shape never writes; a compaction writes them back as they are (4-byte bounds
+  for `int` and `float`), and an identity partition on one, or a year, month, day or hour
+  partition on a `timestamptz`, is read as the table records it. A `decimal`, `time`, `uuid`
+  or nested column is still refused by name.
+- **Keys by kind, not by width.** A key is encoded by its Iceberg kind: every integer as an
+  8-byte `i64`, `float` and `double` as an `f64`, a timestamp as its instant in nanoseconds.
+  So a key a delete file holds as an `int` matches a row a data file holds as a `long`, and
+  the reverse (a column promoted from `int` to `long` between the two, or a writer still on
+  the schema from before), and a compaction writes the column as the `long` it is.
+- **Partition values by kind too.** A manifest written before a column's promotion records an
+  identity partition's value as the narrower kind, and one written after as the wider. An `int`
+  and a `long` of one value are one partition, and so are a `float` and the `double` it widens
+  to; every NaN is one value, and `-0.0` stays apart from `0.0`, as Iceberg's readers compare a
+  partition tuple. So a delete file listed after the promotion reaches the data files listed
+  before it, and a manifest the compaction writes encodes each value as its field's type now (a
+  `float` under a `double` field as the eight-byte `double`).
+- **Bounded as `check` is.** The keys count against the same 512 MiB, and only the delete
+  files that can reach a live file are read. Past it, the compaction is refused before any file
+  is written, and the error says to compact with an engine that applies them in parts first.
+- **A Flink job that commits meanwhile** makes the commit guard (§8d) refuse the compaction, as
+  any writer that commits during one does: stop the job, or compact between its commits.
+- **Checked against Iceberg itself.** `shapeshift-iceberg/tests/equality.rs` compacts copies of
+  four tables Iceberg's Java writers made and reads the files written: exactly the rows
+  Iceberg's reader reads. They are `upsert`; `zones`, partitioned, with a migrated file that
+  left out its partition column and an `int` column; `readings`, partitioned by identity on an
+  `int`, a `float` and a `timestamptz` and by hour on another `timestamptz`, with a file
+  migrated without the first three; and `promoted`, keyed by an `int` promoted to `long`, with
+  a delete of each width reaching a file of the other. The manifests written record each
+  partition as Iceberg's did. `verify_equality.py` compacts fresh zstd copies and reads them
+  back with Iceberg's own Java reader, and its planner reads the same partitions from the
+  manifests written.
+
+## 8n. Equality deletes in a merge (0.7)
+
+A table Flink writes in upsert mode carries equality deletes, and a merge (§8a) onto it refused
+the table. It now applies them in its scan, the one place the plain and the spilled key map both
+read the table's rows: a row one deletes is not live, so it is not matched, not deleted again,
+and, with `order_by`, judges no change's version. A key Flink deleted is then an insert, and a
+change older than the deleted row is not taken for stale.
+
+```text
+live files (with equality) ──▶ candidates (may_hold: the key bounds)
+                           └─▶ EqScan::load: the equality deletes that reach a candidate
+open_keys(file) ──▶ for_file: those that reach it ──▶ none: the key columns only
+                                                 └▶ some: + Placement::roots, Placement::place
+scan_rows(batch) ──▶ position-deleted rows ∪ deleted_rows(Placed::column) ──▶ skipped
+                 └─▶ the rest: encode_row ──▶ the key map (in memory or spilled)
+```
+
+- **The same code as `check` and `compact`.** `EqualityDeletes::load` reads only the delete files
+  that can reach a candidate (of its partition or of every partition, and newer than it), within
+  the same 512 MiB, held for the whole scan beside the key map's budget (a spill does not shrink
+  them); `Placement` places each column a delete matches on in a projected batch, or gives its
+  partition value or default (§8l). The projection adds those columns to the key and version
+  columns; a file no delete reaches reads as before.
+- **Left in the table.** The merge's data files take its sequence number, above every delete,
+  so no delete reaches them, and the delete files are carried as they were. `compact` removes
+  them (§8m).
+- **Keys by kind.** A key column promoted from `int` to `long` is read from an older file as the
+  `int` it holds and encoded as the `long` it widens to (`KeyArr::I32AsI64`), and the file's
+  4-byte bounds prune it as `long`s. An `int32` or `timestamptz` key is a `long` key the same way.
+- **A key column a file lacks.** A file migrated into the table (Hive's) often leaves out its
+  identity partition's columns. `open_keys` gives such a column the file's partition value
+  (`Absent`, from the table's partition specs), and the scan builds it a constant array per
+  batch, so the file's rows are matched as Iceberg's readers read them. Every scan loads the
+  values with its equality deletes (`ScanTable`), so no file is opened without them. A file whose
+  every key is given, with no version or delete column to read, projects no column at all: each
+  batch counts the rows its footer gives. A column with no partition
+  value is null, and the file is skipped, as before: it predates the column. (An initial default,
+  the other value a reader fills in, is format version 3's; a merge writes version 2 tables.)
+- **Counted apart.** A delete manifest's counts do not tell equality deletes from position
+  deletes, and a snapshot adds or removes no equality delete but a compaction's. So every snapshot
+  carries its prior's `total-equality-deletes`, and `total-position-deletes` is the rest of what
+  its delete manifests count. A prior count past what the manifests hold, but for the snapshot's
+  own position deletes, is a warning, and is capped there, so the two totals add up to every
+  delete. A prior summary without the count is a warning too: its deletes are all counted as
+  position deletes from then on, until a compaction. A sync step's `deletes_since_compaction`
+  counts both kinds (SPEC §5c).
+- **Checked against Iceberg itself.** `shapeshift-iceberg/tests/equality.rs` merges onto a copy of
+  `promoted` (an `int` key promoted to `long`, deletes of each width): the keys deleted come back
+  as inserts, the live ones are replaced once, a change feed's stale change is judged against the
+  live row only, and a compaction after it leaves exactly the model's rows. The scan finds the
+  same rows read whole, a row group per reader, and with the key map spilled. `verify_equality.py`
+  merges through `shapeshift shape --merge-on` into a fresh copy, whose files Iceberg's writers
+  wrote in zstd (the merge writes its own in the default codec), and reads it back with Iceberg's
+  own Java reader.
+
 ## 9. The Parquet sink
 
 `ParquetSink` streams RecordBatches to one file via `parquet::arrow::ArrowWriter`, one row group
@@ -943,6 +1439,171 @@ What each source owns is its protocol and its safety:
   checked against the bundled public roots and any `ca_file`.
 - **`--source-hosts`** holds a run to a list of hosts whatever the spec says, checked on the
   first URL, every redirect and page, and the database hosts as the driver parses them.
+
+## 10c. The Kafka source (0.7)
+
+A topic is a pulled source (§10b) that is also a **feed**: a run at its end reads nothing, and
+an offset once committed is never read again. No consumer group holds the offsets; the table
+does. Two crates hold it:
+
+- `shapeshift-kafka` is the client. It is synchronous: one thread, no async runtime, each call
+  waiting for its answer. It speaks request versions that have no tagged fields, agreed with
+  each broker as a connection opens.
+- `shapeshift-source-kafka` implements `Source` on it. `kind()` is `kafka`. `identity()` is
+  `topic <T> in cluster <C>`, with the id the cluster reports for itself (`unnamed` where it
+  reports none). The brokers a spec names are not part of it, so they may change.
+
+**A bounded drain.** `open` asks each partition for the first offset it holds and its end, both
+as a `read_committed` reader sees them (the end is the last stable offset). The run reads from
+the recorded offset up to that end, and no further: what arrives during the run is the next
+run's. Where each partition starts:
+
+| The table records `o` | The run starts at |
+|---|---|
+| nothing (a first run) | `start: earliest`, the first offset (default); `start: latest`, the end |
+| nothing for this partition (added since) | the first offset |
+| `first ≤ o ≤ end` | `o` |
+| `o < first` (retention let records go) | refused, `PositionLost`; `format: raw` records the hole `[o, first)` and starts at `first` |
+| `o > end` (the topic made again, or its log cut back) | refused, a `Source` error |
+
+**Turns.** Partitions are read in turn, one batch a turn (`BATCH`, 500 records). `--max-records`
+is shared: each partition with records to read takes an equal share, at least one record. A
+bound smaller than one record each reaches only some partitions in a run, so the position also
+records the **turn**, the partition the next run begins with. `--max-wait` stops before the next
+batch. `--max-pages` is refused: a topic has no pages. However a run stops, the next one goes on
+from the exact offset in each partition.
+
+**The position.** `{"offsets": {"<partition>": <next offset>, …}, "turn": <partition>}`,
+recorded as `{"at": …, "of": "topic T in cluster C"}` under `shapeshift.source.kafka`. A run that
+moved no offset and no turn hands back the position it was given, unchanged. A position written
+as the offsets alone (an earlier build's) is read as one with no turn. A feed ordered by the
+offset (arrival order, `changes.order_by`) refuses a topic whose partitions are not the ones the
+table recorded: a key's changes are in offset order only within one partition. A run with no row
+whose position moved (past tombstones, transaction markers or an aborted transaction) commits an
+empty snapshot that records the new position, so those offsets are never read again.
+
+**What a fetch gives.** Message format v2 batches, each checked by its CRC-32C. The codecs are
+none, gzip, snappy, lz4 and zstd, all in pure Rust, so no C codec is linked. A batch is inflated
+to 256 MiB at most; a zstd frame that asks for a window past 128 MiB is refused from its header,
+before it inflates. A response is at most 256 MiB. With `read_committed`, a transactional batch
+of a producer in the fetch's aborted list is left out until that producer's abort marker, and
+control batches never show (`visible`). A record whose value is null (a tombstone) is no row and
+is counted; a value that is not a JSON object fails the run, naming its partition and offset.
+`format: raw` keeps every record, its key, value and headers as bytes.
+
+**Records lost while reading.** `read_exact` hands back what it read with a `lost` flag when the
+partition stops holding the next offset part way; an `OffsetOutOfRange` at the start of a read is
+the same case. The run fails with `PositionLost` before its position can pass the lost offsets,
+and nothing of it is committed. `format: raw` records the hole and goes on.
+
+**Bounded memory.** One partition's batch is in memory at a time: at most 500 rows, as
+`Vec<Value>`, and the fetch that produced them. A fetch asks for what the partition's records
+took on the wire in its last fetch, times the records still wanted, plus a quarter, between
+16 KiB and `fetch_bytes` (1 MiB by default). A broker sends a batch larger than asked for whole,
+so asking for little never stalls a read.
+
+**Security.** TLS on rustls with the ring provider, checked against the bundled public roots and
+an optional `ca_file`. SASL `PLAIN` and `SCRAM-SHA-256`/`-512`; SASL without TLS is refused
+unless `--insecure-source`. `--source-hosts` is checked against every broker the run connects
+to, the bootstrap list and each broker the cluster names. Not yet: mutual TLS, OAUTHBEARER, AWS
+IAM.
+
+**The head.** `Source::head` is new in 0.7, for feeds (a default `None` for the others). Once a
+run is drained it gives each partition's end, the offsets waiting past the run's position, the
+timestamp of the oldest waiting record and of the newest record (looked for in the last 32,768
+offsets of a partition, `NEWEST_LOOKBACK`), and `retention.ms` where the topic's cleanup policy
+deletes. `core::follow` turns it into lag and headroom (retention minus lag), and `sync` judges
+`level` from it (§8i). A time the cluster will not give is left unknown with a warning; the
+counts are still reported.
+
+## 10d. The log source (0.7)
+
+A log is shapeshift's own feed: a directory, or with `object_store` a prefix in a store, of
+**sealed segments**. A console connector made with `log: true` writes it, and `source.log`
+reads it. `shapeshift-source-log` holds the layout, the seal, the reader and the prune;
+`shapeshift-objstore` implements its `LogStore` trait for a store.
+
+```text
+<log>/log.json                                         {"id": "<uuid>"}, made once with the log
+<log>/00000000000000000000-00000000000000000250.jsonl  records 0 to 249, one JSON object a line
+<log>/00000000000000000250-00000000000000000731.jsonl  records 250 to 730
+<log>/writer.json                                      in a store: the one writer's claim
+```
+
+**Segments.** A segment is named by its first record's sequence number and the one after its
+last, 20 digits each. It is made whole outside the log (the connector's spool), then sealed. On
+Unix the seal is a hard link into the log, which fails where the name is taken, then the old name
+removed. Elsewhere, or on a file system with no hard links, it is a rename after looking. A crash
+between link and removal leaves the file under both names; `recover` sees the spool is the newest
+segment and removes the old name before anything appends to the spool again. A segment is never
+changed once sealed. The head is where the newest ends. Overlapping segments are refused as
+damage. One writer seals a log: nothing in the crate locks, and a second writer's seal of a taken
+name is refused. In a store, `log.json` and every segment are put with a conditional create, and
+the writer claims the log once (`writer.json`); each seal checks the claim just before its put.
+A store segment is put in one request, so it is at most 256 MiB.
+
+**The id.** `log.json` holds a UUID made with the log. The source's identity is `log <id>`, and
+the position is `{"at": <next sequence number>, "of": "log <id>"}` under `shapeshift.source.log`.
+A log made again at the same path numbers from 0 again; its id differs, so `resume_from` refuses
+it.
+
+**One log per run.** `open` pins the log. On a disk (Linux, Android, macOS, iOS, FreeBSD) the
+directory is held open, and listed and read through it with `openat`, so a directory put at the
+path meanwhile is never read. In a store there is nothing to hold, so the id is read again after
+each listing. The pinned id must be the source's, and `Reader::finish` reads it again: a log made
+again while the run read fails the run.
+
+**What fails a run, before a row is read.**
+
+- A gap between the position and the head, or a position past the head (`unheld_from`: `Missing`,
+  `PastEnd`). Both are `PositionLost`.
+- A table with no position reading a log whose first segment begins after record 0: pruned before
+  this table read it. Also `PositionLost`.
+
+During the read: a segment with more or fewer records than its name says, a line that is not a
+JSON object, a line past 256 MiB, and a segment gone part way (a `NotFound` is a lost position).
+As for a topic, a lost position is a conflict instead when the table's own position moved
+meanwhile (§8i).
+
+**Reading.** From the segment that holds the position, one line at a time. Lines before the
+position in that segment are skipped as bytes, not decoded or parsed. A line is read through
+`take(MAX_LINE + 1)`, so no line past 256 MiB is held. In a store, a segment is read in ranged
+GETs of 8 MiB, never whole. The run always ends with a position (record 0 on an empty log), so a
+new table is that log's from its first run. `--max-records` bounds the records, `--max-pages` the
+segments opened, and `--max-wait` the time.
+
+**The head.** The log's end, the records waiting, and the newest segment's modification time. A
+segment knows when its newest record arrived, not its oldest, so the lag in time is not given.
+`retention_ms` is none: a prune never deletes a record the table has not read.
+
+**Prune** (`source.log.retain`). After the commit, or after a run with nothing new, the CLI's
+`prune_log` deletes segments the table has passed that are older than `retain`. Its order is what
+keeps an adoption or a rebuild's first step from losing a record:
+
+1. The table must record a log position. One that records none prunes nothing.
+2. Pin the log; read its id and head. Take `aged_at` from the wall clock.
+3. Read every rebuild's position beside the table (§8j). If one cannot be read, nothing is pruned,
+   and the report says why (`source.pruned.held.error`).
+4. Read the table's position again. Its `of` must be `log <id>` for the log at the path, and the
+   head of step 2 must have been read in that log.
+5. The bound is the lowest of: the table's position, the lowest rebuild position in this log, and
+   the head of step 2.
+6. `shapeshift_source_log::prune` deletes each segment that ends at or below the bound, is not the
+   newest, and whose modification time is before `aged_at` and at least `retain` old. It reads
+   the log's id again before each deletion and stops if the log was made again. Segments deleted
+   before a failure are counted all the same.
+
+Rebuilds are read before the table's position, so an adoption that lands between the two reads
+leaves the bound at or below the adopted position: either the rebuild's position was read, or
+the table's now is it. A rebuild begun after step 2 opens its source at that head or later, and
+the bound never passes that head. The newest segment is always kept: it carries the head. A
+failed prune is a warning; the run has committed and succeeds.
+
+One gap is known and not closed: the id check and the delete are two calls, and a log made again
+between them can lose that one segment (only with `retain` passed, and only if it numbers that
+far). Closing it needs one lock shared by the log's writer and its pruners, which is not taken.
+A prune follows the one table that reads the log; a second table reading the same log would find
+records missing, and fail.
 
 ---
 
@@ -1037,7 +1698,7 @@ is orchestration — §14's line, not the engine's.
 
 ---
 
-## 13. v0.1 limits & roadmap (architectural)
+## 13. Limits & roadmap (architectural)
 
 Stated honestly; the layout is chosen so each is additive rather than a rewrite.
 
@@ -1059,8 +1720,10 @@ Stated honestly; the layout is chosen so each is additive rather than a rewrite.
 - **zstd** is off by default (musl-static); in the lean binary `--compression zstd` is a clear
   error (the opt-in `--features zstd` fat build enables it) — otherwise use
   `snappy`/`uncompressed`.
-- Both input formats stream with bounded RAM — **JSONL** a line at a time, **json-array** an
-  element at a time (per-element rejects recover; structural errors report once).
+- Every input streams with bounded RAM — **JSONL** a line at a time, **json-array** an element
+  at a time (per-element rejects recover; structural errors report once), CSV/TSV a row and XML
+  a record at a time (§10a), a pulled source a page or a batch (§10b), a topic a batch of 500
+  records a partition and a log a line (§10c–§10d).
 - **Object-store output** — **both Parquet and a whole Iceberg v2 table** now write straight to
   S3 / GCS / Azure via a URL `--output`, through `shapeshift-objstore` (a new `Sink` crate reusing
   `ParquetSink` and the Iceberg table builder; data via a bounded-RAM multipart upload, metadata
@@ -1080,9 +1743,11 @@ Stated honestly; the layout is chosen so each is additive rather than a rewrite.
   is compacted (`compact`, §8b). Compaction keeps every earlier snapshot's files until
   `expire` (§8c) lets the old snapshots go; old `metadata.json` files are kept.
 - **No CDC log capture, no scheduling, no per-vendor connectors** — deliberately kept out of the
-  engine (next section). Applying a change feed it is handed (§8h), and reading what is new from
-  an endpoint or a table by its cursor (§10b), are the engine's job; reading a database's log
-  (WAL, binlog) to find what changed is Debezium's or Flink CDC's. A query sees what a query
+  engine (next section). Applying a change feed it is handed (§8h), reading what is new from an
+  endpoint or a table by its cursor (§10b), draining a topic or a log by the position the table
+  records (§10c–§10d), and seeding a synced table from a database by its key (§8i), are the
+  engine's job; reading a database's log (WAL, binlog) to find what changed is Debezium's or
+  Flink CDC's: `sync` reads a capture's output, never the WAL or the binlog. A query sees what a query
   sees: a hard `DELETE` needs the change feed.
 
 ---
@@ -1105,7 +1770,445 @@ A pulled source (§10b) does not change this. Its position is not engine state: 
 the table, in the commit that lands the rows, so an orchestrator that runs the same spec on a
 cadence needs to remember nothing between runs, and two runs of it can never both advance it.
 
+A synced table (§8i) does not change it either. Its feed's position, its seed's position and its
+state are written in the table too, so a `sync` step is one more bounded run an orchestrator
+repeats, and a rebuild and its adoption (§8j) are two more.
+
+The referee (§15) keeps this boundary from the other side: it rules on a copy and changes
+nothing. Its one state, a journal, is a file the caller names, and anything else it writes is
+asked for by name: `--keep`'s dumps, `--metrics-file`'s numbers, a tape.
+
 ---
 
-*shapeshift v0.1 — © 2026 Nicholas Lu Chee Seng and the shapeshift contributors. Apache-2.0.
+## 15. The referee — `shapeshift transition` (0.7)
+
+When a topic is copied to a new cluster (or to a new version of the same one), something has to
+say when the copy is sound and the old side can go. `shapeshift-transition` is that. It copies
+nothing and serves no client: it reads both sides and rules. `shapeshift transition check` runs
+it, in a build of the CLI with its `transition` feature; the lean release binary and the image do
+not link it.
+
+What it will not do:
+
+- **Write.** A side is read through `Log`, which has no method that writes: the referee cannot
+  produce, commit an offset or change a setting. On a cluster it uses shapeshift's own Kafka
+  client, whose writes sit behind a feature this crate does not turn on (its tests do, to put
+  records on a broker). On this machine it writes its journal, and anything else only when
+  asked by name: `--keep`'s dumps, `--metrics-file`'s numbers, a tape through the crate's API.
+- **Print data.** A report and a journal name topics, partitions, offsets, groups and schema ids,
+  never a key or a value. The one exception is asked for by name: `--only RANGE --keep DIR`
+  writes one range's records to dumps, and says they are in the clear.
+- **Claim more than it read.** A clean sample says how sure it is ("300,000 records compared,
+  all equal: fewer than 1 in 100,000 differ, at 95%"). It says "every record" only when its
+  ranges covered every record both sides hold.
+- **Mix runs.** A journal written for another spec or another seed is refused, and so is a
+  drill's journal for a check, a check's for a drill, and another drill's.
+- **Take silence for absence.** A cluster lists only what a user may describe. A topic or group
+  the spec names in full that the old side does not list stops the check. A side that cannot
+  resolve schema ids leaves them unresolved, not missing.
+- **Send a credential in the clear.** SASL without TLS, and a registry's credentials over
+  `http://`, are refused unless `--insecure-source`. A registry is never followed through a
+  redirect.
+
+```text
+  old side ──┐                              ┌── new side
+             ▼                              ▼
+          [ Log ]                        [ Log ]        read-only: no method writes
+             └──────────────┬───────────────┘
+                            ▼
+  begin ─▶ ranges ─▶ groups ─▶ schemas ─▶ fence and mark ─▶ verdict
+    │        │          │         │             │              │
+    └────────┴──────────┴────┬────┴─────────────┴──────────────┘
+                             ▼
+                        [ Journal ]                     the only state: one file,
+                                                        each entry synced before the next
+```
+
+### The seam: `Log`
+
+```rust
+pub trait Log {
+    fn name(&self) -> &str;
+    fn topics(&self) -> Result<Vec<String>>;
+    fn partitions(&self, topic: &str) -> Result<Vec<i32>>;          // ascending; none for an unknown topic
+    fn bounds(&self, tp: &TopicPartition) -> Result<Bounds>;         // first offset held, offset after the last
+    fn fetch(&self, tp: &TopicPartition, from: i64, max: usize) -> Result<Vec<Record>>;
+    fn offset_for_time(&self, tp: &TopicPartition, timestamp_ms: i64) -> Result<Option<i64>>;
+    fn groups(&self) -> Result<Vec<String>>;
+    fn committed(&self, group: &str, tp: &TopicPartition) -> Result<Option<i64>>;
+    fn settings(&self, topic: &str) -> Result<BTreeMap<String, String>>;
+    fn schema(&self, _id: u32) -> Result<Option<String>> { Ok(None) }
+    fn subject(&self, _subject: &str) -> Result<Option<Subject>> { Ok(None) }
+    fn resolves_schemas(&self) -> bool { false }
+    fn lists_subjects(&self) -> bool { false }
+}
+```
+
+A side is read as a `read_committed` consumer reads it: an aborted transaction's records never
+come back. `fetch` returns fewer than `max` records only at the end of the partition, and a
+`from` below the first offset held reads from that offset, since a live side lets go of records
+between two reads. The last four methods have defaults, for a side with no registry:
+`resolves_schemas` and `lists_subjects` say whether "not there" can mean "missing".
+
+| Side | What it reads | Built |
+|---|---|---|
+| `MemLog` | Records in memory. It can let go of its first records, compact, lose its tail, keep a producer going, hold offsets with no record (a marker), and hold a registry's ids and subjects: what the tests need | always |
+| `FileLog` | A directory of topic dumps: `topics/<topic>/<partition>.jsonl`, one record a line as `kcat -J` prints them (`key_b64`, `value_b64` for bytes that are not text), and optionally `settings.json`, `groups.json` and `schemas.json`. A sparse index (one entry every 256 lines) finds a range, and only that range is read | always |
+| `KafkaLog` | A Kafka-compatible cluster, through `shapeshift-kafka`, with TLS and SASL. A partition's end is its last stable offset. Kafka's own topics are left out. `settings` is what was set on the topic itself, and `cleanup.policy` always: broker defaults differ between two clusters by design | feature `kafka` |
+
+A wrapper is a `Log` over a `Log`:
+
+| Wrapper | What it changes |
+|---|---|
+| `Prefixed` | Topic names. A copy made by MirrorMaker 2's default policy names `orders` as `<source>.orders`: the prefix is added on the way in and taken off on the way out. Groups and registry subjects keep their names |
+| `Registered` | `schema` and `subject`, from the side's schema registry over HTTP; `resolves_schemas` and `lists_subjects` are true |
+| `Drilled` | `fetch` only: the records a drill chooses come back altered (see "The drill") |
+| `Taped`, `Played` | Nothing. The first writes every call and its answer to a tape; the second answers from one (see "The tape") |
+
+`run` opens each side (`dir` or `brokers`), puts `Prefixed` on it when the spec gives a `prefix`,
+then `Registered` when it names a `registry`. `check` takes two `&dyn Log` and opens nothing; the
+one wrapper it puts on itself is `Drilled`.
+
+**The registry.** `Registry` makes three reads of the API Confluent's Schema Registry serves
+(and Karapace, Redpanda and Apicurio's compatibility API with it), all `GET`: `/schemas/ids/<id>`,
+`/subjects/<subject>/versions` and `/subjects/<subject>/versions/latest`. Nothing is registered.
+An answer is held to 8 MiB and a read to 30 seconds. A 404 with a registry's `error_code` means
+"not here"; a 404 without one is an error (a wrong path, a proxy's page). A registry on this
+machine is never reached through a proxy. A credential comes from the environment variable the
+spec names, and goes only over HTTPS unless `--insecure-source`.
+
+**The contract.** `contract::check` takes a side and what a test put on it, asks every question
+the referee asks, and names each clause the side breaks. A new kind of side is built against it
+before it referees anything.
+
+| Clause | What it says |
+|---|---|
+| C1 | `topics` names the topic |
+| C2 | `partitions` are the topic's, ascending; a topic not there has none |
+| C3 | `bounds` are the first offset held and the offset after the last |
+| C4 | `fetch` from the start returns every record, in order, each as it was put |
+| C5 | `fetch` returns fewer than `max` only at the end, from any offset: a record's, a gap's |
+| C6 | a `fetch` from below the start reads from the start |
+| C7 | a `fetch` from the end, or past it, returns nothing, and is not an error |
+| C8 | `offset_for_time` gives the first offset at or after a time; past the last record, none, or an offset past every record (a marker's) |
+| C9 | `groups` names each group, and `committed` gives where each stands; none for a group not there |
+| C10 | `settings` holds the settings the topic was given |
+
+`MemLog` and `FileLog` keep it with no broker, and `KafkaLog` keeps it on a broker. Ten logs,
+each made wrong in one way on purpose, each break the clause that names that way.
+
+### A run, step by step
+
+`check(old, new, spec, options)` does the following. Each step that counts is one journal
+entry, synced before the next step.
+
+1. **The journal.** It is opened, or created. A torn last line is cut off; a line that does not
+   follow the one before is refused. A journal that holds a `verdict` returns it, and nothing is
+   read. One that holds a `begin` is carried on: it must be this spec's (by its digest), with
+   this seed, and the same drill or none.
+2. **Begin.** The old side's topics that the spec selects (names, `prefix*`, or `*`). For each
+   topic, both sides' partitions and settings. Another partition count is a finding, and so is
+   a topic compacted on one side and not the other; every other setting that differs is
+   printed. For each partition both sides hold, both sides' bounds. A copy that keeps offsets
+   (`offsets: preserved`) is checked for a hole (the old side let go of records the copy had
+   not reached) and for records past the old side's end; history only the new side holds is
+   unverified, and the offsets both hold are what the run compares. For a copy at other
+   offsets (`offsets: translated`), where the two sides first meet is found, and the offset
+   gap there (new offset less old) is kept. The seed is drawn, unless given. All of it is one
+   `begin` entry.
+3. **The plan.** Each partition's overlap is cut into chunks of `sample.range` offsets (1,000 by
+   default). Its first and last chunk are always read: where the copy began, and where it is
+   still arriving. The budget is `sample.records / sample.range` chunks in all, rounded up
+   (300,000 records by default); the rest are drawn without repeats by SplitMix64 from the
+   seed. A budget that covers every chunk makes the plan complete. `sample.records: all` is
+   that budget at any size. `sample.records: none` plans no range at all, for a copy whose
+   records are checked by other means. The plan is a pure function of what `begin` holds, so
+   a run carried on draws the same plan.
+4. **The ranges.** Each planned range the journal does not hold is read on both sides and
+   compared ("Comparing a range", and "A side that moves under a read"), and written as a
+   `range` entry.
+5. **Groups.** For each group the old side lists that the spec selects (every group when it
+   names none), and each partition the group has a position in on the old side: where it
+   stands on the new side. No position there is `group_missing`. A position past the same next
+   record is `group_ahead`: the group would skip records. A position before it is counted as
+   records the group will read again. For a translated copy, "the same next record" is found
+   by looking the old record up on the new side; where it cannot be found, the position is
+   counted as not judged. One `groups` entry.
+6. **Schemas and subjects.** Every schema id the compared records carry (a value framed as a
+   registry's serializers frame it: a zero byte, then the id in four bytes) is looked up on
+   both sides. Two schemas are the same when their text is, or when they read as the same JSON
+   whatever the spacing or the order of keys; Protobuf's text is compared as it is. An id the
+   old side does not resolve is unresolved. One it resolves must resolve on the new side to the
+   same schema; another schema is a finding, and so is none on a side that resolves ids. When
+   the old side lists subjects, each checked topic's `<topic>-key` and `<topic>-value` must hold
+   the same versions on both sides, the latest naming the same id; with no registry on the new
+   side they are counted as not compared. One run looks up at most 1,000 ids and 2,000
+   subjects; the rest are unresolved. One `schemas` entry.
+7. **Offset syncs.** A run does not read them. A translated copy is lined up by its records,
+   so a copy made by any tool is checked the same way. The crate also has `offsetsync`, a
+   reader of MirrorMaker 2's `mm2-offset-syncs.<alias>.internal` topic through any `Log`
+   (`exact`, `at_or_after`); `check` does not use it.
+8. **The fence and the mark.** The old side's ends are read, `fence_wait` passes (none by
+   default), and they are read again. If none moved, the old side is **fenced**, and its ends
+   are the **mark**. Behind is counted in records, not offsets, from where the copy has reached
+   to the mark: offsets that hold no record (a transaction's marker) are not behind. If the old
+   side is fenced and nothing is behind:
+   - the new side must hold nothing past the mark: past the old side's end for a copy that
+     keeps offsets, past the copy of the old side's last record for one that does not;
+   - the last `sample.range` offsets before the mark are compared, the parts no range has read
+     (`mark` ranges), so no record there is missed and none is counted twice;
+   - the old side's end is read once more. If it moved, the partition is not fenced, and what
+     was found past the mark is dropped.
+9. **The verdict.** For a translated copy, the offset gaps of the ranges are compared ("The
+   offset gap"). Every finding is counted by kind, and the first `max_findings` (100) are kept
+   in full. The state and the bound are set, and the report is the `verdict` entry.
+
+| State | When (in this order) |
+|---|---|
+| `diverged` | Something was found |
+| `copying` | A partition is behind by more than `level_within` records (1,000 by default) |
+| `proven` | Fenced, nothing behind, the new side's end never read lower than before, records compared (not `records: none`), and not a drill |
+| `fenced` | Fenced, and not proven: a little behind, a drill, `records: none`, or a new end that went back |
+| `level` | Otherwise: within `level_within`, nothing found, the old side not fenced |
+
+`--require level` is met by `level`, `fenced` and `proven`; `--require proven` by `proven` only.
+
+**The bound.** A run that found nothing, compared records, and whose plan was not complete says
+how sure it is: with at least *R* records compared, all equal, fewer than 1 in *R*/3 differ, at
+95%. If one record in *M* were wrong, a sample of *R* records would hold a wrong one with
+probability 1 − e^(−*R*/*M*), which is 95% at *R* = 3*M*. Ranges are drawn whole, so the bound
+is for faults spread over a topic, not for one bad block in a place the plan did not draw; for
+a translated copy, a block lost or repeated between two ranges still shows in the offset gap.
+A test draws 400 seeded samples of 3,000 records from 20,000 with one wrong record in 1,000,
+each in a range of its own, and checks that about 95 in 100 of them find one. A complete plan
+with nothing unverified says "every record both sides hold was compared". `records: none` says
+that no record was compared.
+
+### Comparing a range
+
+Every record is compared by what a copy must keep: its key, its value, its headers in order, and
+its timestamp unless `timestamps: false`. Its digest (SHA-256) tags and length-prefixes every
+field and tells null from empty. A finding names the part that differs (key, value, headers,
+timestamp), never the contents.
+
+**A copy that keeps offsets.** A range is read from the later of its first offset and both
+sides' starts as they are when it is read; what is below is unverified. Both sides' records are
+walked together by offset. On both sides: equal, or `differs`. On one side only: `missing_on_new`
+or `missing_on_old`, unless the topic is compacted, where it is unverified (each side's cleaner
+runs at its own pace). Old records at or past the new side's end, as read before the range, are
+not copied yet: lag, which the ends report, not a loss.
+
+**A copy at other offsets.** The same records in the same order, at other offsets: a copy that
+produced every record again.
+
+1. **The anchor.** The range's first old record is looked for on the new side: the time index
+   gives a place, and up to `sample.window` records from there (10,000 by default) are compared
+   by digest. Where the window ends without it, the new record at its end is found on the old
+   side; if that is an earlier record, the copy went back there, and the anchor is looked for
+   that far on. If the first record is not there, the next ones are tried, 16 at most, and those
+   before the one found are `lost`. No anchor at all is `no_anchor`; in a compacted topic it is
+   unverified instead.
+2. **The walk.** From the anchor the two sides are walked together. Where they stop matching,
+   the old record is looked for up to 64 records further on the new side (what stands before it
+   is `repeated` if the copy already held it, else `foreign`); then the new record up to 64
+   further on the old side (what stands before it was `lost`). Failing both, the new record is
+   found on the old side: if it is an earlier one, the copy went back and repeats a block longer
+   than the walk looks ahead. The block is compared, a batch at a time, with the old records it
+   repeats, and counted in records. Failing all three, the record at that place `differs`.
+3. **The offset gap.** Each range keeps the gap (new offset less old) at its start and at its
+   end, after what it found itself. Where one range's ending gap is not the next range's
+   starting gap, records were lost or repeated between them, where no range read: `drift`, and
+   the difference says how many. This is how a sample of a few ranges still finds a loss
+   anywhere in a partition. Where offsets have gaps of their own, the difference is counted but
+   is not a finding.
+4. **A compacted topic.** The records both sides still hold are in the same order on both, so
+   they are matched by digest, in order; every other record is unverified.
+
+| Finding | Means |
+|---|---|
+| `differs` | The record is on both sides, and a part of it differs |
+| `missing_on_new` | The old side has the record and the new side does not |
+| `missing_on_old` | The new side has a record the old side does not |
+| `no_anchor` | Translated: the old records were not found on the new side at all |
+| `lost` | Translated: records the old side has are absent from the sequence |
+| `repeated` | Translated: records appear again |
+| `foreign` | Translated: records the old side does not have at that place |
+| `drift` | Translated: the offset gap changed between two ranges |
+| `hole` | The old side let go of records the copy had not reached |
+| `group_ahead` | A group stands past where it stood on the old side: it would skip records |
+| `group_missing` | A group has no position on the new side |
+| `partitions` | The topic has another number of partitions |
+| `cleanup_policy` | The topic is compacted on one side and not on the other |
+| `schema` | A schema id resolves to another schema, or to none; a subject's versions differ |
+
+### A side that moves under a read
+
+A live side lets go of records while it is read, and a new side can lose records it held (a
+leader elected uncleanly). A range is therefore read between two readings of both sides' starts
+and the new side's end:
+
+1. If neither start moved and the new end is not lower, the read **held**. If not, the range is
+   read again from the starts as they now are: four reads at most.
+2. A read that held and found nothing stands. One that found something stands only when a
+   second read that held finds the same findings at the same places: a fault of the copy is
+   there when asked again, a moment is not.
+3. When no two reads agree, the last read that held is what is said, never hidden. When none
+   held, the range is unverified, whole.
+
+Every read of the new side's end is watched. A higher end, or the first drop, is journaled as a
+`new_end` entry before the run reads on, so a run stopped and carried on after the new side
+changed again still knows. A run that saw the new end go back is never `proven`.
+
+`--only RANGE` asks one range again, now, as a run reads it, and writes no journal: a finding
+that stays is in the copy, one that is gone was the copy not there yet. With `--keep DIR` it
+also writes both sides' records of that range as dumps, and a spec that referees them offline.
+
+### The journal
+
+The journal is the run's only state: one append-only file, one JSON line an entry.
+
+| Entry | Written | Holds |
+|---|---|---|
+| `begin` | Once, first | The spec's digest; the seed; for each partition both sides' bounds, the offsets both hold, whether it is compacted, and (translated) the offset gap where the sides meet; what was found while beginning; history only the new side holds; settings that differ; a drill's share and seed |
+| `range` | Once a range | Its partition and offsets; why it was read (`head`, `tail`, `sample`, `mark`); records equal, unverified, and not yet copied; whether offsets had gaps; findings counted by kind, the first in full; a digest over the equal records' digests; the schema ids seen; (translated) the offset gap into and out of the range |
+| `new_end` | When the new side's end was read higher than before, or lower for the first time | The highest end read, and the first drop |
+| `groups` | Once | Positions checked, records to be read again, positions not judged, findings |
+| `schemas` | Once | Ids seen, checked, unresolved; subjects compared and not compared; findings |
+| `verdict` | Once, last | The whole report |
+
+- **Durable before it counts.** An append returns once the line is synced (`sync_data`). A new
+  file's directory is synced too. Nothing is skipped on a later run unless its entry was
+  synced.
+- **A hash chain.** Each entry carries its number and the SHA-256 of the line before it (the
+  first, a line of zeros). The last line's hash, the **head**, stands for the whole run; a run
+  prints it.
+- **Resume.** A check that is killed resumes where its journal ends, with the same plan, and
+  reads nothing twice: a range whose entry is in the journal is not read again, and only the
+  range being read when the run stopped is. A test kills a run after eight reads and checks
+  that the carried-on run reads only the rest.
+- **A torn end.** A line is written whole, newline last, so a process killed mid-write leaves at
+  most one last line with no newline. It was never acknowledged, and it is cut off on open.
+- **A changed journal is refused.** Any other line that does not follow the one before means
+  the file was changed or damaged. `shapeshift transition journal verify FILE [HEAD]` checks a
+  journal without changing it; given the head a run printed, it also checks that the journal
+  still ends there. Without the head, a journal rewritten from some line on, its hashes made
+  again, still passes: keep the head where the journal's writer cannot change it.
+- **No lock.** Nothing stops two runs from opening one journal at once: give each run its own.
+  A drill needs a journal of its own in any case.
+
+### The tape
+
+A live stream gives no second look, and the referee prints no record. A tape makes a run happen
+again: `Recorder` wraps each side (`Recorder::side`) and writes every call and its answer, an
+error included, to a file; `Tape` answers a later run from it (`Tape::side`). The run then rules
+as it ruled, on any machine. The tape is the crate's API; the command does not record one.
+
+- **What it holds.** Names, offsets, timestamps, settings, and records as `Keep` says. By
+  default (`Keep::Digests`), HMAC-SHA256 digests of each key, value and header value, never
+  their bytes; a value's schema id is kept. The key is drawn when the recording starts and never
+  written down, so a value with few possible contents cannot be found by hashing each
+  candidate. Two records of one tape are equal exactly when their digests are, so a replay rules
+  as the run did. `Keep::Bytes` keeps the bytes: such a tape holds the data.
+- **Evidence.** A tape is written as a journal is, starting with a line that gives its version
+  (3) and what it keeps, and it is created only where nothing is. A change to any line but the
+  last is refused; the last is vouched for by the head its recorder gives, which
+  `Tape::open_at` checks.
+- **Asked in another order.** A replay answers by what is asked, at the point the run has
+  reached: the next recorded answer to the same call, or failing that the last one before it.
+  A later version of the referee may ask in another order, or more often.
+- **A side's registry.** Whether a side resolves schema ids and lists subjects is written once,
+  when it starts being recorded; each schema and subject asked for is a call like any other. A
+  replay compares the schemas and subjects the run compared, and finds what it found. A tape of
+  version 2, made before the registry was recorded, is still read: its sides answer as sides
+  without a registry, as they did when it was made.
+
+`tests/tapes/` holds one tape recorded on a Kafka 3.9.2 broker (two partitions of 60 records, a
+value changed, a group five ahead), of version 2, in digests, with its head, its spec and its ruling. A test
+replays every tape there and compares the ruling with the one stored beside it.
+
+### The drill
+
+A clean check does not show that it would have caught a fault on this stream, at this size. A
+drill does. `--drill SHARE` alters that share of the records the check reads from the new side,
+as they are read; `Drilled` wraps the new side from the first read, `begin` included.
+
+- **Nothing is written.** A record is altered in the check's memory: the byte `0xd5` is added
+  to its value, or a null value becomes that one byte.
+- **Known in advance.** `drill::altered(seed, partition, offset, share)` decides each record: a
+  64-bit hash of the seed, the topic, the partition and the offset (FNV-1a over the topic's
+  name, then SplitMix64's mix) below the share × 2^64. The share is counted in whole parts per
+  billion, so a drill read back from its journal alters the same records. `--seed` is the
+  drill's seed and the sample's.
+- **How often a sample catches it.** A drill misses every altered record with the chance
+  (1 − share)^(records read): at one in a thousand and a sample of 3,000, about 5 runs in 100.
+- **Never proven.** A drill that would be proven is `fenced`. It always exits 1, and is refused
+  with `--require` and with `--only`.
+- **It says so.** The journal's `begin` holds the drill, and its spec digest is a digest of the
+  spec's digest with the share and the seed, so a check refuses a drill's journal and a drill a
+  check's. The report's first line, `--summary-json` (`drill`), the metrics file
+  (`shapeshift_transition_drill`) and `journal verify` all say it is a drill.
+
+### Bounded memory
+
+- **Two ranges at a time.** A range is read whole from each side (`fetch`, 1,000 records a
+  call), compared, and let go: the records held are one range from each side, whatever the size
+  of the topic, and what a translated walk reads to line the sides up again. A dump is never
+  loaded whole.
+- **What grows.** One range entry for each range read (its counts, its first findings, its
+  schema ids, a digest), kept until the verdict, and read back from the journal when a run is
+  carried on. With `records: all` that is one entry every `sample.range` offsets.
+- **One thread.** No thread pool, no async runtime, no listener, no database. The run waits in
+  one place of its own, `fence_wait` between the two reads of the old side's ends; the Kafka
+  client also waits between its retries.
+- **Caps.** A registry answer is held to 8 MiB, and a read to 30 seconds. One run looks up at
+  most 1,000 schema ids and 2,000 subjects.
+
+### Modules
+
+| Module | Uses | Reads a side? |
+|---|---|---|
+| `record` | nothing | No: records, digests, a schema id |
+| `log` | `record` | Defines `Log`; `MemLog` |
+| `plan` | `log` (`TopicPartition` only) | No |
+| `journal` | `record` (SHA-256) | No |
+| `spec` | `record` (the spec's digest) | No |
+| `compare` | `log`, `record` | Its comparisons take records, and are pure; `find_anchor` reads the new side through `Log` |
+| `filelog`, `kafkalog` | `log`, `record` | Each is a side |
+| `prefixed`, `drill`, `contract` | `log`, `record` | Through `Log` |
+| `registry` | `log`, `record`, `spec` | `Registered` wraps a side; `Registry` reads HTTP |
+| `offsetsync` | `log` | Through `Log` |
+| `tape` | `filelog` (its line format), `journal`, `log`, `record` | Through `Log` |
+| `check` | `compare`, `drill`, `filelog` (for `--keep`), `journal`, `log`, `plan`, `record`, `registry` (`same_schema`), `spec` | Through `Log`; it opens none |
+| `run` | `check`, `drill`, `filelog`, `journal`, `kafkalog`, `log`, `prefixed`, `registry`, `spec` | It opens both |
+
+`run` is the only module that depends on `check`, and nothing depends on `run`. Only `kafkalog`
+reaches a cluster and only `registry` makes an HTTP request. `record`, `plan`, `journal` and
+`spec` take no `Log` at all, which is why most of the tests need no cluster: unit tests of each
+module, end-to-end runs over `MemLog` and dumps, a pair of logs that move on a clock of the
+referee's own calls, the contract, one range asked again, registries served on this machine over
+HTTP and HTTPS, the committed tape and the example. Two suites need brokers and are skipped
+without them: one broker (`SS_KAFKA_BROKERS`: the contract, the referee, the run that made the
+tape), and two (`SS_KAFKA_OLD`, `SS_KAFKA_NEW`: a seeded producer and a copier faulty on
+purpose).
+
+### The command
+
+| Command | What it does |
+|---|---|
+| `shapeshift transition check --spec FILE` | Runs the check against its journal (`--journal`, or beside the spec: `transition.yaml` → `transition.journal`). `--require level\|proven`, `--seed`, `--drill SHARE`, `--summary-json`, `--metrics-file PATH`, `--insecure-source` |
+| `shapeshift transition check --spec FILE --only RANGE [--keep DIR]` | Asks one range again (`topic[partition]:from..to`, or a journal's `topic/partition/from-to`); writes no journal |
+| `shapeshift transition journal verify FILE [HEAD]` | Checks the chain, and that the journal ends at `HEAD` |
+
+Exit 0 when the state asked for was reached (with no `--require`: when nothing was found wrong);
+1 when it was not, or the check could not be made (`--summary-json`'s `ok` tells which); 2 for a
+usage error. A drill always exits 1. A build without the `transition` feature still knows the
+word, hides it from `--help`, and says how to get it.
+
+**Not in this version:** subjects named by another strategy than the topic's name; mutual TLS,
+OAUTHBEARER and AWS IAM; proof of every record without reading them all (`records: all` reads
+both sides in full).
+
+---
+
+*shapeshift — © 2026 Nicholas Lu Chee Seng and the shapeshift contributors. Apache-2.0.
 Repository: https://github.com/lucheeseng827/shapeshift*

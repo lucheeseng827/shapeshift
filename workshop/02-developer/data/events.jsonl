@@ -1,0 +1,10 @@
+{"kind": "payment", "id": 1, "region": "eu", "amount": 12.5, "status": 200, "at": "2026-11-01T09:00:00Z"}
+{"kind": "payment", "id": 2, "region": "us", "amount": 3.0, "status": 200, "at": "2026-11-01T10:00:00Z"}
+{"kind": "heartbeat", "host": "web-1", "at": "2026-11-01T10:00:05Z"}
+{"kind": "payment", "id": 3, "region": "eu", "amount": 99.99, "status": 402, "at": "2026-11-01T11:00:00Z"}
+{"kind": "payment", "id": 4, "region": "apac", "amount": 45.0, "status": 200, "at": "2026-11-02T08:00:00Z"}
+{"kind": "heartbeat", "host": "web-2", "at": "2026-11-02T08:00:05Z"}
+{"kind": "payment", "id": 5, "region": "us", "amount": 18.0, "at": "2026-11-02T09:30:00Z"}
+{"kind": "payment", "id": 6, "region": "eu", "amount": 19.99, "status": "200", "at": "2026-11-02T12:00:00Z"}
+{"kind": "refund", "id": 7, "region": "us", "amount": -3.0, "status": 200, "at": "2026-11-03T07:45:00Z"}
+{"kind": "payment", "id": 8, "region": "apac", "amount": 21.0, "status": 200, "at": "2026-11-03T13:15:00Z"}

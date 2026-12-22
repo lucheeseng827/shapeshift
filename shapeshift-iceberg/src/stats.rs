@@ -7,8 +7,8 @@
 //! exact values (no truncation), serialized in Iceberg's little-endian single-value form.
 
 use arrow_array::{
-    Array, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray,
-    TimestampMicrosecondArray,
+    Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array,
+    RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
 
@@ -20,7 +20,9 @@ enum Bounds {
     // Int64 and timestamp(µs) share the 8-byte little-endian `long` encoding.
     Long(i64, i64),
     Double(f64, f64),
-    Date(i32, i32),
+    Float(f32, f32),
+    // `int` and `date` share the 4-byte little-endian `int` encoding.
+    Int(i32, i32),
     Str(String, String),
 }
 
@@ -49,24 +51,42 @@ impl Bounds {
             _ => {}
         }
     }
+    /// In IEEE 754's total order, as Iceberg's bounds are: `-0.0` before `0.0`, so a file that
+    /// holds both has `-0.0` as its lower bound and `0.0` as its upper (a `<` sees them equal,
+    /// and would keep whichever came first). NaN never reaches here.
     fn merge_double(&mut self, v: f64) {
         match self {
             Bounds::Empty => *self = Bounds::Double(v, v),
             Bounds::Double(lo, hi) => {
-                if v < *lo {
+                if v.total_cmp(lo).is_lt() {
                     *lo = v;
                 }
-                if v > *hi {
+                if v.total_cmp(hi).is_gt() {
                     *hi = v;
                 }
             }
             _ => {}
         }
     }
-    fn merge_date(&mut self, v: i32) {
+    /// As [`Bounds::merge_double`].
+    fn merge_float(&mut self, v: f32) {
         match self {
-            Bounds::Empty => *self = Bounds::Date(v, v),
-            Bounds::Date(lo, hi) => {
+            Bounds::Empty => *self = Bounds::Float(v, v),
+            Bounds::Float(lo, hi) => {
+                if v.total_cmp(lo).is_lt() {
+                    *lo = v;
+                }
+                if v.total_cmp(hi).is_gt() {
+                    *hi = v;
+                }
+            }
+            _ => {}
+        }
+    }
+    fn merge_int(&mut self, v: i32) {
+        match self {
+            Bounds::Empty => *self = Bounds::Int(v, v),
+            Bounds::Int(lo, hi) => {
                 if v < *lo {
                     *lo = v;
                 }
@@ -99,7 +119,8 @@ impl Bounds {
             Bounds::Bool(lo, hi) => Some((vec![*lo as u8], vec![*hi as u8])),
             Bounds::Long(lo, hi) => Some((lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())),
             Bounds::Double(lo, hi) => Some((lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())),
-            Bounds::Date(lo, hi) => Some((lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())),
+            Bounds::Float(lo, hi) => Some((lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())),
+            Bounds::Int(lo, hi) => Some((lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())),
             Bounds::Str(lo, hi) => Some((lo.as_bytes().to_vec(), hi.as_bytes().to_vec())),
         }
     }
@@ -180,6 +201,7 @@ fn update_bounds(b: &mut Bounds, arr: &dyn Array) {
     }
     match arr.data_type() {
         DataType::Boolean => fold!(BooleanArray, merge_bool),
+        DataType::Int32 => fold!(Int32Array, merge_int),
         DataType::Int64 => fold!(Int64Array, merge_long),
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
             fold!(TimestampMicrosecondArray, merge_long)
@@ -194,7 +216,15 @@ fn update_bounds(b: &mut Bounds, arr: &dyn Array) {
                 }
             }
         }
-        DataType::Date32 => fold!(Date32Array, merge_date),
+        DataType::Float32 => {
+            let a = arr.as_any().downcast_ref::<Float32Array>().unwrap();
+            for i in 0..a.len() {
+                if a.is_valid(i) && !a.value(i).is_nan() {
+                    b.merge_float(a.value(i));
+                }
+            }
+        }
+        DataType::Date32 => fold!(Date32Array, merge_int),
         DataType::Utf8 => fold!(StringArray, merge_str),
         _ => {} // unknown type → no bounds (a reader simply can't prune on it)
     }
@@ -267,5 +297,83 @@ mod tests {
         assert_eq!(s.value_counts, vec![(1, 5)]);
         assert_eq!(s.lower_bounds[0].1, 2i64.to_le_bytes().to_vec());
         assert_eq!(s.upper_bounds[0].1, 9i64.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn int_and_float_bounds_take_four_bytes() {
+        // Another engine's `int` and `float` columns, as a compaction writes them back.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("qty", DataType::Int32, true),
+            Field::new("w", DataType::Float32, true),
+        ]));
+        let qty = Int32Array::from(vec![Some(7), None, Some(-2)]);
+        let w = Float32Array::from(vec![Some(f32::NAN), Some(2.5), Some(-1.0)]);
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(qty), Arc::new(w)]).unwrap();
+        let mut c = StatsCollector::new(&[1, 2]);
+        c.update(&batch);
+        let s = c.finish();
+        let lb: HashMap<_, _> = s.lower_bounds.into_iter().collect();
+        let ub: HashMap<_, _> = s.upper_bounds.into_iter().collect();
+        assert_eq!(
+            (lb[&1].clone(), ub[&1].clone()),
+            ((-2i32).to_le_bytes().to_vec(), 7i32.to_le_bytes().to_vec())
+        );
+        // NaN is left out of the bounds, as a double's is.
+        assert_eq!(
+            (lb[&2].clone(), ub[&2].clone()),
+            (
+                (-1.0f32).to_le_bytes().to_vec(),
+                2.5f32.to_le_bytes().to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn a_signed_zero_bound_is_in_total_order_whichever_zero_comes_first() {
+        // Iceberg's bounds put `-0.0` before `0.0`: a file with both has `-0.0` below and `0.0`
+        // above, in either order and across batches. A reader that prunes `x = -0.0` on a
+        // lower bound of `0.0` would skip the file.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Float64, true),
+            Field::new("f", DataType::Float32, true),
+        ]));
+        let batch = |d: f64, f: f32| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Float64Array::from(vec![d])),
+                    Arc::new(Float32Array::from(vec![f])),
+                ],
+            )
+            .unwrap()
+        };
+        for (first, second) in [(0.0f64, -0.0f64), (-0.0, 0.0)] {
+            let mut c = StatsCollector::new(&[1, 2]);
+            c.update(&batch(first, first as f32));
+            c.update(&batch(second, second as f32));
+            let s = c.finish();
+            let lb: HashMap<_, _> = s.lower_bounds.into_iter().collect();
+            let ub: HashMap<_, _> = s.upper_bounds.into_iter().collect();
+            assert_eq!(
+                lb[&1],
+                (-0.0f64).to_le_bytes().to_vec(),
+                "{first} then {second}"
+            );
+            assert_eq!(
+                ub[&1],
+                0.0f64.to_le_bytes().to_vec(),
+                "{first} then {second}"
+            );
+            assert_eq!(
+                lb[&2],
+                (-0.0f32).to_le_bytes().to_vec(),
+                "{first} then {second}"
+            );
+            assert_eq!(
+                ub[&2],
+                0.0f32.to_le_bytes().to_vec(),
+                "{first} then {second}"
+            );
+        }
     }
 }

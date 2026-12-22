@@ -1,0 +1,32 @@
+# shapeshift-source-kafka — a Kafka topic drained into the table (`source.kafka`,
+# `shape --from kafka://…`), from the offsets the table records up to where the topic stood
+# when the run began. Behind the CLI's `kafka` feature, so the lean binary links no Kafka client.
+[package]
+name = "shapeshift-source-kafka"
+description = "shapeshift's Kafka source: a bounded drain of a topic, its offsets kept in the Iceberg table it writes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shapeshift-core = { workspace = true }
+# Reads only: the client's writes are a feature not asked for here.
+shapeshift-kafka = { workspace = true }
+serde_json = { workspace = true }
+# A `format: raw` record's key, value and headers, as the base64 a `binary` column reads; and a
+# registry's basic auth.
+base64 = { workspace = true }
+# `format: avro`: a datum read with the schema the registry gives for its id.
+shapeshift-json = { workspace = true }
+# The schema registry, read over HTTP(S).
+ureq = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# A registered topic's rows shaped as a run shapes them, its columns read back.
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+# The live tests put records on a broker to drain.
+shapeshift-kafka = { workspace = true, features = ["write"] }

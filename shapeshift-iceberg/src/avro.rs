@@ -78,15 +78,19 @@ fn build_ocf(
 const MANIFEST_ENTRY_TEMPLATE: &str = r#"{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int","field-id":0},{"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1},{"name":"sequence_number","type":["null","long"],"default":null,"field-id":3},{"name":"file_sequence_number","type":["null","long"],"default":null,"field-id":4},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int","field-id":134},{"name":"file_path","type":"string","field-id":100},{"name":"file_format","type":"string","field-id":101},{"name":"partition","type":__PARTITION__,"field-id":102},{"name":"record_count","type":"long","field-id":103},{"name":"file_size_in_bytes","type":"long","field-id":104},{"name":"value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k119_v120","fields":[{"name":"key","type":"int","field-id":119},{"name":"value","type":"long","field-id":120}]},"logicalType":"map"}],"default":null,"field-id":109},{"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k121_v122","fields":[{"name":"key","type":"int","field-id":121},{"name":"value","type":"long","field-id":122}]},"logicalType":"map"}],"default":null,"field-id":110},{"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":[{"name":"key","type":"int","field-id":126},{"name":"value","type":"bytes","field-id":127}]},"logicalType":"map"}],"default":null,"field-id":125},{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k129_v130","fields":[{"name":"key","type":"int","field-id":129},{"name":"value","type":"bytes","field-id":130}]},"logicalType":"map"}],"default":null,"field-id":128}]},"field-id":2}]}"#;
 
 /// The Avro type JSON for an identity partition field's value (matching the source type).
-fn part_avro_type(iceberg_type: &str) -> &'static str {
+pub(crate) fn part_avro_type(iceberg_type: &str) -> &'static str {
     match iceberg_type {
         "boolean" => r#""boolean""#,
         "int" => r#""int""#, // bucket + temporal transform results
         "long" => r#""long""#,
+        "float" => r#""float""#,
         "double" => r#""double""#,
         "date" => r#"{"type":"int","logicalType":"date"}"#,
         "timestamp" => r#"{"type":"long","logicalType":"timestamp-micros"}"#,
-        _ => r#""string""#, // string, and a safe fallback
+        "timestamptz" => r#"{"type":"long","logicalType":"timestamp-micros","adjust-to-utc":true}"#,
+        // string; any other type is refused before a manifest is written (a partition
+        // transform's `accepts`, pinned by `every_partition_type_a_transform_accepts_has_its_avro_type`)
+        _ => r#""string""#,
     }
 }
 
@@ -128,9 +132,12 @@ pub fn partition_spec_fields_json(fields: &[PartitionField]) -> String {
 }
 
 /// Encode the `partition` record for one data file: each field is an optional value
-/// (union tag, then the value in its Avro primitive encoding).
-fn enc_partition(buf: &mut Vec<u8>, partition: &[PartVal]) {
-    for v in partition {
+/// (union tag, then the value in its Avro primitive encoding), in the type the manifest's
+/// field has. A value read from a manifest written before its column's promotion is the
+/// narrower one: an `int` under a `long` field encodes alike, and a `float` under a `double`
+/// field is written as that `double` (eight bytes, not four).
+fn enc_partition(buf: &mut Vec<u8>, partition: &[PartVal], fields: &[PartitionField]) {
+    for (v, field) in partition.iter().zip(fields) {
         match v {
             PartVal::Null => enc_long(buf, 0), // union index 0 → null
             _ => {
@@ -140,6 +147,10 @@ fn enc_partition(buf: &mut Vec<u8>, partition: &[PartVal]) {
                     PartVal::Long(n) => enc_long(buf, *n),
                     PartVal::Int(n) => enc_long(buf, *n as i64),
                     PartVal::Double(d) => buf.extend_from_slice(&d.to_le_bytes()),
+                    PartVal::Float(f) if field.iceberg_type == "double" => {
+                        buf.extend_from_slice(&f64::from(*f).to_le_bytes())
+                    }
+                    PartVal::Float(f) => buf.extend_from_slice(&f.to_le_bytes()),
                     PartVal::Str(s) => enc_str(buf, s),
                     PartVal::Null => unreachable!(),
                 }
@@ -205,7 +216,8 @@ pub enum ManifestContent {
     /// Data files (`content = 0`).
     Data,
     /// Position-delete files (`content = 1`): `(file_path, pos)` rows naming the data
-    /// rows a snapshot removes.
+    /// rows a snapshot removes. Another engine's equality-delete files (`content = 2`),
+    /// which a compaction removes, are listed in the same manifest.
     PositionDeletes,
 }
 
@@ -260,6 +272,39 @@ pub struct EntryOut<'a> {
     pub sequence_number: Option<i64>,
     pub file_sequence_number: Option<i64>,
     pub file: &'a DataFileMeta,
+    /// The file's format as the manifest names it (`PARQUET`, or another engine's `ORC` or
+    /// `AVRO` for a file carried as it was).
+    pub format: &'a str,
+    /// The file's content: 0 data, 1 position deletes, 2 equality deletes. A delete manifest
+    /// lists both kinds of delete; a carried or removed entry keeps the content it was read
+    /// with, so nothing about the file is inferred from its other fields.
+    pub content: i32,
+    /// An equality-delete file's columns (its `equality_ids`), for one a snapshot carries or
+    /// removes. Empty for any other file.
+    pub equality_ids: &'a [i32],
+}
+
+/// The `data_file` record's `equality_ids` (field 135), added to [`MANIFEST_ENTRY_TEMPLATE`]
+/// only in a manifest that lists an equality-delete file (content 2): a compaction's,
+/// removing one.
+const EQUALITY_IDS_FIELD: &str = r#",{"name":"equality_ids","type":["null",{"type":"array","items":"int","element-id":136}],"default":null,"field-id":135}"#;
+
+/// How [`MANIFEST_ENTRY_TEMPLATE`] ends: the `data_file` record's last field, then the entry's.
+const DATA_FILE_END: &str = r#"]},"field-id":2}]}"#;
+
+/// Encode an optional Iceberg `list<int>` (`equality_ids`): null when empty, else one Avro
+/// array block of the ids.
+fn enc_opt_int_list(buf: &mut Vec<u8>, ids: &[i32]) {
+    if ids.is_empty() {
+        enc_long(buf, 0); // union index 0 → null
+        return;
+    }
+    enc_long(buf, 1); // union index 1 → array
+    enc_long(buf, ids.len() as i64);
+    for &id in ids {
+        enc_long(buf, id as i64);
+    }
+    enc_long(buf, 0); // end of the array
 }
 
 fn enc_opt_long(buf: &mut Vec<u8>, v: Option<i64>) {
@@ -285,7 +330,7 @@ pub fn write_manifest(
     table_schema_json: &str,
     content: ManifestContent,
     sync: [u8; 16],
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let entries: Vec<EntryOut> = data_files
         .iter()
         .map(|file| EntryOut {
@@ -294,6 +339,9 @@ pub fn write_manifest(
             sequence_number: None,
             file_sequence_number: None,
             file,
+            format: "PARQUET",
+            content: content.id(),
+            equality_ids: &[],
         })
         .collect();
     write_manifest_entries(&entries, partition_fields, table_schema_json, content, sync)
@@ -303,26 +351,63 @@ pub fn write_manifest(
 /// sequence numbers — what a snapshot that rewrites files needs: the files it adds, the
 /// live files it carries, and the files it removes, in one manifest. Otherwise as
 /// [`write_manifest`].
+///
+/// Refused, with nothing written, when an entry's content does not belong in the manifest
+/// (every engine would read the file as the other kind), or when its partition has another
+/// number of values than `partition_fields` (a file of another partition spec: its record
+/// would not match the manifest's schema).
 pub fn write_manifest_entries(
     entries: &[EntryOut],
     partition_fields: &[PartitionField],
     table_schema_json: &str,
     content: ManifestContent,
     sync: [u8; 16],
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
+    let with_equality = entries.iter().any(|e| e.content == 2);
     let mut body = Vec::new();
     for e in entries {
+        let fits = match content {
+            ManifestContent::Data => e.content == 0,
+            ManifestContent::PositionDeletes => matches!(e.content, 1 | 2),
+        };
+        if !fits {
+            let file = match e.content {
+                0 => "a data file".to_string(),
+                1 => "a position-delete file".to_string(),
+                2 => "an equality-delete file".to_string(),
+                n => format!("a file of content {n}"),
+            };
+            let kind = |data: bool| if data { "a data" } else { "a delete" };
+            return Err(ShapeError::Sink(format!(
+                "cannot write {} manifest listing `{}`: it is {file}, which belongs in {} \
+                 manifest",
+                kind(matches!(content, ManifestContent::Data)),
+                e.file.path,
+                kind(e.content == 0),
+            )));
+        }
+        if e.file.partition.len() != partition_fields.len() {
+            return Err(ShapeError::Sink(format!(
+                "cannot write a manifest listing `{}`: its partition has {} value(s), and the \
+                 manifest's partition spec {} field(s) (the file was written under another \
+                 partition spec)",
+                e.file.path,
+                e.file.partition.len(),
+                partition_fields.len()
+            )));
+        }
         let df = e.file;
         // manifest_entry
         enc_long(&mut body, e.status.id());
         enc_opt_long(&mut body, Some(e.snapshot_id));
         enc_opt_long(&mut body, e.sequence_number);
         enc_opt_long(&mut body, e.file_sequence_number);
-        // data_file record
-        enc_long(&mut body, content.id() as i64); // content: 0 data, 1 position deletes
+        // data_file record. Its content: 0 data, 1 position deletes, 2 equality deletes (a
+        // delete manifest lists both kinds).
+        enc_long(&mut body, e.content as i64);
         enc_str(&mut body, &df.path); // file_path
-        enc_str(&mut body, "PARQUET"); // file_format
-        enc_partition(&mut body, &df.partition); // partition record (one value per field)
+        enc_str(&mut body, e.format); // file_format
+        enc_partition(&mut body, &df.partition, partition_fields); // partition record (one value per field)
         enc_long(&mut body, df.record_count);
         enc_long(&mut body, df.file_size);
         // Optional per-column statistics (in schema order).
@@ -330,9 +415,22 @@ pub fn write_manifest_entries(
         enc_opt_long_map(&mut body, &df.null_counts);
         enc_opt_bytes_map(&mut body, &df.lower_bounds);
         enc_opt_bytes_map(&mut body, &df.upper_bounds);
+        if with_equality {
+            enc_opt_int_list(&mut body, e.equality_ids);
+        }
     }
-    let schema =
+    let mut schema =
         MANIFEST_ENTRY_TEMPLATE.replace("__PARTITION__", &partition_record_json(partition_fields));
+    if with_equality {
+        if !schema.ends_with(DATA_FILE_END) {
+            return Err(ShapeError::Sink(
+                "cannot list equality deletes in a manifest: its entry schema does not end \
+                 with the data_file record's close"
+                    .into(),
+            ));
+        }
+        schema.insert_str(schema.len() - DATA_FILE_END.len(), EQUALITY_IDS_FIELD);
+    }
     let spec_fields = partition_spec_fields_json(partition_fields);
     let extra: &[(&str, &[u8])] = &[
         ("schema", table_schema_json.as_bytes()),
@@ -342,7 +440,7 @@ pub fn write_manifest_entries(
         ("format-version", b"2"),
         ("content", content.header()),
     ];
-    build_ocf(&schema, extra, entries.len(), &body, sync)
+    Ok(build_ocf(&schema, extra, entries.len(), &body, sync))
 }
 
 /// One `manifest_file` record — a manifest referenced by a snapshot's manifest list.
@@ -798,12 +896,13 @@ enum AvroValue {
     Boolean(bool),
     Int(i32),
     Long(i64),
+    Float(f32),
     Double(f64),
     Bytes(Vec<u8>),
     Str(String),
     Record(Vec<(String, AvroValue)>),
     Array(Vec<AvroValue>),
-    /// A float, enum, map, or fixed — named by its Avro type.
+    /// An enum, map, or fixed — named by its Avro type.
     Other(&'static str),
 }
 
@@ -815,6 +914,7 @@ impl AvroValue {
             AvroValue::Boolean(_) => "boolean",
             AvroValue::Int(_) => "int",
             AvroValue::Long(_) => "long",
+            AvroValue::Float(_) => "float",
             AvroValue::Double(_) => "double",
             AvroValue::Bytes(_) => "bytes",
             AvroValue::Str(_) => "string",
@@ -867,10 +967,7 @@ fn decode(r: &mut Reader, t: &AvroType) -> Result<AvroValue> {
         AvroType::Boolean => AvroValue::Boolean(r.take(1)?[0] != 0),
         AvroType::Int => AvroValue::Int(r.int()?),
         AvroType::Long => AvroValue::Long(r.long()?),
-        AvroType::Float => {
-            r.take(4)?;
-            AvroValue::Other("float")
-        }
+        AvroType::Float => AvroValue::Float(f32::from_le_bytes(r.take(4)?.try_into().unwrap())),
         AvroType::Double => AvroValue::Double(f64::from_le_bytes(r.take(8)?.try_into().unwrap())),
         AvroType::Bytes => AvroValue::Bytes(r.bytes()?.to_vec()),
         AvroType::Str => AvroValue::Str(r.string()?),
@@ -1322,18 +1419,49 @@ pub struct ManifestEntry {
     /// 0 data, 1 position deletes, 2 equality deletes.
     pub content: i32,
     pub file_path: String,
+    /// The file's format as the manifest names it (`PARQUET` when it names none).
+    pub file_format: String,
     /// One value per partition field, in the partition spec's order (empty when
     /// unpartitioned).
     pub partition: Vec<PartVal>,
+    /// The partition spec `partition` is of: its manifest's (0 until a reader that knows the
+    /// manifest sets it, as [`crate::merge::live_files_of`] does).
+    pub spec_id: i32,
     pub record_count: i64,
     pub file_size: i64,
     pub value_counts: Vec<(i32, i64)>,
     pub null_counts: Vec<(i32, i64)>,
     pub lower_bounds: Vec<(i32, Vec<u8>)>,
     pub upper_bounds: Vec<(i32, Vec<u8>)>,
+    /// An equality-delete file's columns, by field id: a row is deleted when its values in
+    /// these equal a row of the file (`equality_ids`, field 135). Empty for any other file.
+    pub equality_ids: Vec<i32>,
 }
 
 impl ManifestEntry {
+    /// The entry carried into a manifest `snapshot_id` writes, as `status`: an EXISTING one
+    /// keeps the snapshot that added it, and each keeps its sequence numbers and format.
+    pub fn carried<'a>(
+        &'a self,
+        status: EntryStatus,
+        file: &'a DataFileMeta,
+        snapshot_id: i64,
+    ) -> EntryOut<'a> {
+        EntryOut {
+            status,
+            snapshot_id: match status {
+                EntryStatus::Existing => self.snapshot_id.unwrap_or(snapshot_id),
+                _ => snapshot_id,
+            },
+            sequence_number: self.sequence_number,
+            file_sequence_number: self.file_sequence_number,
+            file,
+            format: self.file_format.as_str(),
+            content: self.content,
+            equality_ids: &self.equality_ids,
+        }
+    }
+
     /// Whether the entry is live in the snapshot that lists it (not DELETED).
     pub fn is_live(&self) -> bool {
         self.status != 2
@@ -1397,6 +1525,7 @@ fn part_val(v: &AvroValue) -> Result<PartVal> {
         AvroValue::Int(n) => PartVal::Int(*n),
         AvroValue::Long(n) => PartVal::Long(*n),
         AvroValue::Double(d) => PartVal::Double(*d),
+        AvroValue::Float(f) => PartVal::Float(*f),
         AvroValue::Str(s) => PartVal::Str(s.clone()),
         other => {
             return Err(read_err(format!(
@@ -1437,7 +1566,12 @@ pub fn read_manifest_entries(data: &[u8]) -> Result<Vec<ManifestEntry>> {
                 Some(AvroValue::Str(s)) => s.clone(),
                 _ => return Err(read_err("data_file has no file_path")),
             },
+            file_format: match df.get("file_format") {
+                Some(AvroValue::Str(s)) => s.clone(),
+                _ => "PARQUET".to_string(),
+            },
             partition,
+            spec_id: 0,
             record_count: opt_long(df.get("record_count"))
                 .ok_or_else(|| read_err("data_file has no record_count"))?,
             file_size: opt_long(df.get("file_size_in_bytes")).unwrap_or(0),
@@ -1445,6 +1579,17 @@ pub fn read_manifest_entries(data: &[u8]) -> Result<Vec<ManifestEntry>> {
             null_counts: counts_map(df.get("null_value_counts")),
             lower_bounds: bounds_map(df.get("lower_bounds")),
             upper_bounds: bounds_map(df.get("upper_bounds")),
+            equality_ids: match df.get("equality_ids") {
+                Some(AvroValue::Array(ids)) => ids
+                    .iter()
+                    .map(|v| {
+                        v.as_long()
+                            .and_then(|n| i32::try_from(n).ok())
+                            .ok_or_else(|| read_err("an equality_ids entry is not a field id"))
+                    })
+                    .collect::<Result<_>>()?,
+                _ => Vec::new(),
+            },
         });
     }
     Ok(out)
@@ -1489,7 +1634,8 @@ mod tests {
             "{\"type\":\"struct\"}",
             ManifestContent::Data,
             [7u8; 16],
-        );
+        )
+        .unwrap();
         assert_eq!(&bytes[..4], b"Obj\x01");
         let head = String::from_utf8_lossy(&bytes[..800]);
         assert!(
@@ -1529,7 +1675,8 @@ mod tests {
             "{\"type\":\"struct\"}",
             ManifestContent::Data,
             [7u8; 16],
-        );
+        )
+        .unwrap();
         let files = read_manifest_data_files(&bytes).unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].file_path, "/t/data/a.parquet");
@@ -1588,7 +1735,8 @@ mod tests {
             "{}",
             ManifestContent::PositionDeletes,
             [3u8; 16],
-        );
+        )
+        .unwrap();
         let entries = read_manifest_entries(&bytes).unwrap();
         assert_eq!(entries.len(), 2);
         let a = &entries[0];
@@ -1614,6 +1762,78 @@ mod tests {
     }
 
     #[test]
+    fn a_float_identity_partition_reads_and_writes_back_as_its_four_bytes() {
+        use crate::partition::resolve_partition_fields;
+        use crate::IceField;
+        let fields = vec![IceField {
+            id: 1,
+            name: "amount".into(),
+            iceberg_type: "double".into(),
+            required: false,
+        }];
+        // Another engine's identity partition on a `float` column (shapeshift's own columns
+        // are `double`): its manifest holds the value as an Avro float.
+        let mut parts = resolve_partition_fields(&fields, &["amount".to_string()]).unwrap();
+        parts[0].iceberg_type = "float".into();
+        let file = |path: &str, v: PartVal| DataFileMeta {
+            path: path.into(),
+            partition: vec![v],
+            record_count: 1,
+            file_size: 1,
+            value_counts: vec![],
+            null_counts: vec![],
+            lower_bounds: vec![],
+            upper_bounds: vec![],
+        };
+        let bytes = write_manifest(
+            &[
+                file("/t/a.parquet", PartVal::Float(0.1)),
+                file("/t/b.parquet", PartVal::Null),
+                file("/t/c.parquet", PartVal::Float(f32::NAN)),
+            ],
+            &parts,
+            42,
+            "{}",
+            ManifestContent::Data,
+            [3u8; 16],
+        )
+        .unwrap();
+        let entries = read_manifest_entries(&bytes).unwrap();
+        let got: Vec<_> = entries.iter().map(|e| e.partition.clone()).collect();
+        // By kind as well as value (a `float` and its `double` compare equal).
+        assert_eq!(
+            format!("{got:?}"),
+            format!(
+                "{:?}",
+                [
+                    vec![PartVal::Float(0.1)],
+                    vec![PartVal::Null],
+                    vec![PartVal::Float(f32::NAN)]
+                ]
+            )
+        );
+
+        // The column since promoted to `double`: a file listed in a manifest written before
+        // the promotion holds a `float`, and a manifest of the `double` field writes it as one.
+        parts[0].iceberg_type = "double".into();
+        let bytes = write_manifest(
+            &[file("/t/a.parquet", PartVal::Float(0.1))],
+            &parts,
+            42,
+            "{}",
+            ManifestContent::Data,
+            [3u8; 16],
+        )
+        .unwrap();
+        let entries = read_manifest_entries(&bytes).unwrap();
+        assert_eq!(entries.len(), 1);
+        match entries[0].partition.as_slice() {
+            [PartVal::Double(d)] => assert_eq!(*d, f64::from(0.1f32)),
+            other => panic!("read back as {other:?}"),
+        }
+    }
+
+    #[test]
     fn carried_entries_keep_their_status_snapshot_sequence_and_stats() {
         let file = |path: &str| DataFileMeta {
             path: path.into(),
@@ -1636,6 +1856,9 @@ mod tests {
             sequence_number: seq,
             file_sequence_number: seq,
             file,
+            format: "PARQUET",
+            content: 0,
+            equality_ids: &[],
         };
         let bytes = write_manifest_entries(
             &[
@@ -1647,7 +1870,8 @@ mod tests {
             "{}",
             ManifestContent::Data,
             [5u8; 16],
-        );
+        )
+        .unwrap();
         let entries = read_manifest_entries(&bytes).unwrap();
         let got: Vec<_> = entries
             .iter()
@@ -1676,11 +1900,169 @@ mod tests {
         assert_eq!(back.null_counts, kept.null_counts);
         assert_eq!(back.lower_bounds, kept.lower_bounds);
         assert_eq!(back.upper_bounds, kept.upper_bounds);
+        // Another engine's ORC file, carried through a rewrite: still ORC.
+        let orc = DataFileMeta {
+            path: "/t/theirs.orc".into(),
+            ..file("/t/theirs.orc")
+        };
+        let bytes = write_manifest_entries(
+            &[EntryOut {
+                format: "ORC",
+                ..entry(EntryStatus::Existing, 4, Some(2), &orc)
+            }],
+            &[],
+            "{}",
+            ManifestContent::Data,
+            [5u8; 16],
+        )
+        .unwrap();
+        let theirs = &read_manifest_entries(&bytes).unwrap()[0];
+        assert_eq!(theirs.file_format, "ORC");
+        let again = theirs.file_meta();
+        let bytes = write_manifest_entries(
+            &[theirs.carried(EntryStatus::Existing, &again, 9)],
+            &[],
+            "{}",
+            ManifestContent::Data,
+            [5u8; 16],
+        )
+        .unwrap();
+        assert_eq!(read_manifest_entries(&bytes).unwrap()[0].file_format, "ORC");
+        assert_eq!(entries[1].file_format, "PARQUET");
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.content == 0 && e.equality_ids.is_empty()),
+            "a data manifest has no equality_ids"
+        );
+    }
+
+    #[test]
+    fn a_removed_equality_delete_is_written_back_as_one_with_its_columns() {
+        // A compaction's delete manifest: a position delete and an equality delete (another
+        // engine's, on fields 1 and 3), both removed.
+        let file = |path: &str| DataFileMeta {
+            path: path.into(),
+            partition: vec![],
+            record_count: 2,
+            file_size: 50,
+            value_counts: vec![],
+            null_counts: vec![],
+            lower_bounds: vec![],
+            upper_bounds: vec![],
+        };
+        let (pos, eq) = (file("/t/pos.parquet"), file("/t/eq.parquet"));
+        let removed = |file, content, equality_ids| EntryOut {
+            status: EntryStatus::Deleted,
+            snapshot_id: 9,
+            sequence_number: Some(3),
+            file_sequence_number: Some(3),
+            file,
+            format: "PARQUET",
+            content,
+            equality_ids,
+        };
+        let bytes = write_manifest_entries(
+            &[removed(&pos, 1, &[]), removed(&eq, 2, &[1, 3])],
+            &[],
+            "{}",
+            ManifestContent::PositionDeletes,
+            [5u8; 16],
+        )
+        .unwrap();
+        let back = read_manifest_entries(&bytes).unwrap();
+        let got: Vec<_> = back
+            .iter()
+            .map(|e| (e.content, e.equality_ids.clone(), e.file_path.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, vec![], "/t/pos.parquet"),
+                (2, vec![1, 3], "/t/eq.parquet")
+            ]
+        );
+        // Carried again, it stays an equality delete.
+        let again = back[1].file_meta();
+        let bytes = write_manifest_entries(
+            &[back[1].carried(EntryStatus::Deleted, &again, 10)],
+            &[],
+            "{}",
+            ManifestContent::PositionDeletes,
+            [5u8; 16],
+        )
+        .unwrap();
+        let back = &read_manifest_entries(&bytes).unwrap()[0];
+        assert_eq!(
+            (back.content, back.equality_ids.as_slice()),
+            (2, &[1, 3][..])
+        );
+
+        // One that names no columns (malformed, but another engine's to have written) is
+        // still removed as what it is, an equality delete, and not as a position delete.
+        let bytes = write_manifest_entries(
+            &[removed(&eq, 2, &[])],
+            &[],
+            "{}",
+            ManifestContent::PositionDeletes,
+            [5u8; 16],
+        )
+        .unwrap();
+        let back = &read_manifest_entries(&bytes).unwrap()[0];
+        assert_eq!((back.content, back.equality_ids.len()), (2, 0));
+
+        // A file listed under the wrong kind of manifest is an error, in any build, and
+        // nothing is written: a delete file in a data manifest, a data file in a delete one.
+        let err = write_manifest_entries(
+            &[removed(&eq, 2, &[1])],
+            &[],
+            "{}",
+            ManifestContent::Data,
+            [5u8; 16],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("a data manifest")
+                && err.contains("/t/eq.parquet")
+                && err.contains("equality-delete")
+                && err.contains("a delete manifest"),
+            "{err}"
+        );
+        let err = write_manifest_entries(
+            &[removed(&pos, 0, &[])],
+            &[],
+            "{}",
+            ManifestContent::PositionDeletes,
+            [5u8; 16],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("it is a data file"), "{err}");
+
+        // A file of another partition spec (here one partition value, where the manifest's
+        // spec has none) is refused too: its record would not match the manifest's schema.
+        let mut other = file("/t/eq.parquet");
+        other.partition = vec![PartVal::Null];
+        let err = write_manifest_entries(
+            &[removed(&other, 2, &[1])],
+            &[],
+            "{}",
+            ManifestContent::PositionDeletes,
+            [5u8; 16],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("/t/eq.parquet") && err.contains("its partition has 1 value(s)"),
+            "{err}"
+        );
     }
 
     #[test]
     fn compressed_manifests_are_refused_by_name() {
-        let mut bytes = write_manifest(&[], &[], 1, "{}", ManifestContent::Data, [1u8; 16]);
+        let mut bytes =
+            write_manifest(&[], &[], 1, "{}", ManifestContent::Data, [1u8; 16]).unwrap();
         // The codec's value follows its key in the header map; "null" also appears in
         // the schema JSON, so search from the key.
         let key = bytes.windows(10).position(|w| w == b"avro.codec").unwrap();

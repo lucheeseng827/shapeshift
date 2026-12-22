@@ -1,0 +1,23 @@
+# The current state of `orders`, from the changes a producer posts to a console connector made
+# with `log: true` (an outbox's poster, a trigger's table read out). The connector seals its
+# spool into the log's segments; each run reads on from the record its table has reached, and
+# prunes what it has passed.
+dataset: orders
+source:
+  log:
+    path: LOG        # the connector's `log.path` in GET /api/connectors
+    retain: 1h       # keep a passed segment an hour, then prune it
+changes:
+  op: op
+  insert: [c]
+  update: [u]
+  delete: [d]
+  row: row            # the row after the change (as it was, for a delete)
+  order_by: [change_seq]
+schema: strict
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: status, type: string }
+  - { name: amount, type: int64 }
+  - { name: change_seq, type: int64, from: $.seq }   # the change's number, its version
+output: { format: iceberg, path: PATH, merge_on: [id] }

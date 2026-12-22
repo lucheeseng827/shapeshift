@@ -39,6 +39,11 @@ fn text(o: &std::process::Output) -> String {
 /// `(id, v)` rows served `since`-inclusive in `(v, id)` order, 25 a page; the bearer token
 /// is required.
 fn serve(rows: Arc<Mutex<Vec<(i64, i64)>>>) -> String {
+    serve_with(rows, Arc::new(|| {}))
+}
+
+/// [`serve`], with `before` run as each page is about to be served.
+fn serve_with(rows: Arc<Mutex<Vec<(i64, i64)>>>, before: Arc<dyn Fn() + Send + Sync>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -77,6 +82,7 @@ fn serve(rows: Arc<Mutex<Vec<(i64, i64)>>>) -> String {
             let (status, body) = if auth != format!("Bearer {TOKEN}") {
                 (401, "{}".to_string())
             } else {
+                before();
                 let since: i64 = q("since").map_or(i64::MIN, |s| s.parse().unwrap());
                 let page: usize = q("page").unwrap().parse().unwrap();
                 let mut all: Vec<(i64, i64)> = rows
@@ -213,6 +219,85 @@ fn bounded_runs_until_nothing_is_new_land_every_record_once() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// The table's position moved while a run read (another writer committed one meanwhile, as
+/// a resync's adoption does): the run commits nothing, exit 75, and the other writer's
+/// position stands. A run resumed with no other writer commits (the test above).
+#[test]
+fn a_run_whose_tables_position_moved_while_it_read_commits_nothing() {
+    let d = workdir("moved");
+    let rows = Arc::new(Mutex::new((0..10).map(|i| (i, i)).collect::<Vec<_>>()));
+    let table = d.join("t");
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Another writer: the table's next version, its position moved to 1000.
+    let other_writer = {
+        let (table, armed) = (table.clone(), armed.clone());
+        move || {
+            if !armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let meta = table.join("metadata");
+            let n = (1..)
+                .take_while(|v| meta.join(format!("v{v}.metadata.json")).exists())
+                .last()
+                .unwrap();
+            let mut m: Value = serde_json::from_slice(
+                &std::fs::read(meta.join(format!("v{n}.metadata.json"))).unwrap(),
+            )
+            .unwrap();
+            let entry = json!({
+                "timestamp-ms": m["last-updated-ms"],
+                "metadata-file": format!("{}/metadata/v{n}.metadata.json", m["location"].as_str().unwrap()),
+            });
+            match m["metadata-log"].as_array_mut() {
+                Some(log) => log.push(entry),
+                None => m["metadata-log"] = json!([entry]),
+            }
+            let head = m["current-snapshot-id"].clone();
+            let snap = m["snapshots"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s["snapshot-id"] == head)
+                .unwrap();
+            let key = "shapeshift.source.http";
+            let was: Value = serde_json::from_str(snap["summary"][key].as_str().unwrap()).unwrap();
+            snap["summary"][key] = json!(json!({ "at": 1000, "of": was["of"] }).to_string());
+            std::fs::write(
+                meta.join(format!("v{}.metadata.json", n + 1)),
+                serde_json::to_vec_pretty(&m).unwrap(),
+            )
+            .unwrap();
+        }
+    };
+    let base = serve_with(rows.clone(), Arc::new(other_writer));
+    let path = d.join("orders.yaml");
+    std::fs::write(
+        &path,
+        spec(&base, table.to_str().unwrap(), "  merge_on: [id]\n"),
+    )
+    .unwrap();
+    let p = path.to_str().unwrap();
+    let o = run(&["shape", "--spec", p]);
+    assert!(o.status.success(), "{}", text(&o));
+    let position = || {
+        shapeshift_iceberg::source_position_local(&table, "http")
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(position()["at"], json!(9));
+
+    rows.lock().unwrap().extend((10..15).map(|i| (i, i)));
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let o = run(&["shape", "--spec", p]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(75), "{out}");
+    assert!(out.contains("position moved while this run read"), "{out}");
+    assert_eq!(position()["at"], json!(1000), "the other writer's stands");
+    let inspect = text(&run(&["inspect", table.to_str().unwrap()]));
+    assert!(inspect.contains("total-records: 10"), "{inspect}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn an_incremental_source_is_refused_where_a_record_could_land_twice() {
     let d = workdir("refuse");
@@ -281,4 +366,89 @@ fn from_reads_one_page_into_parquet() {
     assert!(o.status.success(), "{all}");
     assert!(all.contains("rows_in=2 rows_out=2"), "{all}");
     std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn a_strict_incremental_source_without_merge_on_adds_each_run_to_the_table() {
+    // A cursor that is unique and only grows (`strict`), and no `merge_on`: each run reads only
+    // what is new since the table's position, so it adds to the table. It once replaced the
+    // table instead, and every run lost the rows of the runs before it.
+    let d = workdir("strict-append");
+    let rows: Vec<(i64, i64)> = (0..130).map(|i| (i, i)).collect();
+    let base = serve(Arc::new(Mutex::new(rows)));
+    let table = d.join("t");
+    let t = table.to_str().unwrap();
+    let path = d.join("orders.yaml");
+    std::fs::write(
+        &path,
+        spec(&base, t, "").replace("order: asc }", "order: asc, strict: true }"),
+    )
+    .unwrap();
+    let p = path.to_str().unwrap();
+    let mut news = Vec::new();
+    for _ in 0..10 {
+        let o = run(&[
+            "shape",
+            "--spec",
+            p,
+            "--max-records",
+            "40",
+            "--summary-json",
+        ]);
+        assert!(o.status.success(), "{}", text(&o));
+        let doc: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let n = doc["source"]["new"].as_u64().unwrap();
+        news.push(n);
+        let held = text(&run(&["inspect", t]));
+        let sum: u64 = news.iter().sum();
+        assert!(
+            held.contains(&format!("total-records: {sum}")),
+            "after runs {news:?}: {held}"
+        );
+        if n == 0 {
+            break;
+        }
+    }
+    assert_eq!(news.iter().sum::<u64>(), 130, "{news:?}");
+    assert_eq!(news.last(), Some(&0), "{news:?}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn a_run_with_nothing_new_keeps_a_strict_incremental_tables_rows_whatever_it_declares() {
+    // As above, with a column declared and the rest inferred: a run that reads nothing new
+    // writes in the table's columns, the declared one among them, and leaves its rows be.
+    let d = workdir("strict-declared");
+    let rows: Vec<(i64, i64)> = (0..30).map(|i| (i, i)).collect();
+    let base = serve(Arc::new(Mutex::new(rows)));
+    let table = d.join("t");
+    let t = table.to_str().unwrap();
+    let path = d.join("orders.yaml");
+    std::fs::write(
+        &path,
+        spec(&base, t, "")
+            .replace("order: asc }", "order: asc, strict: true }")
+            .replace(
+                "options:\n",
+                "columns:\n  - { name: id, type: int64, required: true }\noptions:\n",
+            ),
+    )
+    .unwrap();
+    let p = path.to_str().unwrap();
+    for (n, want) in [(1, 30), (2, 30)] {
+        let o = run_ok(&["shape", "--spec", p, "--summary-json"]);
+        let doc: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let held = text(&run(&["inspect", t]));
+        assert!(
+            held.contains(&format!("total-records: {want}")),
+            "run {n}: {held} {doc}"
+        );
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+fn run_ok(args: &[&str]) -> std::process::Output {
+    let o = run(args);
+    assert!(o.status.success(), "{}", text(&o));
+    o
 }

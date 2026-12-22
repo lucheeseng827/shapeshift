@@ -29,6 +29,10 @@ catalog = ["dep:shapeshift-objstore"]
 http = ["dep:shapeshift-source-http"]
 mysql = ["dep:shapeshift-source-mysql"]
 postgres = ["dep:shapeshift-source-postgres"]
+kafka = ["dep:shapeshift-source-kafka"]
+# A connector's log in an object store (`log_url`), shared with a reader elsewhere. The CLI's
+# `object_store` feature turns it on.
+store-log = ["dep:shapeshift-objstore"]
 
 [dependencies]
 shapeshift-core = { workspace = true }
@@ -45,11 +49,18 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 # Alerts are POSTed to webhooks (Slack, Teams, a paging service), which are HTTPS. rustls with
 # Mozilla's roots bundled (webpki-roots), so delivery works with no CA store on the box.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
-# Connector tokens: SHA-256 to keep them hashed, and the system's randomness to make them.
-# Already linked for ureq's TLS.
+ureq = { workspace = true }
+# Connector tokens: SHA-256 to keep them hashed, and the system's randomness to make them; a
+# signed post's HMAC-SHA256, checked in constant time. Already linked for ureq's TLS.
 ring = "0.17"
+# A Standard Webhooks secret and signature are base64.
+base64 = { workspace = true }
+# A connector's log URL, compared with the console's allowed prefixes as parsed URLs.
+url = { workspace = true }
+# A connector with a log seals its spool into the log's segments, which `source.log` reads.
+shapeshift-source-log = { workspace = true }
 shapeshift-objstore = { workspace = true, optional = true }
 shapeshift-source-http = { workspace = true, optional = true }
 shapeshift-source-mysql = { workspace = true, optional = true }
 shapeshift-source-postgres = { workspace = true, optional = true }
+shapeshift-source-kafka = { workspace = true, optional = true }

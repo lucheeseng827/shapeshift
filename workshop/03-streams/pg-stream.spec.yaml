@@ -1,0 +1,18 @@
+# Module 2's Debezium topic, read straight into a table: no file between. The preset orders the
+# changes by `cdc_lsn`, and the table records the topic's offsets.
+dataset: orders
+schema: strict
+source:
+  kafka: { brokers: [kafka:9092], topic: pg.public.orders }
+changes:
+  preset: debezium-postgres
+output:
+  format: iceberg
+  path: tables/pg_stream
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer_id, type: int64 }
+  - { name: amount, type: string }
+  - { name: status, type: string }
+  - { name: updated_at, type: timestamp }

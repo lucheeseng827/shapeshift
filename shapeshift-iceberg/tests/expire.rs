@@ -26,6 +26,7 @@ fn merge(dir: &Path, rows: &[Value]) {
         ty,
         transform: None,
         required: false,
+        default: None,
     };
     let mut sh = Shaper::new(
         vec![col("id", ColumnType::Int64), col("v", ColumnType::Int64)],

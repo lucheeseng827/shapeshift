@@ -1,0 +1,11 @@
+# Plain rows, not changes, for module 1's `tables/outbox`: its columns, and a new one, `channel`.
+dataset: orders
+output:
+  format: iceberg
+  path: tables/outbox
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer, type: string }
+  - { name: status, type: string }
+  - { name: amount, type: float64 }
+  - { name: channel, type: string }

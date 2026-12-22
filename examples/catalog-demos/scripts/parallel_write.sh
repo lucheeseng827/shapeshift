@@ -7,15 +7,15 @@
 # cores/hosts is to give each instance a **disjoint target** — one Iceberg table per shard —
 # and union them at read time (catalog namespace, or a UNION view). Throughput scales ~linearly.
 #
-# (Do NOT point multiple concurrent `--append` runs at the SAME table dir — the commit is a
-# last-writer-wins race with no locking; see 05-parallel-multi-write.md and the --race probe
-# in this script.)
+# (Concurrent `--append` runs into the SAME table dir do not scale: the commit guard lets one
+# writer commit each version and refuses the others (exit 75, nothing of them published), which
+# must run again. See 05-parallel-multi-write.md and the --race probe in this script.)
 #
 # Usage:
 #   INPUT=events.jsonl SHARDS=4 OUT=warehouse/events ./parallel_write.sh
 #     → warehouse/events_shard0 … _shard3, written by 4 parallel instances
 #
-#   ./parallel_write.sh --race INPUT=events.jsonl SHARDS=4    # demo the unsafe race, on purpose
+#   ./parallel_write.sh --race INPUT=events.jsonl SHARDS=4    # race one table dir, on purpose
 #
 # Env:
 #   INPUT        source JSONL to fan out                 (required)
@@ -58,19 +58,49 @@ awk -v n="$SHARDS" -v d="$workdir" '{ print > (d "/shard" (NR % n) ".jsonl") }' 
 secs() { date +%s.%N; }
 
 if [ "$RACE" -eq 1 ]; then
-  # ── Anti-pattern on purpose: one synchronous seed, then SHARDS-1 concurrent --append
-  #    runs into the SAME table dir. They all read version-hint=1 and all write "v2";
-  #    last writer wins, so the seed + one appender survive and the rest are orphaned. ──
-  echo "RACE MODE: seed + $((SHARDS - 1)) concurrent --append into a single table '$OUT' (expect data loss)"
+  # ── One table dir, raced on purpose: a synchronous seed, then SHARDS-1 concurrent --append
+  #    runs that all build on version 1. The commit guard lets one of them create v2; each of
+  #    the others is refused (exit 75) with nothing of it published and its files removed.
+  #    Running a refused one again builds on the new version, so every row lands, once. ──
+  echo "RACE MODE: seed + $((SHARDS - 1)) concurrent --append into a single table '$OUT'"
   "$SHAPESHIFT" shape ${spec_args[@]+"${spec_args[@]}"} -i "$workdir/shard0.jsonl" \
     -o "$OUT" --to iceberg ${part_args[@]+"${part_args[@]}"} >/dev/null
+  pids=()
   for ((s=1; s<SHARDS; s++)); do
     "$SHAPESHIFT" shape ${spec_args[@]+"${spec_args[@]}"} -i "$workdir/shard$s.jsonl" \
-      -o "$OUT" --to iceberg --append ${part_args[@]+"${part_args[@]}"} >/dev/null 2>&1 &
+      -o "$OUT" --to iceberg --append ${part_args[@]+"${part_args[@]}"} \
+      >/dev/null 2>"$workdir/err$s" &
+    pids[s]=$!
   done
-  wait
+  committed=0; failed=0; refused=()
+  for ((s=1; s<SHARDS; s++)); do
+    if wait "${pids[s]}"; then
+      committed=$((committed + 1))
+    else
+      rc=$?
+      if [ "$rc" -eq 75 ]; then
+        refused+=("$s")
+      else
+        failed=$((failed + 1))
+        echo "appender $s failed (exit $rc):" >&2
+        cat "$workdir/err$s" >&2
+      fi
+    fi
+  done
   got=$("$SHAPESHIFT" inspect "$OUT" | awk '/total-records/{print $2}')
-  echo "input rows=$in_rows   table total-records=$got   (mismatch ⇒ lost writes from the race)"
+  echo "appenders: $committed committed, ${#refused[@]} refused by the commit guard (exit 75), $failed failed"
+  echo "after the race:   input rows=$in_rows   table total-records=$got"
+  # A refused run published nothing: run it again, onto the version that beat it.
+  for s in ${refused[@]+"${refused[@]}"}; do
+    "$SHAPESHIFT" shape ${spec_args[@]+"${spec_args[@]}"} -i "$workdir/shard$s.jsonl" \
+      -o "$OUT" --to iceberg --append ${part_args[@]+"${part_args[@]}"} >/dev/null
+  done
+  got=$("$SHAPESHIFT" inspect "$OUT" | awk '/total-records/{print $2}')
+  echo "after re-running the ${#refused[@]} refused: input rows=$in_rows   table total-records=$got"
+  if [ "$failed" -ne 0 ] || [ "$got" != "$in_rows" ]; then
+    echo "MISMATCH — rows missing" >&2
+    exit 1
+  fi
   exit 0
 fi
 

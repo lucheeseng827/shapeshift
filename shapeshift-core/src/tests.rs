@@ -2,9 +2,10 @@
 //! parse/validate, and the MAR arithmetic.
 
 use arrow_array::{
-    Array, BooleanArray, Date32Array, Float64Array, Int64Array, StringArray,
-    TimestampMicrosecondArray,
+    Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array,
+    StringArray, TimestampMicrosecondArray,
 };
+use arrow_schema::{DataType, TimeUnit};
 use serde_json::json;
 
 use crate::*;
@@ -56,6 +57,7 @@ fn shaper_builds_typed_batch() {
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "amt".into(),
@@ -63,6 +65,7 @@ fn shaper_builds_typed_batch() {
             ty: ColumnType::Float64,
             transform: None,
             required: false,
+            default: None,
         },
         ColumnSpec {
             name: "on".into(),
@@ -70,6 +73,7 @@ fn shaper_builds_typed_batch() {
             ty: ColumnType::Bool,
             transform: None,
             required: false,
+            default: None,
         },
         ColumnSpec {
             name: "d".into(),
@@ -77,6 +81,7 @@ fn shaper_builds_typed_batch() {
             ty: ColumnType::Date,
             transform: None,
             required: false,
+            default: None,
         },
         ColumnSpec {
             name: "t".into(),
@@ -84,6 +89,7 @@ fn shaper_builds_typed_batch() {
             ty: ColumnType::Timestamp,
             transform: None,
             required: false,
+            default: None,
         },
         ColumnSpec {
             name: "s".into(),
@@ -91,6 +97,7 @@ fn shaper_builds_typed_batch() {
             ty: ColumnType::String,
             transform: None,
             required: false,
+            default: None,
         },
     ];
     let mut sh = Shaper::new(cols, false).unwrap();
@@ -141,6 +148,387 @@ fn shaper_builds_typed_batch() {
 }
 
 #[test]
+fn a_binary_column_lands_base64_as_bytes_and_keeps_null_apart_from_empty() {
+    use arrow_array::BinaryArray;
+    let col = |name: &str, required: bool| ColumnSpec {
+        name: name.into(),
+        from: None,
+        ty: ColumnType::Binary,
+        transform: None,
+        required,
+        default: None,
+    };
+    let mut sh = Shaper::new(vec![col("k", false), col("v", true)], false).unwrap();
+    // Every byte value, invalid UTF-8 and a zero byte included, as base64.
+    let all: Vec<u8> = (0..=255u8).collect();
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&all);
+    for rec in [
+        json!({"k": "AAEC/w==", "v": b64}),
+        json!({"k": null, "v": ""}),
+        json!({"v": "aGk="}),
+    ] {
+        assert_eq!(sh.push(&rec).unwrap(), PushOutcome::Appended, "{rec}");
+    }
+    // A required binary that is not base64, or not a string, rejects the row.
+    for bad in [
+        json!({"v": "not base64!"}),
+        json!({"v": 7}),
+        json!({"v": [1]}),
+    ] {
+        assert!(
+            matches!(sh.push(&bad).unwrap(), PushOutcome::Rejected(ref why) if why.contains("binary")),
+            "{bad}"
+        );
+    }
+    let batch = sh.flush().unwrap().unwrap();
+    assert_eq!(
+        batch.schema().field(0).data_type(),
+        &arrow_schema::DataType::Binary
+    );
+    let k = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    let v = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    assert_eq!(k.value(0), &[0, 1, 2, 255]);
+    assert!(k.is_null(1) && k.is_null(2));
+    assert_eq!(v.value(0), all.as_slice());
+    // An empty string is zero bytes, not null.
+    assert!(!v.is_null(1));
+    assert_eq!(v.value(1), b"");
+    assert_eq!(v.value(2), b"hi");
+}
+
+#[test]
+fn a_binary_column_is_not_a_partition_or_a_merge_key() {
+    let spec = |extra: &str| {
+        DatasetSpec::decode(&format!(
+            "dataset: d\nschema: strict\ncolumns:\n  - {{name: id, type: int64}}\n  - {{name: b, type: binary}}\n\
+             output: {{format: iceberg, path: t{extra}}}\n"
+        ))
+        .unwrap()
+    };
+    assert!(spec("").validate().is_ok());
+    let why = spec(", partition_by: [b]")
+        .validate()
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("`b` is `binary`"), "{why}");
+    let why = spec(", merge_on: [b]").validate().unwrap_err().to_string();
+    assert!(why.contains("`b` is `binary`"), "{why}");
+}
+
+#[test]
+fn a_raw_kafka_spec_has_the_records_schema_and_refuses_what_a_copy_is_not() {
+    let raw = |kafka: &str, rest: &str| {
+        DatasetSpec::decode(&format!(
+            "dataset: d\nsource: {{ kafka: {{ brokers: [b:9092], topic: t, format: raw{kafka} }} }}\n\
+             output: {{ format: iceberg, path: t{rest} }}\n"
+        ))
+        .unwrap()
+    };
+    let spec = raw("", "");
+    spec.validate().unwrap();
+    let cols: Vec<(&str, ColumnType, bool)> = spec
+        .columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.ty, c.required))
+        .collect();
+    assert_eq!(
+        cols,
+        [
+            ("partition", ColumnType::Int64, true),
+            ("offset", ColumnType::Int64, true),
+            ("timestamp_ms", ColumnType::Int64, true),
+            ("key", ColumnType::Binary, false),
+            ("value", ColumnType::Binary, false),
+            ("headers", ColumnType::Json, true),
+        ]
+    );
+    assert_eq!(spec.schema, SchemaMode::Strict);
+    assert_eq!(spec.output.partition_by, ["partition"]);
+    // Written out and read again, it is the same spec.
+    let again = DatasetSpec::decode(&spec.to_yaml().unwrap()).unwrap();
+    again.validate().unwrap();
+    assert_eq!(again.columns, spec.columns);
+    // Partitioned otherwise, where the spec says so.
+    assert_eq!(
+        raw("", ", partition_by: [\"bucket(4, partition)\"]")
+            .output
+            .partition_by,
+        ["bucket(4, partition)"]
+    );
+    // What a copy is not.
+    let refused = |s: DatasetSpec, says: &str| {
+        let why = s.validate().unwrap_err().to_string();
+        assert!(why.contains(says), "{says}: {why}");
+    };
+    refused(raw(", metadata: { offset: o }", ""), "leave `metadata` out");
+    refused(
+        raw("", ", merge_on: [offset]"),
+        "`output.merge_on` does not apply",
+    );
+    let mut declared = raw("", "");
+    declared.columns.truncate(2);
+    refused(declared, "fixed schema");
+    let mut infer = raw("", "");
+    infer.schema = SchemaMode::Infer;
+    refused(infer, "fixed schema");
+    // A `schema` the spec gives is kept and checked, not overwritten: `infer` is refused,
+    // `strict` is what the format is anyway.
+    let given = |schema: &str| {
+        DatasetSpec::decode(&format!(
+            "dataset: d\nschema: {schema}\nsource: {{ kafka: {{ brokers: [b:9092], topic: t, format: raw }} }}\n\
+             output: {{ format: iceberg, path: t }}\n"
+        ))
+        .unwrap()
+    };
+    refused(given("infer"), "fixed schema");
+    given("strict").validate().unwrap();
+    let json_given = DatasetSpec::decode(
+        r#"{"dataset": "d", "schema": "infer", "source": {"kafka": {"brokers": ["b:9092"], "topic": "t", "format": "raw"}}, "output": {"format": "iceberg", "path": "t"}}"#,
+    )
+    .unwrap();
+    refused(json_given, "fixed schema");
+    // The default format is unchanged: no columns are added.
+    let json = DatasetSpec::decode(
+        "dataset: d\nsource: { kafka: { brokers: [b:9092], topic: t } }\noutput: { format: iceberg, path: t }\n",
+    )
+    .unwrap();
+    assert!(json.columns.is_empty() && json.output.partition_by.is_empty());
+    let kafka = serde_yaml::to_string(json.source.kafka.as_ref().unwrap()).unwrap();
+    assert!(!kafka.contains("format"), "{kafka}");
+}
+
+#[test]
+fn a_registered_kafka_format_needs_a_registry_and_no_other_format_takes_one() {
+    let spec = |kafka: &str| {
+        DatasetSpec::decode(&format!(
+            "dataset: d\nsource: {{ kafka: {{ brokers: [b:9092], topic: t{kafka} }} }}\n\
+             output: {{ format: iceberg, path: t }}\n"
+        ))
+    };
+    let ok = |kafka: &str| {
+        let s = spec(kafka).unwrap();
+        s.validate().unwrap();
+        s
+    };
+    let refused = |kafka: &str, says: &str| {
+        let why = match spec(kafka) {
+            Ok(s) => s.validate().unwrap_err().to_string(),
+            Err(e) => e.to_string(),
+        };
+        assert!(why.contains(says), "{kafka}: {says}: {why}");
+    };
+    // Each format with its registry; the schema stays inferred, the registry typing it.
+    let avro = ok(", format: avro, registry: { url: \"https://sr.example:8081\" }");
+    let k = avro.source.kafka.as_ref().unwrap();
+    assert_eq!(k.format, KafkaFormat::Avro);
+    assert_eq!(avro.schema, SchemaMode::Infer);
+    assert!(avro.columns.is_empty());
+    let r = k.registry.as_ref().unwrap();
+    assert_eq!(r.host_port(), Some(("sr.example".to_string(), 8081)));
+    assert!(!r.authenticates());
+    let js = ok(", format: json-schema, registry: { url: \"http://sr/base\" }");
+    let k = js.source.kafka.as_ref().unwrap();
+    assert_eq!(k.format, KafkaFormat::JsonSchema);
+    assert_eq!(
+        k.registry.as_ref().unwrap().host_port(),
+        Some(("sr".to_string(), 80))
+    );
+    // Written out and read again, it is the same spec.
+    let again = DatasetSpec::decode(&js.to_yaml().unwrap()).unwrap();
+    assert_eq!(again.source.kafka, js.source.kafka);
+    assert!(js.to_yaml().unwrap().contains("json-schema"));
+    let pb = ok(", format: protobuf, registry: { url: \"https://sr\" }");
+    assert_eq!(
+        pb.source.kafka.as_ref().unwrap().format,
+        KafkaFormat::Protobuf
+    );
+    assert!(KafkaFormat::Protobuf.is_registered());
+    let again = DatasetSpec::decode(&pb.to_yaml().unwrap()).unwrap();
+    assert_eq!(again.source.kafka, pb.source.kafka);
+    assert_eq!(
+        ok(", format: avro, registry: { url: \"https://[::1]:8081/\" }")
+            .source
+            .kafka
+            .unwrap()
+            .registry
+            .unwrap()
+            .host_port(),
+        Some(("::1".to_string(), 8081))
+    );
+    // Credentials, named by the variables that hold them.
+    let basic = ok(
+        ", format: avro, registry: { url: \"https://sr\", username: key, \
+                    password_env: SR_SECRET }",
+    );
+    assert!(basic
+        .source
+        .kafka
+        .as_ref()
+        .unwrap()
+        .registry
+        .as_ref()
+        .unwrap()
+        .authenticates());
+    assert_eq!(
+        basic.source.credential_fields(),
+        [(
+            "source.kafka.registry.password_env".to_string(),
+            "SR_SECRET".to_string()
+        )]
+    );
+    let bearer = ok(", format: avro, registry: { url: \"https://sr\", bearer_env: SR_TOKEN }");
+    assert_eq!(bearer.source.credential_env(), ["SR_TOKEN"]);
+    let from_env = ok(
+        ", format: avro, registry: { url: \"https://sr\", username_env: SR_USER, \
+                       password_env: SR_PASS }",
+    );
+    assert_eq!(from_env.source.credential_env(), ["SR_PASS", "SR_USER"]);
+
+    // A registered format needs its registry, and only a registered format takes one.
+    refused(", format: avro", "add `source.kafka.registry");
+    refused(
+        ", format: json-schema",
+        "`source.kafka.format: json-schema`",
+    );
+    refused(", format: protobuf", "`source.kafka.format: protobuf`");
+    refused(
+        ", registry: { url: \"https://sr\" }",
+        "a `format: json` record carries none",
+    );
+    refused(
+        ", format: raw, registry: { url: \"https://sr\" }",
+        "a `format: raw` record carries none",
+    );
+    // A registry's URL and credentials, each well formed.
+    let r = |registry: &str, says: &str| {
+        refused(&format!(", format: avro, registry: {registry}"), says)
+    };
+    r("{ url: \"sr:8081\" }", "an `https://` (or `http://`) URL");
+    r("{ url: \"ftp://sr\" }", "an `https://` (or `http://`) URL");
+    r("{ url: \"https://\" }", "names no host");
+    r("{ url: \"https:///path\" }", "names no host");
+    r("{ url: \"https://u:p@sr\" }", "carries a user");
+    r("{ url: \"https://sr?x=1\" }", "a query or a fragment");
+    r("{ url: \"https://sr#top\" }", "a query or a fragment");
+    r("{ url: \"https://sr:http\" }", "no host and port");
+    r("{ url: \"https://[::1\" }", "no host and port");
+    r("{ url: \"https://:8081\" }", "no host and port");
+    r("{ url: \"https://[]:8081\" }", "no host and port");
+    // One `:`, before the port.
+    r(
+        "{ url: \"https://a:b:8081\" }",
+        "a character a host does not",
+    );
+    r(
+        "{ url: \"https://[::1]:80:81\" }",
+        "a character a host does not",
+    );
+    // Brackets hold an IPv6 address, as every parser reads one.
+    for host in ["[abcd]", "[::1%25eth0]", "[1.2.3.4]", "[::g]"] {
+        r(
+            &format!("{{ url: \"https://{host}:8081\" }}"),
+            "is no IPv6 address",
+        );
+    }
+    // A host that reads as a number is four decimal numbers, as every parser reads them.
+    for host in [
+        "2130706433",
+        "0x7f.1",
+        "127.1",
+        "0x7F000001",
+        "010.0.0.1",
+        "a.0x",
+    ] {
+        r(
+            &format!("{{ url: \"https://{host}:8081\" }}"),
+            "reads as a number",
+        );
+    }
+    for url in [
+        "https://127.0.0.1:8081",
+        "https://10.1.2.3",
+        "https://sr-1.example:8081",
+        "https://1sr.example",
+        "https://0xsr.example",
+        "https://[::1]:8081",
+        "https://[2001:db8::7]",
+        "https://[::ffff:10.0.0.1]:8081",
+    ] {
+        ok(&format!(", format: avro, registry: {{ url: \"{url}\" }}"));
+    }
+    // Keys framed too: the key `metadata.key` adds.
+    refused(
+        ", format: avro, registry: { url: \"https://sr\", keys: true }",
+        "decodes the key `metadata.key` adds",
+    );
+    let keyed = ok(
+        ", format: avro, registry: { url: \"https://sr\", keys: true }, \
+         metadata: { key: kafka_key }",
+    );
+    assert!(keyed.source.kafka.unwrap().registry.unwrap().keys);
+    // How much a record may decode to: 64 values a byte unless it says, from 1 to 4,096, for
+    // an Avro or Protobuf record (a JSON Schema one is the JSON it is).
+    let wide = ok(", format: protobuf, registry: { url: \"https://sr\", values_per_byte: 256 }");
+    let wide = wide.source.kafka.unwrap().registry.unwrap();
+    assert_eq!(wide.values_per_byte(), 256);
+    assert_eq!(KafkaRegistry::default().values_per_byte(), 64);
+    ok(", format: avro, registry: { url: \"https://sr\", values_per_byte: 4096 }");
+    for n in [0, 4097] {
+        r(
+            &format!("{{ url: \"https://sr\", values_per_byte: {n} }}"),
+            &format!("values_per_byte is {n}: from 1 to 4096"),
+        );
+    }
+    refused(
+        ", format: json-schema, registry: { url: \"https://sr\", values_per_byte: 128 }",
+        "a `json-schema` record is the JSON it is",
+    );
+    // One reading of the host: a URL parser takes `\` for `/`, so `sr` would be reached
+    // where the hosts a run may reach were judged on `sr\evil`.
+    r(
+        "{ url: \"https://sr\\\\evil:8081\" }",
+        "a character a host does not",
+    );
+    r(
+        "{ url: \"https://sr evil\" }",
+        "a character a host does not",
+    );
+    r(
+        "{ url: \"https://sr%2eevil\" }",
+        "a character a host does not",
+    );
+    r("{ url: \"https://[::1%25lo]:8081\" }", "is no IPv6 address");
+    r(
+        "{ url: \"https://sr\", username: a, username_env: B, password_env: C }",
+        "one or the other",
+    );
+    r("{ url: \"https://sr\", username: a }", "no `password_env`");
+    r(
+        "{ url: \"https://sr\", password_env: P }",
+        "needs a `username`",
+    );
+    r(
+        "{ url: \"https://sr\", bearer_env: T, username: a, password_env: P }",
+        "a bearer token and basic auth",
+    );
+    r(
+        "{ url: \"https://sr\", bearer_env: \"\" }",
+        "names no variable",
+    );
+    r("{ url: \"https://sr\", token: x }", "unknown field");
+    refused(", format: thrift", "unknown variant");
+}
+
+#[test]
 fn required_missing_is_rejected_lenient_and_errors_strict() {
     let cols = vec![ColumnSpec {
         name: "id".into(),
@@ -148,6 +536,7 @@ fn required_missing_is_rejected_lenient_and_errors_strict() {
         ty: ColumnType::Int64,
         transform: None,
         required: true,
+        default: None,
     }];
     // lenient: a required-missing row is a soft reject, not an error
     let mut lenient = Shaper::new(cols.clone(), false).unwrap();
@@ -174,6 +563,7 @@ fn bad_optional_value_becomes_null_not_reject() {
         ty: ColumnType::Int64,
         transform: None,
         required: false,
+        default: None,
     }];
     let mut sh = Shaper::new(cols, false).unwrap();
     // "abc" is not an int64; optional → null, row still appended
@@ -324,6 +714,7 @@ fn int64_rejects_out_of_range_float_instead_of_saturating() {
         ty: ColumnType::Int64,
         transform: None,
         required: false,
+        default: None,
     }];
     let mut sh = Shaper::new(cols, false).unwrap();
     // 1e30 is a finite whole-number float far past i64::MAX — must become null, not
@@ -336,6 +727,193 @@ fn int64_rejects_out_of_range_float_instead_of_saturating() {
         .downcast_ref::<Int64Array>()
         .unwrap();
     assert!(n.is_null(0));
+}
+
+#[test]
+fn the_narrower_types_read_as_their_wider_ones_and_are_written_as_themselves() {
+    let col = |name: &str, ty| ColumnSpec {
+        name: name.into(),
+        from: None,
+        ty,
+        transform: None,
+        required: false,
+        default: None,
+    };
+    let cols = vec![
+        col("n", ColumnType::Int32),
+        col("f", ColumnType::Float32),
+        col("at", ColumnType::TimestampTz),
+    ];
+    let mut sh = Shaper::new(cols.clone(), true).unwrap();
+    for r in [
+        json!({"n": i32::MAX, "f": 1.5, "at": "2026-01-02T03:04:05+02:00"}),
+        // A string, a whole float and epoch-ms read as they do for the wider types.
+        json!({"n": "-7", "f": "0.1", "at": 1_700_000_000_000i64}),
+        json!({"n": 3.0, "f": 2, "at": "2026-01-02T01:04:05"}),
+        json!({}),
+    ] {
+        assert_eq!(sh.push(&r).unwrap(), PushOutcome::Appended, "{r}");
+    }
+    let batch = sh.flush().unwrap().unwrap();
+    let types: Vec<_> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            DataType::Int32,
+            DataType::Float32,
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        ]
+    );
+    let n = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(
+        n.iter().collect::<Vec<_>>(),
+        [Some(i32::MAX), Some(-7), Some(3), None]
+    );
+    let f = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .unwrap();
+    // Rounded to the nearest `float` as it is written.
+    assert_eq!(
+        f.iter().collect::<Vec<_>>(),
+        [Some(1.5), Some(0.1f32), Some(2.0), None]
+    );
+    let at = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    // The offset is applied; a value with none is UTC.
+    assert_eq!(
+        at.iter().collect::<Vec<_>>(),
+        [
+            Some(1_767_315_845_000_000),
+            Some(1_700_000_000_000_000),
+            Some(1_767_315_845_000_000),
+            None
+        ]
+    );
+
+    // A value past the narrower range is a bad value, named in the column's type.
+    let mut strict = Shaper::new(cols, true).unwrap();
+    for (r, why) in [
+        (
+            json!({"n": 2_147_483_648i64}),
+            "number 2147483648 out of int32 range",
+        ),
+        (
+            json!({"n": -2_147_483_649i64}),
+            "number -2147483649 out of int32 range",
+        ),
+        (
+            json!({"n": "2147483648"}),
+            "number 2147483648 out of int32 range",
+        ),
+        (json!({"n": 1e30}), "out of int32 range"),
+        (json!({"n": u64::MAX}), "out of int32 range"),
+        (json!({"n": 1.5}), "non-integer number 1.5 for int32"),
+        (json!({"n": "x"}), "string \"x\" is not an int32"),
+        (json!({"n": true}), "expected int32, got bool"),
+        (
+            json!({"f": 1e39}),
+            "number 1000000000000000000000000000000000000000 out of float32 range",
+        ),
+        (json!({"f": "-1e39"}), "out of float32 range"),
+        (json!({"f": "x"}), "string \"x\" is not a float32"),
+        (json!({"at": true}), "expected timestamptz, got bool"),
+        // A Protobuf `Timestamp` with no instant to name, as the decoder gives it.
+        (
+            json!({"at": {"seconds": 1, "nanos": -1}}),
+            "expected timestamptz, got object",
+        ),
+        (
+            json!({"at": 1.5}),
+            "timestamptz number not an integer epoch-ms",
+        ),
+    ] {
+        let e = strict.push(&r).unwrap_err().to_string();
+        assert!(e.contains(why), "{r}: {e}");
+    }
+    // The largest `float` is in range; a number that rounds to it is too.
+    for f in [
+        f32::MAX as f64,
+        -(f32::MAX as f64),
+        f32::MAX as f64 * (1.0 + 1e-9),
+    ] {
+        assert_eq!(
+            strict.push(&json!({"f": f})).unwrap(),
+            PushOutcome::Appended
+        );
+    }
+}
+
+#[test]
+fn every_type_is_named_in_a_spec_as_it_prints() {
+    // A type added to the enum stops this compiling until it is named here: then add it to
+    // `ColumnType::ALL`, which the check after this holds to every variant.
+    for ty in ColumnType::ALL {
+        match ty {
+            ColumnType::Bool
+            | ColumnType::Int64
+            | ColumnType::Float64
+            | ColumnType::String
+            | ColumnType::Date
+            | ColumnType::Timestamp
+            | ColumnType::Json
+            | ColumnType::Binary
+            | ColumnType::Int32
+            | ColumnType::Float32
+            | ColumnType::TimestampTz => {}
+        }
+    }
+    // `ColumnType::ALL` is every variant: serde's derive names each one it reads in its error
+    // for a name it does not, so a variant added to the enum and not to `ALL` fails here (and
+    // an error worded otherwise fails with its words, never passes).
+    let unknown = serde_json::from_value::<ColumnType>(json!("no-such-type"))
+        .unwrap_err()
+        .to_string();
+    let read: std::collections::BTreeSet<&str> = unknown
+        .split_once("expected one of ")
+        .unwrap_or_else(|| panic!("{unknown}"))
+        .1
+        .split(", ")
+        .map(|n| n.trim_matches(|c: char| c == '`' || c.is_whitespace()))
+        .collect();
+    let names: std::collections::BTreeSet<&str> =
+        ColumnType::ALL.iter().map(|t| t.as_str()).collect();
+    assert_eq!(names.len(), ColumnType::ALL.len(), "each type once");
+    assert_eq!(read, names, "{unknown}");
+    for ty in ColumnType::ALL {
+        assert_eq!(serde_json::to_value(ty).unwrap(), json!(ty.as_str()));
+        assert_eq!(
+            serde_json::from_value::<ColumnType>(json!(ty.as_str())).unwrap(),
+            ty
+        );
+    }
+    let spec = DatasetSpec::decode(
+        "dataset: d\nschema: strict\ncolumns:\n  - {name: n, type: int32}\n  - {name: f, type: float32}\n  - {name: at, type: timestamptz}\n\
+         output: {format: iceberg, path: t, partition_by: [n, \"day(at)\"], merge_on: [n, at]}\n",
+    )
+    .unwrap();
+    spec.validate().unwrap();
+    assert_eq!(
+        spec.columns.iter().map(|c| c.ty).collect::<Vec<_>>(),
+        [
+            ColumnType::Int32,
+            ColumnType::Float32,
+            ColumnType::TimestampTz
+        ]
+    );
 }
 
 #[test]
@@ -378,6 +956,7 @@ fn drift_spec(policy: DriftPolicy) -> DatasetSpec {
             merge_on: Vec::new(),
             catalog: None,
             apply: None,
+            overwrite: None,
         },
         schema: SchemaMode::Infer,
         columns: vec![
@@ -387,6 +966,7 @@ fn drift_spec(policy: DriftPolicy) -> DatasetSpec {
                 ty: ColumnType::Int64,
                 transform: None,
                 required: false,
+                default: None,
             },
             ColumnSpec {
                 name: "amount".into(),
@@ -394,13 +974,17 @@ fn drift_spec(policy: DriftPolicy) -> DatasetSpec {
                 ty: ColumnType::Float64,
                 transform: None,
                 required: false,
+                default: None,
             },
         ],
         drift: DriftSpec {
             policy,
             ..Default::default()
         },
+        quality: Vec::new(),
         options: Default::default(),
+        sync: None,
+        explode: None,
     }
 }
 
@@ -470,6 +1054,7 @@ fn drift_ignores_what_a_column_already_reaches() {
         ty: ColumnType::Json,
         transform: None,
         required: false,
+        default: None,
     });
     spec.columns.push(ColumnSpec {
         name: "first_tag".into(),
@@ -477,6 +1062,7 @@ fn drift_ignores_what_a_column_already_reaches() {
         ty: ColumnType::String,
         transform: None,
         required: false,
+        default: None,
     });
     let mut sh = Shaper::from_spec(&spec, &[]).unwrap();
     sh.push(&json!({
@@ -848,6 +1434,7 @@ fn a_path_is_bounded_in_a_column_and_in_the_filter() {
         ty: ColumnType::String,
         transform: None,
         required: false,
+        default: None,
     };
     let refused = |r: Result<Shaper>| match r {
         Ok(_) => panic!("a {}-segment path was taken", MAX_PATH_SEGMENTS + 1),
@@ -995,6 +1582,7 @@ fn change_cols() -> Vec<ColumnSpec> {
         ty,
         transform: None,
         required: false,
+        default: None,
     };
     vec![
         col("id", ColumnType::Int64, None),
@@ -1015,6 +1603,53 @@ fn envelope_feed() -> ChangesSpec {
         key_from: Some("before".into()),
         order_by: vec!["ts".into()],
         tombstone_retention: None,
+    }
+}
+
+#[test]
+fn a_change_feeds_key_and_version_take_no_default() {
+    // A change takes its key and version from itself: a default would place a delete without
+    // a key at the default's row, or order a change by a constant. Refused when the spec is
+    // read, a preset's version column among them.
+    for (column, role) in [
+        ("{ name: id, type: int64, default: 0 }", "merge key"),
+        (
+            "{ name: cdc_lsn, from: $.source.lsn, type: int64, default: 0 }",
+            "`changes.order_by` column",
+        ),
+    ] {
+        let text = format!(
+            "dataset: orders\nchanges: {{ preset: debezium-postgres }}\n\
+             output: {{ format: iceberg, path: o, merge_on: [id] }}\ncolumns:\n  - {column}\n"
+        );
+        let e = DatasetSpec::parse(&text).unwrap_err().to_string();
+        assert!(e.contains("has a default, and it is a "), "{e}");
+        assert!(e.contains(role), "{e}");
+    }
+    // Any other column of a change feed may have one.
+    DatasetSpec::parse(
+        "dataset: orders\nchanges: { preset: debezium-postgres }\n\
+         output: { format: iceberg, path: o, merge_on: [id] }\ncolumns:\n  \
+         - { name: id, type: int64 }\n  - { name: region, type: string, default: eu }\n",
+    )
+    .unwrap();
+    // And when a shaper is given columns in code.
+    for (i, role) in [(0, "merge key"), (2, "`changes.order_by` column")] {
+        let mut cols = change_cols();
+        cols[i].default = Some(json!(0));
+        let e = Shaper::new(cols, false)
+            .unwrap()
+            .with_changes(&envelope_feed(), ApplyMode::Upsert, &["id".to_string()])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            e.contains(&format!(
+                "column `{}` has a default, and it is a {role}",
+                ["id", "name", "ts"][i]
+            )),
+            "{e}"
+        );
     }
 }
 
@@ -1404,6 +2039,38 @@ source: { postgres: { url: "postgres://reader@db:5432/shop", table: orders } }
 output: { format: iceberg, path: o }
 "#);
     assert_eq!(db.credential_env(), ["SHAPESHIFT_POSTGRES_PASSWORD"]);
+    assert_eq!(
+        db.credential_fields(),
+        [(
+            "source.postgres".to_string(),
+            "SHAPESHIFT_POSTGRES_PASSWORD".to_string()
+        )]
+    );
+    // A topic's SASL credentials, named by the fields that name them.
+    let kafka = src(r#"
+dataset: orders
+source:
+  kafka:
+    brokers: [b-1.example.com:9096]
+    topic: orders
+    tls: {}
+    sasl: { mechanism: scram-sha-512, username_env: KAFKA_USER, password_env: KAFKA_PASS }
+output: { format: iceberg, path: o }
+"#);
+    assert_eq!(kafka.credential_env(), ["KAFKA_PASS", "KAFKA_USER"]);
+    assert_eq!(
+        kafka.credential_fields(),
+        [
+            (
+                "source.kafka.sasl.username_env".to_string(),
+                "KAFKA_USER".to_string()
+            ),
+            (
+                "source.kafka.sasl.password_env".to_string(),
+                "KAFKA_PASS".to_string()
+            ),
+        ]
+    );
     // A file holds no credentials.
     let file =
         src("dataset: orders\nsource: { path: o.jsonl }\noutput: { format: iceberg, path: o }\n");
@@ -1554,7 +2221,7 @@ columns:
 }
 
 #[test]
-fn preset_lists_fill_one_by_one_and_flink_refuses_an_order() {
+fn preset_lists_fill_one_by_one_and_flink_refuses_an_order_from_the_row() {
     // The spec's own delete list stays; the preset fills the lists it left empty.
     let spec = DatasetSpec::parse(
         r#"{"dataset":"t","changes":{"preset":"debezium-mysql","delete":["d","t"]},
@@ -1571,7 +2238,115 @@ fn preset_lists_fill_one_by_one_and_flink_refuses_an_order() {
             "output":{"format":"iceberg","path":"o","merge_on":["id"]}}"#,
     )
     .unwrap_err();
-    assert!(e.to_string().contains("every delete stale"), "{e}");
+    assert!(e.to_string().contains("every delete would be stale"), "{e}");
+    // From the envelope (the record's Kafka offset, which a `-D` has of its own): allowed.
+    let spec = DatasetSpec::parse(
+        r#"{"dataset":"t","source":{"kafka":{"brokers":["k:9092"],"topic":"orders",
+              "metadata":{"offset":"kafka_offset"}}},
+            "changes":{"preset":"flink-cdc","order_by":["kafka_offset"]},
+            "columns":[{"name":"id","type":"int64"},
+                       {"name":"kafka_offset","type":"int64","from":"$.kafka_offset"}],
+            "output":{"format":"iceberg","path":"o","merge_on":["id"]}}"#,
+    )
+    .unwrap();
+    assert!(spec.orders_by_kafka_offset());
+}
+
+#[test]
+fn a_kafka_source_adds_the_fields_it_is_asked_for_and_says_when_it_orders_by_them() {
+    let parse = |kafka: &str, rest: &str| {
+        DatasetSpec::parse(&format!(
+            r#"{{"dataset":"t","source":{{"kafka":{{"brokers":["k:9092"],"topic":"orders",{kafka}}}}},
+                "output":{{"format":"iceberg","path":"o","merge_on":["id"]}}{rest}}}"#
+        ))
+    };
+    let all = r#""metadata":{"partition":"p","offset":"o","key":"k","timestamp":"ts"}"#;
+    let spec = parse(all, "").unwrap();
+    let m = spec
+        .source
+        .kafka
+        .as_ref()
+        .unwrap()
+        .metadata
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        m.fields(),
+        [
+            ("partition", "p"),
+            ("offset", "o"),
+            ("key", "k"),
+            ("timestamp", "ts")
+        ]
+    );
+    // Not ordered by the offset without `changes.order_by` naming it.
+    assert!(!spec.orders_by_kafka_offset());
+
+    for (metadata, says) in [
+        (r#""metadata":{}"#, "names no field"),
+        (r#""metadata":{"offset":"a.b"}"#, "letters, digits and `_`"),
+        (r#""metadata":{"offset":"$o"}"#, "letters, digits and `_`"),
+        (r#""metadata":{"offset":"1o"}"#, "not starting with a digit"),
+        (r#""metadata":{"offset":"a b"}"#, "letters, digits and `_`"),
+        (r#""metadata":{"offset":""}"#, "a field's name"),
+        (r#""metadata":{"offset":"x","key":"x"}"#, "both name `x`"),
+        (r#""metadata":{"headers":"h"}"#, "unknown field"),
+    ] {
+        let e = parse(metadata, "").unwrap_err().to_string();
+        assert!(e.contains(says), "{metadata}: {e}");
+    }
+
+    // Ordered by the offset: through a declared column on the envelope, or, where the record
+    // is the row, by its own name; not by a field of the row that has the same name.
+    let changes = |extra: &str| {
+        format!(r#","changes":{{"op":"op","insert":["c"],"update":["u"],"delete":["d"]{extra}}}"#)
+    };
+    let envelope = format!(
+        r#"{},"columns":[{{"name":"id","type":"int64"}},{{"name":"v","type":"int64","from":"$.o"}}]"#,
+        changes(r#","row":"after","order_by":["v"]"#)
+    );
+    assert!(parse(all, &envelope).unwrap().orders_by_kafka_offset());
+    let bare = changes(r#","order_by":["o"]"#);
+    assert!(parse(all, &bare).unwrap().orders_by_kafka_offset());
+    let in_row = format!(
+        r#"{},"columns":[{{"name":"id","type":"int64"}},{{"name":"o","type":"int64"}}]"#,
+        changes(r#","row":"after","order_by":["o"]"#)
+    );
+    assert!(!parse(all, &in_row).unwrap().orders_by_kafka_offset());
+    // A preset's row: a column of the offset field's name is read from that row, not the
+    // record, so it is not the offset.
+    let preset = r#","changes":{"preset":"debezium-postgres","order_by":["o"]},"columns":[{"name":"id","type":"int64"},{"name":"o","type":"int64","from":"$.o"}]"#.to_string();
+    assert!(parse(all, &preset).unwrap().orders_by_kafka_offset());
+    let mut built = parse(all, &preset).unwrap();
+    let c = built.changes.as_mut().unwrap();
+    c.row = None;
+    built.columns[1].from = None;
+    assert!(
+        !built.orders_by_kafka_offset(),
+        "a preset's spec built in code, its row not yet filled in"
+    );
+
+    // A changelog keeps every change: no `order_by` at all, Flink's or not.
+    let e = DatasetSpec::parse(
+        r#"{"dataset":"t","changes":{"preset":"flink-cdc","order_by":["v"]},
+            "columns":[{"name":"v","type":"int64","from":"$.v"}],
+            "output":{"format":"iceberg","path":"o","apply":"changelog"}}"#,
+    )
+    .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("`changes.order_by` decides which change"),
+        "{e}"
+    );
+    // A strict spec's unknown `order_by` column is said as that, before what it is read from.
+    let e = DatasetSpec::parse(
+        r#"{"dataset":"t","schema":"strict","changes":{"op":"op","insert":["c"],"update":["u"],
+              "delete":["d"],"key_from":"before","order_by":["typo"]},
+            "columns":[{"name":"id","type":"int64"}],
+            "output":{"format":"iceberg","path":"o","merge_on":["id"]}}"#,
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("is not a declared column"), "{e}");
 }
 
 #[test]
@@ -1594,6 +2369,7 @@ fn a_spec_built_in_code_expands_its_preset_too() {
         ty: ColumnType::Int64,
         transform: None,
         required: false,
+        default: None,
     }];
     let mut sh = Shaper::new(cols, false)
         .unwrap()
@@ -1619,4 +2395,741 @@ fn a_tombstone_retention_under_an_hour_is_refused() {
     assert!(spec("1h").is_ok());
     let e = spec("59m").unwrap_err().to_string();
     assert!(e.contains("the least is 1h"), "{e}");
+}
+
+#[test]
+fn a_float32_rule_judges_the_float_written_not_the_double_read() {
+    // 0.1000000016 is written as the `float` nearest it, 0.1's, which the bound is read as too:
+    // a rule's bound becomes a cell through `coerce_value` (`quality.rs`, the rule's `cell`), the
+    // coercion a value goes through, so `max: 0.1` on a `float32` column is `f64::from(0.1f32)`.
+    let spec = DatasetSpec::parse(
+        r#"{"dataset":"t","schema":"strict","columns":[{"name":"id","type":"int64"},
+                                                    {"name":"w","type":"float32"}],
+            "quality":[{"rule":"range","column":"w","max":0.1},
+                       {"rule":"unique","columns":["w"]}],
+            "output":{"format":"iceberg","path":"o"}}"#,
+    )
+    .unwrap();
+    let mut sh = Shaper::from_spec(&spec, &[]).unwrap();
+    for (id, w) in [(1, 0.1), (2, 0.100_000_001_6)] {
+        assert_eq!(
+            sh.push(&json!({"id": id, "w": w})).unwrap(),
+            PushOutcome::Appended
+        );
+    }
+    let r = sh.quality_report().unwrap();
+    let failed: Vec<(&str, u64)> = r
+        .rules
+        .iter()
+        .map(|r| (r.name.as_str(), r.failed))
+        .collect();
+    // In range, as written; and one value twice, as written.
+    assert_eq!(failed, [("range(w)", 0), ("unique(w)", 1)]);
+    let batch = sh.flush().unwrap().unwrap();
+    let w = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow_array::Float32Array>()
+        .unwrap();
+    assert_eq!((w.value(0), w.value(1)), (0.1f32, 0.1f32));
+}
+
+#[test]
+fn quality_rules_read_the_row_as_written_and_a_delete_writes_none() {
+    let spec = DatasetSpec::parse(
+        r#"{"dataset":"t","changes":{"op":"op","insert":["c"],"update":["u"],"delete":["d"],
+              "row":"after","key_from":"before"},
+            "columns":[{"name":"id","type":"int64"},
+                       {"name":"amount","type":"int64","transform":"trim"},
+                       {"name":"status","type":"string"}],
+            "quality":[{"rule":"range","column":"amount","min":0,"policy":"quarantine"},
+                       {"rule":"not_null","column":"status"}],
+            "output":{"format":"iceberg","path":"o","merge_on":["id"]}}"#,
+    )
+    .unwrap();
+    let mut sh = Shaper::from_spec(&spec, &[]).unwrap();
+    // As written: `" 5 "` trimmed and coerced is 5, in range.
+    let ok = json!({"op": "c", "after": {"id": 1, "amount": " 5 ", "status": "new"}});
+    assert_eq!(sh.push(&ok).unwrap(), PushOutcome::Appended);
+    let below = json!({"op": "u", "after": {"id": 1, "amount": -1, "status": "new"}});
+    match sh.push(&below).unwrap() {
+        PushOutcome::Rejected(why) => assert!(why.contains("range(amount)"), "{why}"),
+        other => panic!("not quarantined: {other:?}"),
+    }
+    // A delete carries its key alone, and writes no row: no rule reads it.
+    let delete = json!({"op": "d", "before": {"id": 1}});
+    assert_eq!(sh.push(&delete).unwrap(), PushOutcome::Appended);
+    let r = sh.quality_report().unwrap();
+    assert_eq!(
+        (r.rows_checked, r.rows_failed, r.rows_quarantined),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        r.rules[1].failed, 0,
+        "the delete's null status was not read"
+    );
+}
+
+#[test]
+fn a_sync_block_needs_a_feed_a_seeding_preset_a_keyed_table_and_a_seed_table() {
+    let spec = |extra: &str, changes: &str, output: &str| {
+        format!(
+            "dataset: orders\nsource: {{ kafka: {{ brokers: [b:9092], topic: t }} }}\n{changes}\
+             sync:\n  seed:\n    postgres: {{ url: 'postgres://u@127.0.0.1/db', table: orders{extra} }}\n\
+             output: {output}\n"
+        )
+    };
+    let good_changes = "changes: { preset: debezium-postgres }\n";
+    let good_output = "{ format: iceberg, path: t, merge_on: [id] }";
+    let check = |yaml: String| DatasetSpec::decode(&yaml).and_then(|s| s.validate());
+    check(spec("", good_changes, good_output)).unwrap();
+    let refused = |yaml: String, why: &str| {
+        let e = check(yaml).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(
+        spec(", cursor: updated_at", good_changes, good_output),
+        "by its primary key",
+    );
+    refused(
+        spec("", "", good_output),
+        "changes.preset: debezium-postgres",
+    );
+    refused(
+        spec("", "changes: { preset: flink-cdc }\n", good_output),
+        "changes.preset: debezium-postgres",
+    );
+    refused(
+        spec("", good_changes, "{ format: iceberg, path: t }"),
+        "output.merge_on",
+    );
+    let no_feed = spec("", good_changes, good_output)
+        .replace("source: { kafka: { brokers: [b:9092], topic: t } }\n", "");
+    refused(no_feed, "must be a topic");
+    // A log (`source.log`) is a feed too, followed as a topic is: its position kind is `log`.
+    let log = spec("", good_changes, good_output).replace(
+        "source: { kafka: { brokers: [b:9092], topic: t } }\n",
+        "source: { log: { path: /var/lib/shapeshift/spool/orders/log } }\n",
+    );
+    let decoded = DatasetSpec::decode(&log).unwrap();
+    decoded.validate().unwrap();
+    assert_eq!(decoded.feed_kind(), "log");
+    assert_eq!(
+        DatasetSpec::decode(&spec("", good_changes, good_output))
+            .unwrap()
+            .feed_kind(),
+        "kafka"
+    );
+    let bad_chunk = spec("", good_changes, good_output)
+        .replace("table: orders }\n", "table: orders }\n    chunk: 0\n");
+    refused(bad_chunk, "at least 1");
+    let level =
+        spec("", good_changes, good_output).replace("sync:\n", "sync:\n  level_within: soon\n");
+    refused(level, "sync.level_within");
+
+    // A MySQL seed, with the MySQL preset (its seed rows are older than every binlog change).
+    let mysql = |changes: &str| {
+        spec("", changes, good_output).replace(
+            "postgres: { url: 'postgres://u@127.0.0.1/db', table: orders }",
+            "mysql: { url: 'mysql://u@127.0.0.1/db', table: orders }",
+        )
+    };
+    check(mysql("changes: { preset: debezium-mysql }\n")).unwrap();
+    // The preset is the seed's database's, each way round.
+    refused(mysql(good_changes), "changes.preset: debezium-mysql");
+    refused(
+        spec("", "changes: { preset: debezium-mysql }\n", good_output),
+        "changes.preset: debezium-postgres",
+    );
+    // One seed, of one database; a replication slot is Postgres's.
+    let both = spec("", good_changes, good_output).replace(
+        "    postgres: {",
+        "    mysql: { url: 'mysql://u@127.0.0.1/db', table: orders }\n    postgres: {",
+    );
+    refused(both, "not both");
+    let slot = mysql("changes: { preset: debezium-mysql }\n")
+        .replace("sync:\n", "sync:\n  slot: { name: debezium }\n");
+    refused(slot, "Postgres's");
+    let neither = spec("", good_changes, good_output).replace(
+        "  seed:\n    postgres: { url: 'postgres://u@127.0.0.1/db', table: orders }\n",
+        "  seed: { chunk: 10 }\n",
+    );
+    refused(neither, "`seed.postgres` or `seed.mysql`");
+    // A MySQL seed may be told it may read a replica; a Postgres seed checks its standby itself.
+    let replica = |s: String| s.replace("  seed:\n", "  seed:\n    from_replica: true\n");
+    let from =
+        DatasetSpec::decode(&replica(mysql("changes: { preset: debezium-mysql }\n"))).unwrap();
+    from.validate().unwrap();
+    assert!(from.sync.unwrap().seed.from_replica);
+    refused(
+        replica(spec("", good_changes, good_output)),
+        "`seed.from_replica` is for a MySQL seed",
+    );
+    // Each preset's name is the one a spec writes.
+    for p in [
+        crate::changes::ChangesPreset::DebeziumPostgres,
+        crate::changes::ChangesPreset::DebeziumMysql,
+        crate::changes::ChangesPreset::FlinkCdc,
+    ] {
+        assert_eq!(
+            serde_json::to_value(p).unwrap(),
+            serde_json::json!(p.name())
+        );
+    }
+}
+
+#[test]
+fn an_overwrite_of_partitions_is_an_iceberg_write_of_rows_one_run_read() {
+    let check = |yaml: &str| DatasetSpec::decode(yaml).and_then(|s| s.validate());
+    let ok = "dataset: e\noutput: { format: iceberg, path: t, partition_by: [day], overwrite: \
+              partitions }\n";
+    let s = DatasetSpec::decode(ok).unwrap();
+    assert_eq!(s.output.overwrite, Some(crate::OverwriteMode::Partitions));
+    s.validate().unwrap();
+    for (yaml, why) in [
+        (
+            "dataset: e\noutput: { format: parquet, path: t.parquet, overwrite: partitions }\n",
+            "only to Iceberg",
+        ),
+        (
+            "dataset: e\noutput: { format: iceberg, path: t, merge_on: [id], overwrite: \
+             partitions }\n",
+            "use one or the other",
+        ),
+        (
+            "dataset: e\nsource: { http: { url: 'https://example.com/x' } }\noutput: { format: \
+             iceberg, path: t, overwrite: partitions }\n",
+            "a pulled source",
+        ),
+        (
+            "dataset: e\nsource: { log: { path: l } }\noutput: { format: iceberg, path: t, \
+             overwrite: partitions }\n",
+            "a pulled source",
+        ),
+        (
+            "dataset: e\noutput: { format: iceberg, path: t, overwrite: everything }\n",
+            "unknown variant",
+        ),
+    ] {
+        let e = check(yaml).unwrap_err().to_string();
+        assert!(e.contains(why), "{yaml}: {e}");
+    }
+}
+
+#[test]
+fn every_transform_is_named_in_a_spec_as_it_prints() {
+    // The enum, its serde names, `ALL` and `as_str` come from one list (`transforms!`): each
+    // reads back as itself by the name it prints as, and no two share a name.
+    let mut names = std::collections::HashSet::new();
+    for t in Transform::ALL {
+        assert_eq!(serde_json::to_value(t).unwrap(), json!(t.as_str()));
+        let read: Transform = serde_json::from_value(json!(t.as_str())).unwrap();
+        assert_eq!(read, t);
+        assert!(names.insert(t.as_str()), "{} twice", t.as_str());
+    }
+    assert_eq!(names.len(), Transform::ALL.len());
+}
+
+#[test]
+fn an_epoch_transform_reads_a_count_as_the_instant_it_is() {
+    let at = |t: Transform, v: serde_json::Value| t.apply(v);
+    // Each unit, to its own precision.
+    assert_eq!(
+        at(Transform::EpochS, json!(1_700_000_000)),
+        json!("2023-11-14T22:13:20Z")
+    );
+    assert_eq!(
+        at(Transform::EpochMs, json!(1_700_000_000_123i64)),
+        json!("2023-11-14T22:13:20.123Z")
+    );
+    assert_eq!(
+        at(Transform::EpochUs, json!(1_700_000_000_123_456i64)),
+        json!("2023-11-14T22:13:20.123456Z")
+    );
+    assert_eq!(
+        at(Transform::EpochNs, json!(1_700_000_000_123_456_789i64)),
+        json!("2023-11-14T22:13:20.123456789Z")
+    );
+    // Before the epoch; a float; a count past i64 in a u64.
+    assert_eq!(
+        at(Transform::EpochS, json!(-1)),
+        json!("1969-12-31T23:59:59Z")
+    );
+    assert_eq!(
+        at(Transform::EpochS, json!(1.5)),
+        json!("1970-01-01T00:00:01.500Z")
+    );
+    // A float by the digits it prints as, as `time.time()` gives one: scaled in binary,
+    // `1700000000.123` is 1700000000122999808 ns, a microsecond early once a timestamp holds it.
+    assert_eq!(
+        at(Transform::EpochS, json!(1_700_000_000.123)),
+        json!("2023-11-14T22:13:20.123Z")
+    );
+    assert_eq!(
+        at(Transform::EpochS, json!(1_700_000_000.123456)),
+        json!("2023-11-14T22:13:20.123456Z")
+    );
+    assert_eq!(
+        at(Transform::EpochMs, json!(-0.5)),
+        json!("1969-12-31T23:59:59.999500Z")
+    );
+    assert_eq!(
+        at(Transform::EpochNs, json!(u64::MAX)),
+        json!("2554-07-21T23:34:33.709551615Z")
+    );
+    // A string holding a number, as CSV, TSV and XML give one: read exactly, its fraction
+    // in the same unit, to a nanosecond.
+    assert_eq!(
+        at(Transform::EpochS, json!("1700000000")),
+        json!("2023-11-14T22:13:20Z")
+    );
+    assert_eq!(
+        at(Transform::EpochS, json!("1700000000.25")),
+        json!("2023-11-14T22:13:20.250Z")
+    );
+    assert_eq!(
+        at(Transform::EpochS, json!("-0.5")),
+        json!("1969-12-31T23:59:59.500Z")
+    );
+    assert_eq!(
+        at(Transform::EpochS, json!("+3")),
+        json!("1970-01-01T00:00:03Z")
+    );
+    assert_eq!(
+        at(Transform::EpochS, json!(".5")),
+        json!("1970-01-01T00:00:00.500Z")
+    );
+    assert_eq!(
+        at(Transform::EpochMs, json!("1.5")),
+        json!("1970-01-01T00:00:00.001500Z")
+    );
+    assert_eq!(
+        at(Transform::EpochS, json!("0.1234567891")),
+        json!("1970-01-01T00:00:00.123456789Z")
+    );
+    assert_eq!(
+        at(Transform::EpochNs, json!("7.9")),
+        json!("1970-01-01T00:00:00.000000007Z")
+    );
+    // Finer than a nanosecond goes to the earlier one, before the epoch too.
+    assert_eq!(
+        at(Transform::EpochS, json!("-0.1234567891")),
+        json!("1969-12-31T23:59:59.876543210Z")
+    );
+    assert_eq!(
+        at(Transform::EpochS, json!("-0.1234567890")),
+        json!("1969-12-31T23:59:59.876543211Z")
+    );
+    assert_eq!(
+        at(Transform::EpochNs, json!("-7.9")),
+        json!("1969-12-31T23:59:59.999999992Z")
+    );
+    // The years 1 to 9999, and no further: past them, a count is its own text.
+    assert_eq!(
+        at(Transform::EpochS, json!(-62_135_596_800i64)),
+        json!("0001-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        at(Transform::EpochS, json!(253_402_300_799i64)),
+        json!("9999-12-31T23:59:59Z")
+    );
+    assert_eq!(
+        at(Transform::EpochMs, json!(253_402_300_799_999i64)),
+        json!("9999-12-31T23:59:59.999Z")
+    );
+    let huge = json!(1e300).to_string();
+    for (t, past, text) in [
+        (Transform::EpochS, json!(253_402_300_800i64), "253402300800"),
+        (Transform::EpochS, json!(-62_135_596_801i64), "-62135596801"),
+        (Transform::EpochS, json!(u64::MAX), "18446744073709551615"),
+        // As serde_json prints it (`1e+300`).
+        (Transform::EpochS, json!(1e300), huge.as_str()),
+        (Transform::EpochMs, json!(i64::MIN), "-9223372036854775808"),
+    ] {
+        assert_eq!(at(t, past), json!(text), "{t:?}");
+    }
+    for past in ["253402300800", "99999999999999999999999", "-62135596800.5"] {
+        assert_eq!(at(Transform::EpochS, json!(past)), json!(past));
+    }
+    // What is no count passes through: an instant already written, text, and the rest.
+    for v in [
+        json!("2023-11-14T22:13:20Z"),
+        json!(""),
+        json!("-"),
+        json!("."),
+        json!("1e9"),
+        json!(" 12"),
+        json!("12a"),
+        json!(true),
+        json!(null),
+        json!({"s": 1}),
+        json!([1]),
+    ] {
+        assert_eq!(at(Transform::EpochMs, v.clone()), v);
+    }
+}
+
+#[test]
+fn an_epoch_column_holds_the_instant_and_one_past_its_years_is_refused() {
+    let col = |name: &str, ty, transform| ColumnSpec {
+        name: name.into(),
+        from: None,
+        ty,
+        transform: Some(transform),
+        required: false,
+        default: None,
+    };
+    let cols = vec![
+        col("at", ColumnType::TimestampTz, Transform::EpochS),
+        col("day", ColumnType::Date, Transform::EpochMs),
+        col("ns", ColumnType::Timestamp, Transform::EpochNs),
+        col("text", ColumnType::String, Transform::EpochUs),
+    ];
+    let mut sh = Shaper::new(cols.clone(), true).unwrap();
+    let r = json!({
+        "at": 1_700_000_000,
+        "day": "1700000000000",
+        "ns": 1_700_000_000_123_456_789i64,
+        "text": 1_500_000,
+    });
+    assert_eq!(sh.push(&r).unwrap(), PushOutcome::Appended);
+    assert_eq!(sh.push(&json!({"ns": -1})).unwrap(), PushOutcome::Appended);
+    assert_eq!(
+        sh.push(&json!({"at": 1_700_000_000.123})).unwrap(),
+        PushOutcome::Appended
+    );
+    let batch = sh.flush().unwrap().unwrap();
+    let ts = |i: usize| {
+        batch
+            .column(i)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap()
+            .value(0)
+    };
+    // Seconds, not the milliseconds an integer under a timestamp column is read as.
+    assert_eq!(ts(0), 1_700_000_000_000_000);
+    // A float count lands on the microsecond it says.
+    let at = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(at.value(2), 1_700_000_000_123_000);
+    let day = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Date32Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(day, 19_675);
+    // A nanosecond count keeps the microseconds a timestamp holds: the finer digits are
+    // dropped toward the earlier microsecond, before the epoch too.
+    assert_eq!(ts(2), 1_700_000_000_123_456);
+    let ns = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(ns.value(1), -1);
+    let text = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(0)
+        .to_string();
+    assert_eq!(text, "1970-01-01T00:00:01.500Z");
+    // Past the year 9999: refused as no timestamp, never read as milliseconds.
+    let e = sh
+        .push(&json!({"at": 253_402_300_800i64}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("column `at`: string \"253402300800\" is not an RFC3339 timestamp"),
+        "{e}"
+    );
+    // A spec names them as it names the others.
+    let spec = DatasetSpec::parse(
+        "dataset: t\noutput: { format: parquet, path: o }\ncolumns:\n  \
+         - { name: at, type: timestamptz, transform: epoch_s }\n  \
+         - { name: ns, type: timestamp, transform: epoch_ns }\n",
+    )
+    .unwrap();
+    assert_eq!(spec.columns[0].transform, Some(Transform::EpochS));
+    assert_eq!(spec.columns[1].transform, Some(Transform::EpochNs));
+}
+
+#[test]
+fn a_columns_default_fills_a_missing_or_null_value() {
+    let col = |name: &str, ty, transform, required, default| ColumnSpec {
+        name: name.into(),
+        from: None,
+        ty,
+        transform,
+        required,
+        default: Some(default),
+    };
+    let cols = vec![
+        col("shard", ColumnType::String, None, false, json!("")),
+        col("n", ColumnType::Int64, None, true, json!(0)),
+        // Its null, `empty_to_null`'s among them, takes the default.
+        col(
+            "tag",
+            ColumnType::String,
+            Some(Transform::EmptyToNull),
+            false,
+            json!("none"),
+        ),
+        // Coerced as any value is: text to an instant, a number to text.
+        col(
+            "at",
+            ColumnType::TimestampTz,
+            None,
+            false,
+            json!("1970-01-01T00:00:01Z"),
+        ),
+        col("code", ColumnType::String, None, false, json!(7)),
+    ];
+    let mut sh = Shaper::new(cols.clone(), true).unwrap();
+    for r in [
+        json!({}),
+        json!({"shard": null, "n": null, "tag": "", "at": null, "code": null}),
+        json!({"shard": "a", "n": 5, "tag": "x", "at": "1970-01-01T00:00:02Z", "code": "q"}),
+    ] {
+        // `n` is required, and its default answers for it.
+        assert_eq!(sh.push(&r).unwrap(), PushOutcome::Appended, "{r}");
+    }
+    let batch = sh.flush().unwrap().unwrap();
+    let strs = |i: usize| -> Vec<Option<std::string::String>> {
+        let a = batch
+            .column(i)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        a.iter().map(|v| v.map(str::to_string)).collect()
+    };
+    let some = |v: &[&str]| -> Vec<Option<std::string::String>> {
+        v.iter().map(|s| Some(s.to_string())).collect()
+    };
+    assert_eq!(strs(0), some(&["", "", "a"]));
+    let n = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(n.iter().collect::<Vec<_>>(), [Some(0), Some(0), Some(5)]);
+    assert_eq!(strs(2), some(&["none", "none", "x"]));
+    let at = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(
+        at.iter().collect::<Vec<_>>(),
+        [Some(1_000_000), Some(1_000_000), Some(2_000_000)]
+    );
+    assert_eq!(strs(4), some(&["7", "7", "q"]));
+    // A value present but no fit is not replaced: the schema mode decides it.
+    let e = sh.push(&json!({"n": "five"})).unwrap_err().to_string();
+    assert!(
+        e.contains("column `n`: string \"five\" is not an int64"),
+        "{e}"
+    );
+    let mut lenient = Shaper::new(cols.clone(), false).unwrap();
+    assert!(matches!(
+        lenient.push(&json!({"n": "five"})).unwrap(),
+        PushOutcome::Rejected(_)
+    ));
+    // Under `infer`, an optional column writes it as null, as it would with no default.
+    assert_eq!(
+        lenient.push(&json!({"n": 1, "at": "soon"})).unwrap(),
+        PushOutcome::Appended
+    );
+    let kept = lenient.flush().unwrap().unwrap();
+    assert!(kept.column(3).is_null(0), "a bad value is not the default");
+    // The missing `shard` beside it still takes its default.
+    let shard = kept
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!((shard.is_null(0), shard.value(0)), (false, ""));
+    // A default that does not fit its column is refused before a row is read: when a spec
+    // is read, and when a shaper is built from columns in code.
+    let mut bad = cols[1].clone();
+    bad.default = Some(json!("zero"));
+    let e = Shaper::new(vec![bad], false).err().unwrap().to_string();
+    assert!(
+        e.contains("column `n`: its default \"zero\" is no int64: string \"zero\" is not an int64"),
+        "{e}"
+    );
+    let e = DatasetSpec::parse(
+        "dataset: t\noutput: { format: parquet, path: o }\ncolumns:\n  \
+         - { name: at, type: date, default: soon }\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("column `at`: its default \"soon\" is no date"),
+        "{e}"
+    );
+    // A spec names it; `default: null` is no default.
+    let spec = DatasetSpec::parse(
+        "dataset: t\noutput: { format: parquet, path: o }\ncolumns:\n  \
+         - { name: shard, type: string, default: \"\" }\n  \
+         - { name: n, type: int64, default: null }\n",
+    )
+    .unwrap();
+    assert_eq!(spec.columns[0].default, Some(json!("")));
+    assert_eq!(spec.columns[1].default, None);
+}
+
+#[test]
+fn a_quality_rule_sees_a_columns_default() {
+    let cols = vec![ColumnSpec {
+        name: "shard".into(),
+        from: None,
+        ty: ColumnType::String,
+        transform: None,
+        required: false,
+        default: Some(json!("main")),
+    }];
+    let rules: Vec<QualityRule> =
+        serde_json::from_value(json!([{"rule": "not_null", "column": "shard"}])).unwrap();
+    let mut sh = Shaper::new(cols, false)
+        .unwrap()
+        .with_quality(&rules, &[])
+        .unwrap();
+    assert_eq!(sh.push(&json!({})).unwrap(), PushOutcome::Appended);
+    let report = sh.quality_report().unwrap();
+    let rule = &serde_json::to_value(&report).unwrap()["rules"][0];
+    assert_eq!(rule["failed"], json!(0), "{rule}");
+    assert_eq!(rule["checked"], json!(1), "{rule}");
+}
+
+#[test]
+fn every_file_a_pulled_source_names_is_a_file_field() {
+    // A tripwire, not a proof: a field of the spec's structs (`pull.rs`, `spec.rs`) whose name
+    // says it holds a file (`…_file`, `…_path`, `…_dir`, `…_cert`, `…_key`, `…_keytab`,
+    // `…_pem`), `pub` or `pub(crate)`. The console holds each `file_fields` lists to its
+    // directories, so a new such field fails here until `file_fields` lists it (or it is shown
+    // not to be a file a pulled source reads) and this list names it. A file field named
+    // otherwise, or declared outside these two files, it does not see.
+    let mut found = Vec::new();
+    for (file, text) in [
+        ("pull.rs", include_str!("pull.rs")),
+        ("spec.rs", include_str!("spec.rs")),
+    ] {
+        found.extend(file_named_fields(file, text));
+    }
+    found.sort();
+    // The files a pulled source reads: `file_fields` lists each (checked below).
+    let pulled = [
+        "pull.rs: DbSourceSpec.ca_file",
+        "pull.rs: KafkaRegistry.ca_file",
+        "pull.rs: KafkaTls.ca_file",
+    ];
+    // Named as files, but none a pulled source reads: `source.log` is refused by the console,
+    // which reads no log; `output.path` the console sets itself; `source.path` is a file
+    // dataset's input, not a pulled source's.
+    let not_pulled = [
+        "pull.rs: LogSourceSpec.path",
+        "spec.rs: OutputSpec.path",
+        "spec.rs: SourceSpec.path",
+    ];
+    let mut known: Vec<&str> = pulled.iter().chain(&not_pulled).copied().collect();
+    known.sort();
+    assert_eq!(
+        found, known,
+        "a field named as a file is in neither list: a file a pulled source reads goes in \
+         `pulled` and in `SourceSpec::file_fields`; any other in `not_pulled`, with why"
+    );
+    // And each is listed where it is set.
+    let source = |yaml: &str| {
+        DatasetSpec::parse(&format!(
+            "dataset: d\nsource:\n{yaml}output: {{ format: iceberg, path: t }}\n"
+        ))
+        .unwrap()
+        .source
+    };
+    let kafka = source(
+        "  kafka:\n    brokers: [b:9092]\n    topic: t\n    format: avro\n    tls: { ca_file: a.pem }\n    registry: { url: 'https://r:8081', ca_file: b.pem }\n",
+    );
+    assert_eq!(
+        kafka.file_fields(),
+        [
+            ("source.kafka.tls.ca_file".to_string(), "a.pem".to_string()),
+            (
+                "source.kafka.registry.ca_file".to_string(),
+                "b.pem".to_string()
+            ),
+        ]
+    );
+    for kind in ["mysql", "postgres"] {
+        let db = source(&format!(
+            "  {kind}:\n    url: {kind}://app@db/shop\n    table: orders\n    cursor: id\n    strict: true\n    ca_file: c.pem\n"
+        ));
+        assert_eq!(
+            db.file_fields(),
+            [(format!("source.{kind}.ca_file"), "c.pem".to_string())]
+        );
+    }
+}
+
+/// The fields of `text`'s structs whose names say they hold a file, `pub` or `pub(crate)`, as
+/// `<file>: <struct>.<field>`.
+fn file_named_fields(file: &str, text: &str) -> Vec<String> {
+    const SUFFIXES: [&str; 7] = ["_file", "_path", "_dir", "_cert", "_key", "_keytab", "_pem"];
+    const NAMES: [&str; 4] = ["file", "path", "cert", "keytab"];
+    let mut found = Vec::new();
+    let mut item = "";
+    // Inside a struct's body: from its `struct … {` line to the `}` at the struct's own
+    // indentation. Its fields are read whatever their visibility (`pub`, `pub(…)` or none:
+    // serde fills a private one as well); a line outside one (a function's parameters, a
+    // `let`) is never taken for a field. Not seen: a struct whose `{` is on a later line (after
+    // a `where`), and an enum variant's fields; the spec's types have neither today.
+    let mut body: Option<usize> = None;
+    for line in text.lines() {
+        let l = line.trim_start();
+        let indent = line.len() - l.len();
+        // `pub`, or `pub(` anything `)`, before the item or the field.
+        let bare = match l.strip_prefix("pub(") {
+            Some(rest) => rest.split_once(") ").map_or(l, |(_, after)| after),
+            None => l.strip_prefix("pub ").unwrap_or(l),
+        };
+        if let Some(rest) = bare.strip_prefix("struct ") {
+            item = rest
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            body = rest.trim_end().ends_with('{').then_some(indent);
+        } else if body == Some(indent) && l.starts_with('}') {
+            body = None;
+        } else if let Some((name, _)) = bare.split_once(':').filter(|_| body.is_some()) {
+            if !name.contains(' ')
+                && (NAMES.contains(&name) || SUFFIXES.iter().any(|s| name.ends_with(s)))
+            {
+                found.push(format!("{file}: {item}.{name}"));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_file_field_tripwire_sees_every_field_of_a_struct_and_every_file_like_name() {
+    let text = "pub struct Tls {\n    #[serde(default)]\n    pub(crate) client_key: Option<String>,\n    pub key: Option<String>,\n    pub keys: bool,\n    pub ca_file: Option<String>,\n    /// path: a doc line\n    path: String,\n    pub(super) cert: String,\n    pub(in crate::spec) keytab: String,\n    map: std::collections::BTreeMap<\n        String,\n        u8,\n    >,\n    pem_file: String,\n    sizes: [u8; {\n        8\n    }],\n    ca_path: String,\n}\npub fn local_path(\n    ca_file: &str,\n) -> String {\n    let key_path: &str = ca_file;\n}\nstruct Unit;\n    cert: u8,\n";
+    assert_eq!(
+        file_named_fields("x.rs", text),
+        [
+            "x.rs: Tls.client_key",
+            "x.rs: Tls.ca_file",
+            "x.rs: Tls.path",
+            "x.rs: Tls.cert",
+            "x.rs: Tls.keytab",
+            "x.rs: Tls.pem_file",
+            "x.rs: Tls.ca_path"
+        ]
+    );
 }

@@ -139,7 +139,27 @@ impl Position {
             ))
         };
         if let Some(at) = v.get("at") {
-            Cursor::of(at).ok_or_else(bad)?;
+            // A partitioned log's position (a Kafka topic): the next offset of each partition,
+            // and the turn (a partition) the next run begins at; or, as first written, the
+            // offsets alone.
+            let offsets = |o: &Value| {
+                o.as_object()
+                    .is_some_and(|m| !m.is_empty() && m.values().all(|o| o.as_i64().is_some()))
+            };
+            let partitioned = match at.get("offsets") {
+                Some(o) => {
+                    let keys_known = at
+                        .as_object()
+                        .is_some_and(|m| m.keys().all(|k| k == "offsets" || k == "turn"));
+                    keys_known
+                        && offsets(o)
+                        && at.get("turn").map_or(true, |t| t.as_i64().is_some())
+                }
+                None => offsets(at),
+            };
+            if !partitioned {
+                Cursor::of(at).ok_or_else(bad)?;
+            }
             return Ok(Position::At(at.clone()));
         }
         match (v.get("inside"), v.get("after")) {
@@ -211,6 +231,40 @@ pub struct Progress {
     pub skipped: u64,
     /// The run stopped at a bound before the source's end.
     pub bounded: bool,
+    /// Offsets the run went past because the source no longer held them (a `format: raw`
+    /// topic's records that retention let go before the table read them), in the order found.
+    pub holes: Vec<Hole>,
+    /// How the records read were timestamped (a topic's `CreateTime` or `LogAppendTime`),
+    /// each kind once, in the order first read. Empty when the source does not say.
+    pub timestamp_types: Vec<String>,
+}
+
+/// A run of offsets lost from one partition: `from` the first the table had not read, to
+/// `to`, the first the partition still held (`from..to`, `to` not lost).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Hole {
+    pub partition: i32,
+    pub from: i64,
+    pub to: i64,
+}
+
+impl Progress {
+    /// What a `format: raw` copy's commit records about the run, in its snapshot summary:
+    /// the holes it went past (`shapeshift.copy.holes`, `[{"partition", "from", "to"}]`, `[]`
+    /// for none) and how its records were timestamped (`shapeshift.copy.timestamp-types`,
+    /// comma-separated, empty when it read none).
+    pub fn copy_summary(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "shapeshift.copy.holes".into(),
+                serde_json::to_string(&self.holes).unwrap_or_else(|_| "[]".into()),
+            ),
+            (
+                "shapeshift.copy.timestamp-types".into(),
+                self.timestamp_types.join(","),
+            ),
+        ]
+    }
 }
 
 /// The position rules, applied to one run.
@@ -866,6 +920,22 @@ mod tests {
             assert_eq!(Position::from_json(&p.to_json()).unwrap(), p);
         }
         assert!(Position::from_json(&json!({"at": [1]})).is_err());
+        // A partitioned log's: its offsets and its turn, or, as first written, the offsets alone.
+        for v in [
+            json!({"at": {"offsets": {"0": 31, "1": 26}, "turn": 1}}),
+            json!({"at": {"offsets": {"0": 31}}}),
+            json!({"at": {"0": 31, "1": 26}}),
+        ] {
+            assert_eq!(Position::from_json(&v).unwrap().to_json(), v);
+        }
+        for v in [
+            json!({"at": {"offsets": {}, "turn": 1}}),
+            json!({"at": {"offsets": {"0": "31"}}}),
+            json!({"at": {"offsets": {"0": 31}, "turn": "1"}}),
+            json!({"at": {"offsets": {"0": 31}, "epochs": {"0": 4}}}),
+        ] {
+            assert!(Position::from_json(&v).is_err(), "{v}");
+        }
         // Ids past 2^53 keep their order.
         let big = 9_007_199_254_740_993u64;
         let mut t = Tracker::new(

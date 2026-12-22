@@ -13,6 +13,18 @@
     "from": "now-24h",
     "to": "now"
   },
+  "links": [
+    {
+      "type": "dashboards",
+      "tags": [
+        "shapeshift"
+      ],
+      "asDropdown": true,
+      "title": "shapeshift",
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
   "templating": {
     "list": [
       {

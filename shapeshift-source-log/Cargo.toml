@@ -1,0 +1,22 @@
+# shapeshift-source-log — a log of sealed segments on a disk: what a console's connector writes
+# (each sealed spool a segment, numbered from where the log ends), and `source.log`, which reads
+# it from the sequence number the table records. Behind the CLI's `log` feature for reading; the
+# console's connectors write with it.
+[package]
+name = "shapeshift-source-log"
+description = "shapeshift's log: sealed segments of records on a disk, written by a connector and read from the position the Iceberg table records."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shapeshift-core = { workspace = true }
+serde_json = { workspace = true }
+# The log's id, made once with the log.
+uuid = { workspace = true }
+
+# Which errors of a hard link mean the file system has none (a seal then renames).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

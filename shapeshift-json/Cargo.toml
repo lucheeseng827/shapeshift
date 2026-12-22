@@ -16,3 +16,10 @@ csv = { workspace = true }
 quick-xml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# Avro input (`format: avro`): its codecs and logical types, all pure Rust and already in this
+# workspace's lock.
+miniz_oxide = { workspace = true }
+snap = { workspace = true }
+ruzstd = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }

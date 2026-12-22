@@ -1,0 +1,19 @@
+# Module 4: track 02.7's REST endpoint, in the console. Its token is in ORDERS_API_TOKEN, which is
+# not named SHAPESHIFT_…, so a console refuses it unless started with --allow-env ORDERS_API_TOKEN.
+dataset: api_orders
+source:
+  http:
+    url: http://api:8080/v1/orders
+    auth: { bearer_env: ORDERS_API_TOKEN }   # the token is in the environment, never here
+    query: { size: "3" }                      # sent on the first request
+    records: data.items                       # where each page's records are
+    paging: { next: links.next }              # the next page's URL, from the body
+    incremental: { param: updated_since, from: updated_at, order: asc, tiebreak: id }
+output:
+  format: iceberg
+  path: outputs/api_orders
+  merge_on: [id]                              # a record read again upserts onto itself
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: amount, type: float64 }
+  - { name: updated_at, type: timestamp }

@@ -77,6 +77,11 @@ fn a_run_writes_its_numbers_and_a_failed_one_keeps_the_last_success() {
     let end = sample(&text, "shapeshift_run_last_end_timestamp_seconds", L).unwrap();
     assert_eq!(success, end);
     assert!(sample(&text, "shapeshift_run_last_duration_seconds", L).is_some());
+    // What the run cost: its CPU time and its peak memory, from the operating system.
+    if cfg!(unix) {
+        assert!(sample(&text, "shapeshift_run_last_cpu_seconds", L).unwrap() >= 0.0);
+        assert!(sample(&text, "shapeshift_run_last_peak_memory_bytes", L).unwrap() > 1e6);
+    }
     assert!(
         text.contains("# TYPE shapeshift_run_last_exit_status gauge\n"),
         "{text}"
@@ -182,7 +187,7 @@ fn a_table_command_writes_its_status_without_a_dataset_label() {
         sample(
             &text,
             "shapeshift_run_last_exit_status",
-            "{command=\"compact\"}"
+            &format!("{{table=\"{}\",command=\"compact\"}}", table.display())
         ),
         Some(0.0),
         "{text}"
@@ -345,7 +350,7 @@ fn expire_writes_its_status() {
         sample(
             &text,
             "shapeshift_run_last_exit_status",
-            "{command=\"expire\"}"
+            &format!("{{table=\"{}\",command=\"expire\"}}", table.display())
         ),
         Some(0.0),
         "{text}"

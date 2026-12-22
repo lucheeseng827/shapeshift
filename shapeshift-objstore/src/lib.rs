@@ -49,10 +49,18 @@
 //! [`compact_iceberg`] compacts an object-store table through the same seam, and
 //! [`expire_iceberg`] expires its old snapshots.
 
+mod add_files;
+mod adopt;
 mod catalog;
+pub mod log;
+pub use add_files::{add_files_iceberg, add_files_in_catalog};
+pub use adopt::{
+    adopt_in_catalog_checked, adopt_in_store, adopt_in_store_checked, adoption_marked,
+    check_rebuild_place, make_rebuild_like, rebuilds_in_catalog, rebuilds_in_store, RebuildInStore,
+};
 pub use catalog::{
-    CatalogAuth, CatalogConnection, CREDENTIAL_ENV, DEFAULT_SCOPE, OAUTH2_SERVER_URI_ENV,
-    SCOPE_ENV, TOKEN_ENV,
+    locations_from_vars, CatalogAuth, CatalogConnection, CREDENTIAL_ENV, DEFAULT_SCOPE,
+    LOCATIONS_ENV, OAUTH2_SERVER_URI_ENV, SCOPE_ENV, TOKEN_ENV,
 };
 #[cfg(test)]
 mod catalog_tests;
@@ -68,17 +76,17 @@ use tokio::io::AsyncReadExt;
 
 use shapeshift_core::{Compression, RecordBatch, Result, SchemaRef, ShapeError, Sink, SinkSummary};
 use shapeshift_iceberg::{
-    build_metadata_artifacts, catalog_commit, compact, continues_from, create_table_request,
-    current_manifest_list_key, decide_identity, earlier_attempt_summary,
+    build_metadata_artifacts, catalog_commit, check, compact, continues_from, create_table_request,
+    current_manifest_list, current_manifest_list_key, decide_identity, earlier_attempt_summary,
     ensure_partition_compatible, evolve_fields, expiry_commit, ice_fields_from_schema,
     is_elsewhere, join_location, main_snapshot, metadata_key, moved_on, parse_metadata_json,
     plan_expiry, plan_relocation, read_manifest_list, rebase_blocked, resolve_partition_fields,
     run_in, same_store, snapshot_of_run, snapshot_timestamp_ms, staged_paths, undecided_error,
-    validate_run_id, version_taken, warn_if_elsewhere, Anchors, CompactContext, CompactOptions,
-    CompactSummary, DeleteTarget, ExpireOptions, ExpireSummary, IceField, IcebergInfo, Identity,
-    MergeContext, MergeWriter, MetadataArtifacts, MetadataBuild, OldPlace, PartitionField,
-    PartitionedWriter, PriorTable, RelocateContext, RelocateOptions, RelocateSummary, RunSnapshot,
-    SnapshotTags, TableFiles, TableIdent,
+    validate_run_id, version_taken, warn_if_elsewhere, Anchors, CheckOptions, CheckOutcome,
+    CheckTable, CompactContext, CompactOptions, CompactSummary, DeleteTarget, ExpireOptions,
+    ExpireSummary, IceField, IcebergInfo, Identity, MergeContext, MergeWriter, MetadataArtifacts,
+    MetadataBuild, OldPlace, PartitionField, PartitionedWriter, PriorTable, RelocateContext,
+    RelocateOptions, RelocateSummary, RunSnapshot, SnapshotTags, TableFiles, TableIdent,
 };
 
 use crate::catalog::{backoff, CatalogOptions, Created, RestCatalog, Settled, CATALOG_TIMEOUT};
@@ -131,9 +139,97 @@ const SCHEMES: &[&str] = &[
 ];
 
 /// True if `s` is an object-store URL (`scheme://…` for a scheme we handle) rather
-/// than a local path. Used by the CLI to route `--output` to this sink.
+/// than a local path. Used by the CLI to route `--output` to this sink. A `file:/…` URL (one
+/// slash, as Iceberg's Java catalog gives a local warehouse's locations) is one too: it parses
+/// as the `file://` URL of the same path.
 pub fn is_object_url(s: &str) -> bool {
     matches!(s.split_once("://"), Some((scheme, _)) if SCHEMES.contains(&scheme))
+        || s.starts_with("file:/")
+}
+
+/// Whether [`build_store`] takes `dest` as a plain path on this machine (one from `/`), opened as
+/// its `file://` URL with `#` and `?` characters of its names. Anything else is parsed as a URL,
+/// where a fragment or a query is no part of the key (and a relative path is refused).
+pub(crate) fn is_plain_path(dest: &str) -> bool {
+    dest.starts_with('/')
+}
+
+/// The URL [`build_store`] opens `dest` as (Spark's `s3a://` and `s3n://` already read as
+/// `s3://`), and the key in its store. A plain path is its `file://` URL. Anything else is
+/// parsed as a URL, which resolves a `.` or `..` segment however it is spelled (`%2e` too, and
+/// after a `\` in a `file:` URL); the key is its path percent-decoded, where an empty, `.` or
+/// `..` part is refused.
+fn opened(dest: &str) -> Result<(url::Url, ObjPath)> {
+    // A table at a local path (a catalog's table registered by its path) is the same place
+    // as its `file://` URL. A catalog's `location` reaches here too: a plain path opens the
+    // local filesystem, as a `file://` location does. A write through the catalog takes one
+    // as the catalog gives it only while no places are named (`CatalogConnection::locations`;
+    // no place is a plain path, `StorePlace::of`), and an adoption and the prune over a log
+    // refuse one always. Every other destination is passed to its store's builder as given.
+    let url = match is_plain_path(dest) {
+        true => url::Url::from_file_path(dest)
+            .map_err(|()| sink_err(format!("bad local path {dest:?}")))?,
+        false => {
+            url::Url::parse(dest).map_err(|e| sink_err(format!("bad output URL {dest:?}: {e}")))?
+        }
+    };
+    let key = ObjPath::from_url_path(url.path()).map_err(sink_err)?;
+    Ok((url, key))
+}
+
+/// Where in which store the URL of a directory is, read as [`build_store`] opens it, so that one
+/// place is under another exactly when what is written under the first lands under the second.
+#[derive(Debug, PartialEq)]
+pub(crate) struct StorePlace {
+    /// The scheme, user, host and port: a bucket (`s3://bucket`), an Azure container and account
+    /// (`abfss://container@account…`); for `file:`, none (a `file:` URL with a host is no place).
+    store: (String, String, Option<String>, Option<u16>),
+    /// The key in that store.
+    key: ObjPath,
+}
+
+impl StorePlace {
+    /// The place `url` names. None for a plain path, a scheme no store has, a URL that does not
+    /// parse or carries a query or a fragment, a `file:` URL with a host (the local filesystem
+    /// opens its path and drops the host, so no host names a place), and a key [`opened`]
+    /// refuses or with a part holding a `\` (one only `%5C` or a store other than `file:`
+    /// keeps).
+    pub(crate) fn of(url: &str) -> Option<StorePlace> {
+        let as_s3 = same_store(url);
+        if !is_object_url(&as_s3) {
+            return None;
+        }
+        let (url, key) = opened(&as_s3).ok()?;
+        let host = url.host_str().filter(|h| !h.is_empty());
+        if url.query().is_some()
+            || url.fragment().is_some()
+            || (url.scheme() == "file" && host.is_some())
+            || key.parts().any(|p| p.as_ref().contains('\\'))
+        {
+            return None;
+        }
+        let store = (
+            url.scheme().to_string(),
+            url.username().to_string(),
+            host.map(str::to_string),
+            url.port(),
+        );
+        Some(StorePlace { store, key })
+    }
+
+    /// Whether this names a directory, not a whole store: a bucket or a container at least, and
+    /// for `file:` a directory below `/`.
+    pub(crate) fn is_directory(&self) -> bool {
+        match self.store.0.as_str() {
+            "file" => self.key.parts().next().is_some(),
+            _ => self.store.2.is_some(),
+        }
+    }
+
+    /// Whether this is `place` or lies under it, part by part.
+    pub(crate) fn under(&self, place: &StorePlace) -> bool {
+        self.store == place.store && self.key.prefix_matches(&place.key)
+    }
 }
 
 /// Build an `ObjectStore` + object key from a URL, honoring the standard
@@ -143,18 +239,7 @@ fn build_store(dest: &str) -> Result<(Arc<dyn ObjectStore>, ObjPath)> {
     // keeps that spelling): opened as `s3://`, while the paths written keep the table's own.
     let as_s3 = same_store(dest);
     let dest: &str = &as_s3;
-    // A table at a local path (a catalog's table registered by its path) is the same place
-    // as its `file://` URL. A catalog's `location` reaches here too, and is trusted as the
-    // catalog is: a plain path opens the local filesystem, as a `file://` location already
-    // did. Every other destination is passed to its store's builder as it was given.
-    let url = match dest.starts_with('/') {
-        true => url::Url::from_file_path(dest)
-            .map_err(|()| sink_err(format!("bad local path {dest:?}")))?,
-        false => {
-            url::Url::parse(dest).map_err(|e| sink_err(format!("bad output URL {dest:?}: {e}")))?
-        }
-    };
-    let key = ObjPath::from_url_path(url.path()).map_err(sink_err)?;
+    let (url, key) = opened(dest)?;
     let store: Arc<dyn ObjectStore> = match url.scheme() {
         "s3" => Arc::new(
             object_store::aws::AmazonS3Builder::from_env()
@@ -591,6 +676,222 @@ async fn get_bytes(store: &Arc<dyn ObjectStore>, key: &ObjPath) -> Result<Vec<u8
     Ok(res.bytes().await.map_err(sink_err)?.to_vec())
 }
 
+/// A file directly under a directory, as its store lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedFile {
+    /// Its name in the directory (the key's last segment).
+    pub name: String,
+    /// When it was last written, by the store's clock, in milliseconds since the epoch.
+    pub modified_ms: i64,
+    pub size: u64,
+}
+
+/// The files directly under `dir` (an object-store URL or a local path; one level, no
+/// subdirectory's), with when each was last written. Empty for a directory that is not there:
+/// a store has no directories, only keys under a prefix.
+pub fn list_files(dir: &str) -> Result<Vec<ListedFile>> {
+    let (store, key) = build_store(dir)?;
+    block_on(async move {
+        let listed = match store.list_with_delimiter(Some(&key)).await {
+            Ok(l) => l.objects,
+            Err(object_store::Error::NotFound { .. }) => Vec::new(),
+            Err(e) => return Err(client_err(e)),
+        };
+        Ok(listed
+            .into_iter()
+            .filter_map(|o| {
+                Some(ListedFile {
+                    name: o.location.filename()?.to_string(),
+                    modified_ms: o.last_modified.timestamp_millis(),
+                    size: o.size,
+                })
+            })
+            .collect())
+    })
+}
+
+/// A file's bytes (an object-store URL or a local path), `None` when it is not there. A file
+/// past `max` bytes is refused rather than read whole.
+pub fn read_file(url: &str, max: u64) -> Result<Option<Vec<u8>>> {
+    match read_file_within(url, max)? {
+        Within::Missing => Ok(None),
+        Within::Bytes(bytes) => Ok(Some(bytes)),
+        Within::Past(size) => Err(sink_err(format!(
+            "{url} is {size} bytes, past the {max} read here"
+        ))),
+    }
+}
+
+/// What [`read_file_within`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Within {
+    /// No file there.
+    Missing,
+    /// The file's bytes, `max` of them at most.
+    Bytes(Vec<u8>),
+    /// A file past `max` bytes, by its size: its bytes are not read.
+    Past(u64),
+}
+
+/// [`read_file`], a file past `max` bytes told by its size ([`Within::Past`]) rather than
+/// refused. One request: its answer gives the size before the body, and a body past `max` is
+/// dropped unread, which closes it.
+pub fn read_file_within(url: &str, max: u64) -> Result<Within> {
+    let (store, key) = build_store(url)?;
+    block_on(async move {
+        let got = match store.get(&key).await {
+            Ok(g) => g,
+            Err(object_store::Error::NotFound { .. }) => return Ok(Within::Missing),
+            Err(e) => return Err(client_err(e)),
+        };
+        if got.meta.size > max {
+            return Ok(Within::Past(got.meta.size));
+        }
+        Ok(Within::Bytes(
+            got.bytes().await.map_err(client_err)?.to_vec(),
+        ))
+    })
+}
+
+/// What [`put_once`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutOnce {
+    /// The file was not there, and now holds these bytes.
+    Written,
+    /// The file was there already, holding these exact bytes: nothing was written.
+    AlreadyThere,
+}
+
+/// Write `bytes` to `url` (an object-store URL or a local path) once, never over another
+/// file: a conditional create (`If-None-Match: *` on S3). A file already there with the same
+/// bytes is [`PutOnce::AlreadyThere`], so writing again is safe; one with other bytes is an
+/// error, and is left as it is. A put whose outcome is unknown (an error after the store may
+/// have applied it) is read back before it is called either.
+pub fn put_once(url: &str, bytes: &[u8]) -> Result<PutOnce> {
+    let (store, key) = build_store(url)?;
+    let payload = bytes::Bytes::copy_from_slice(bytes);
+    block_on(async move {
+        let opts = object_store::PutOptions {
+            mode: object_store::PutMode::Create,
+            ..Default::default()
+        };
+        let err = match store.put_opts(&key, payload.clone().into(), opts).await {
+            Ok(_) => return Ok(PutOnce::Written),
+            Err(e) => e,
+        };
+        let there = match store.get(&key).await {
+            // A file of another size holds other bytes: never read whole to say so.
+            Ok(r) if r.meta.size != payload.len() as u64 => {
+                return Err(sink_err(format!(
+                    "{url} is there already, holding other bytes ({} of them): it is left as \
+                     it is",
+                    r.meta.size
+                )))
+            }
+            Ok(r) => Some(r.bytes().await.map_err(client_err)?),
+            Err(object_store::Error::NotFound { .. }) => None,
+            Err(e) => return Err(client_err(e)),
+        };
+        match there {
+            Some(b) if b[..] == payload[..] => Ok(match err {
+                object_store::Error::AlreadyExists { .. } => PutOnce::AlreadyThere,
+                _ => PutOnce::Written,
+            }),
+            Some(_) => Err(sink_err(format!(
+                "{url} is there already, holding other bytes: it is left as it is"
+            ))),
+            None => Err(sink_err(format!("writing {url}: {err}"))),
+        }
+    })
+}
+
+/// Write `bytes` to `url` (an object-store URL or a local path), over whatever is there: a put
+/// is whole or not at all.
+pub fn put_file(url: &str, bytes: &[u8]) -> Result<()> {
+    let (store, key) = build_store(url)?;
+    let bytes = bytes.to_vec();
+    block_on(async move {
+        put_bytes(&store, &key, bytes)
+            .await
+            .map_err(|e| sink_err(format!("writing {url}: {e}")))
+    })
+}
+
+/// Write `bytes` to `url` (an object-store URL or a local path) only where no file is there: a
+/// conditional create (`If-None-Match: *` on S3). `true` if this wrote it, `false` if a file was
+/// there already, which is left as it is, whatever it holds. A put the client retried after its
+/// first attempt landed (its answer lost) is `false` too, the file there this call's own. A put
+/// whose outcome is unknown is an error: whether a file is there then is not told.
+pub fn create_file(url: &str, bytes: &[u8]) -> Result<bool> {
+    let (store, key) = build_store(url)?;
+    let payload = bytes::Bytes::copy_from_slice(bytes);
+    block_on(create_in(&store, &key, url, payload))
+}
+
+/// [`create_file`] in `store`, at `key` (`url`, as its errors name it).
+async fn create_in(
+    store: &Arc<dyn ObjectStore>,
+    key: &ObjPath,
+    url: &str,
+    payload: bytes::Bytes,
+) -> Result<bool> {
+    let opts = object_store::PutOptions {
+        mode: object_store::PutMode::Create,
+        ..Default::default()
+    };
+    match store.put_opts(key, payload.into(), opts).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+        // A store that cannot create only where nothing is (S3 with conditional puts turned
+        // off, `AWS_CONDITIONAL_PUT=disabled`): said as that, not as a failed write.
+        Err(e @ object_store::Error::NotImplemented { .. }) => Err(sink_err(format!(
+            "writing {url}: this store does not honour conditional creates, which this file \
+             needs (it is written only where none is, as a table's commits are): {e}"
+        ))),
+        Err(e) => Err(sink_err(format!("writing {url}: {e}"))),
+    }
+}
+
+/// Delete the file at `url` (an object-store URL or a local path); one not there is gone
+/// already.
+pub fn delete_file(url: &str) -> Result<()> {
+    let (store, key) = build_store(url)?;
+    block_on(async move {
+        match store.delete(&key).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(sink_err(format!("deleting {url}: {e}"))),
+        }
+    })
+}
+
+/// Up to `n` keys under `dir` (an object-store URL or a local path), at any depth, relative to
+/// it: whether anything is there, and what.
+pub fn objects_under(dir: &str, n: usize) -> Result<Vec<String>> {
+    let (store, key) = build_store(dir)?;
+    block_on(async move {
+        let prefix = if key.as_ref().is_empty() {
+            String::new()
+        } else {
+            format!("{key}/")
+        };
+        let mut out = Vec::new();
+        let mut listed = store.list(Some(&key));
+        while out.len() < n {
+            match std::future::poll_fn(|cx| listed.as_mut().poll_next(cx)).await {
+                None => break,
+                Some(Err(object_store::Error::NotFound { .. })) => break,
+                Some(Err(e)) => return Err(client_err(e)),
+                Some(Ok(meta)) => {
+                    if let Some(rel) = meta.location.as_ref().strip_prefix(&prefix) {
+                        out.push(rel.to_string());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+
 /// Fetch an object as text, returning `None` if it does not exist (so append can detect
 /// "no table here yet" without treating a missing `version-hint.text` as an error).
 async fn get_opt_text(store: &Arc<dyn ObjectStore>, key: &ObjPath) -> Result<Option<String>> {
@@ -670,6 +971,32 @@ fn find_run_at(
     })
 }
 
+/// The current metadata of the table at `url`; `None` when there is no table.
+pub fn table_metadata(url: &str) -> Result<Option<serde_json::Value>> {
+    let (store, base_key) = build_store(url)?;
+    block_on(async move {
+        let Some(version) = store_version(&store, &base_key).await? else {
+            return Ok(None);
+        };
+        get_opt_metadata(&store, &base_key, version).await
+    })
+}
+
+/// The current metadata of `table` (`namespace.name`) in the REST catalog `catalog`; `None`
+/// when the catalog has no such table.
+pub fn table_metadata_in_catalog(
+    catalog: &CatalogConnection,
+    table: &str,
+) -> Result<Option<serde_json::Value>> {
+    let ident = TableIdent::parse(table)?;
+    let timeout = CatalogOptions::default().timeout;
+    let loaded = block_on(async move {
+        let catalog = RestCatalog::connect(catalog, timeout).await?;
+        catalog.load(&ident).await
+    })?;
+    Ok(loaded.map(|t| t.metadata))
+}
+
 /// The position the Iceberg table at `url` (a table location in an object store) records
 /// for a `kind` source; `None` with no table, or none recorded.
 pub fn source_position(url: &str, kind: &str) -> Result<Option<serde_json::Value>> {
@@ -732,9 +1059,11 @@ pub fn find_run_in_catalog(
 /// A commit that did not go through.
 struct NotCommitted {
     error: ShapeError,
-    /// Another writer's metadata holds the version, so no committed snapshot names this
-    /// write's staged objects and they can be removed. When the outcome is unknown, they
-    /// stay: an orphan costs storage, a deleted file of a committed snapshot breaks reads.
+    /// Another writer's metadata holds the version, or this write's own was taken back, so no
+    /// committed snapshot names this write's staged objects and they can be removed. When the
+    /// outcome is unknown, or a metadata file of this write's is still there (a take-back that
+    /// could not delete it), they stay: an orphan costs storage, a deleted file of a committed
+    /// snapshot breaks reads. Every caller fails either way; none reads it as committed.
     refused: bool,
 }
 
@@ -746,7 +1075,42 @@ struct NotCommitted {
 /// retried, and the retry finds the file and fails as `AlreadyExists`; a timeout can come
 /// back for a put that landed. So on any error the key is read back, and if it holds these
 /// exact bytes — which carry this write's own snapshot id — the commit stands.
+///
+/// A table being adopted (a rebuild with its adoption's marker, SPEC §5c) takes no commit:
+/// the adoption read it once its marker was made, and adopts that. Only a rebuild is ever
+/// adopted (a table directly under a `resync/`, [`adopt::is_rebuild`]), so only its commits
+/// look: for the marker first, one `HEAD` per commit (its write's sink looks once more as it
+/// opens, so that a refusal comes before it stages a file); an adoption's own claim of the
+/// rebuild is published past it ([`publish_metadata_unguarded`]). A commit to a rebuild that
+/// lands after its adoption's claim, which the adoption did not read, is taken back
+/// ([`adopt::take_back_if_adopted`]). A table elsewhere commits with neither look.
 async fn publish_metadata(
+    store: &Arc<dyn ObjectStore>,
+    base_key: &ObjPath,
+    version: u64,
+    bytes: Vec<u8>,
+) -> std::result::Result<(), NotCommitted> {
+    let rebuild = adopt::is_rebuild(base_key);
+    if rebuild {
+        adopt::refuse_if_adopted(store, base_key)
+            .await
+            .map_err(|error| NotCommitted {
+                error,
+                refused: true,
+            })?;
+    }
+    // A rebuild's commit keeps its bytes for the look after: whether the adoption read it.
+    let held = rebuild.then(|| bytes.clone());
+    publish_metadata_unguarded(store, base_key, version, bytes).await?;
+    match held {
+        Some(bytes) => adopt::take_back_if_adopted(store, base_key, version, &bytes).await,
+        None => Ok(()),
+    }
+}
+
+/// [`publish_metadata`] without looking for an adoption's marker: an adoption's claim of its
+/// rebuild, which has one.
+async fn publish_metadata_unguarded(
     store: &Arc<dyn ObjectStore>,
     base_key: &ObjPath,
     version: u64,
@@ -925,6 +1289,7 @@ impl Sink for ObjectStoreParquetSink {
             snapshot_id: None,
             rebases: 0,
             earlier_attempt: false,
+            overwrite: None,
         })
     }
 }
@@ -978,6 +1343,11 @@ pub struct ObjectStoreIcebergSink {
     /// A pulled source's position to commit with this write (see
     /// [`Sink::set_source_position`]).
     source: Option<(String, String)>,
+    /// What this write records about itself (see [`Sink::set_summary`]).
+    properties: Vec<(String, String)>,
+    /// Overwrite the partitions this write holds (see
+    /// [`ObjectStoreIcebergSink::overwrite_partitions`]).
+    overwrite: bool,
 }
 
 /// The catalog a sink commits through, the table, and the table's metadata as the write
@@ -1061,6 +1431,15 @@ impl ObjectStoreIcebergSink {
         // Fail fast on a bad URL / unsupported scheme; keep the built store for finish.
         let (store, base_key) = build_store(dest_url)?;
         let base_url = dest_url.trim_end_matches('/').to_string();
+        // A rebuild's commit looks for an adoption's marker; the look is made here too, so that a
+        // rebuild being adopted, or a store that refuses the look (on S3, a role without
+        // `s3:ListBucket` is answered 403 for a key that is not there), stops the write before it
+        // stages a file. The look at the commit is still the one that counts: an adoption may
+        // begin in between. A table that is no rebuild makes neither look.
+        if adopt::is_rebuild(&base_key) {
+            let (store, base_key) = (store.clone(), base_key.clone());
+            block_on(async move { adopt::refuse_if_adopted(&store, &base_key).await })?;
+        }
         let mut ice_fields = ice_fields_from_schema(&schema)?;
 
         // With `--append`, read the existing table and reconcile schema + partitioning up
@@ -1194,10 +1573,11 @@ impl ObjectStoreIcebergSink {
                         let request = create_table_request(&ident.name, fields, &parts);
                         match catalog.create(ident, &request).await? {
                             Created::Table(t) => t,
-                            // Created by another writer, or perhaps by this request: an
-                            // empty table either way, and this write goes to it.
+                            // Made by another writer, or perhaps by this request, and perhaps
+                            // written to since: loaded as any table the catalog has (one that
+                            // holds data is refused below unless this write appends).
                             Created::LoadIt(why) => {
-                                catalog.load(ident).await?.ok_or_else(|| {
+                                catalog.load_made(ident).await?.ok_or_else(|| {
                                     sink_err(format!(
                                         "{ident} could not be created ({why}), and the catalog \
                                      does not have it"
@@ -1286,7 +1666,35 @@ impl ObjectStoreIcebergSink {
             catalog: a.catalog,
             run_id: None,
             source: None,
+            properties: Vec::new(),
+            overwrite: false,
         })
+    }
+
+    /// Replace the partitions this write holds instead of appending to them, as
+    /// [`shapeshift_iceberg::IcebergSink::overwrite_partitions`] does. Planned against the
+    /// table this write loaded, so a commit another writer beats is not built again onto
+    /// theirs: the write is refused, and runs again.
+    pub fn overwrite_partitions(&mut self) -> Result<()> {
+        if self.merge.is_some() {
+            return Err(ShapeError::Sink(
+                "an overwrite of partitions replaces their rows; a merge (`merge_on`) keeps them \
+                 and replaces rows by key: use one or the other"
+                    .into(),
+            ));
+        }
+        if self.replaces.is_some() {
+            return Err(ShapeError::Sink(
+                "an overwrite of partitions writes onto the table (append); this sink replaces \
+                 it whole"
+                    .into(),
+            ));
+        }
+        if let Some(t) = &mut self.catalog {
+            t.max_rebases = 0;
+        }
+        self.overwrite = true;
+        Ok(())
     }
 
     /// Name the run this write belongs to. The id is recorded in the snapshot
@@ -1351,9 +1759,16 @@ impl ObjectStoreIcebergSink {
             let meta_text = get_text(&store, &child_key(&base_key, &metadata_key(version))).await?;
             let metadata: serde_json::Value = serde_json::from_str(&meta_text).map_err(sink_err)?;
             warn_if_elsewhere(&metadata, &base_url);
-            let mlist_key = current_manifest_list_key(&metadata)?;
-            let mlist_bytes = get_bytes(&store, &child_key(&base_key, &mlist_key)).await?;
-            let manifests = read_manifest_list(&mlist_bytes)?;
+            // A table made with no snapshot yet (a rebuild of a catalog's table, made with its
+            // schema before its first step writes) has no manifests.
+            let manifests = match current_manifest_list(&metadata)? {
+                None => Vec::new(),
+                Some(_) => {
+                    let mlist_key = current_manifest_list_key(&metadata)?;
+                    let mlist_bytes = get_bytes(&store, &child_key(&base_key, &mlist_key)).await?;
+                    read_manifest_list(&mlist_bytes)?
+                }
+            };
             Ok(Some(PriorTable {
                 metadata,
                 version,
@@ -1789,6 +2204,20 @@ impl Sink for ObjectStoreIcebergSink {
         Ok(())
     }
 
+    /// Only the keys [`shapeshift_core::SUMMARY_PREFIXES`] names: the rest of the summary
+    /// is the table's own.
+    fn set_summary(&mut self, properties: &[(String, String)]) -> Result<()> {
+        shapeshift_core::refuse_summary_keys(properties)?;
+        // Each call adds to what the write records; a key set again takes its new value.
+        for (k, v) in properties {
+            match self.properties.iter_mut().find(|(have, _)| have == k) {
+                Some(p) => p.1 = v.clone(),
+                None => self.properties.push((k.clone(), v.clone())),
+            }
+        }
+        Ok(())
+    }
+
     fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         let writer = self
             .writer
@@ -1871,6 +2300,21 @@ impl Sink for ObjectStoreIcebergSink {
                 }
             }
         };
+        // An overwrite reads the table's manifests for the files in the partitions it wrote.
+        let overwrite = match (&prior, self.overwrite) {
+            (Some(p), true) => {
+                let anchors = match &self.catalog {
+                    Some(_) => Anchors::at(&self.base_url),
+                    None => Anchors::of(&p.metadata),
+                };
+                let files = StoreFiles::open(&self.base_url, anchors)?;
+                Some(shapeshift_iceberg::plan_overwrite(&files, p, &data_files)?)
+            }
+            _ => None,
+        };
+        let overwrite_summary = overwrite
+            .as_ref()
+            .map(shapeshift_iceberg::OverwritePlan::summary);
         // The tombstone file goes up with the delete files, before the metadata names it.
         let deletes: Vec<(String, PathBuf)> = delete_files
             .iter()
@@ -1897,9 +2341,12 @@ impl Sink for ObjectStoreIcebergSink {
                 rebases: 0,
                 changes_order,
                 tombstones,
+                tombstones_none: false,
                 source: self.source.clone(),
+                properties: self.properties.clone(),
             },
             snapshot_id: Some(snapshot_id),
+            overwrite,
         })?;
         tracing::debug!(dest = %self.base_url, rows, files = uploads.len(), deletes = deletes.len(), "uploading iceberg table to object store");
         let (bytes, metadata_file, table_version, snapshot_id, rebases, earlier) = match &self
@@ -1920,6 +2367,17 @@ impl Sink for ObjectStoreIcebergSink {
             Some(target) => {
                 let files = rebuild_files.unwrap_or_default();
                 let rebuild = |prior: PriorTable, rebases: u32| {
+                    // An overwrite's plan is of the head it loaded (its target allows no
+                    // rebase, so this is not reached): rebuilt as an append onto another
+                    // head, it would leave the partitions' old rows live. Refused if it is.
+                    if self.overwrite {
+                        return Err(ShapeError::Conflict(
+                            "another writer committed to the table while this overwrite of \
+                             partitions ran: its plan is not rebased onto theirs. Nothing of \
+                             this run was published; run it again"
+                                .into(),
+                        ));
+                    }
                     // A source position was read from the head this write started on: a
                     // head another writer moved may hold a later one, which this write
                     // would take back. Run again from the new head instead.
@@ -1945,9 +2403,12 @@ impl Sink for ObjectStoreIcebergSink {
                             rebases,
                             changes_order: None,
                             tombstones: None,
+                            tombstones_none: false,
                             source: None,
+                            properties: Vec::new(),
                         },
                         snapshot_id: None,
+                        overwrite: None,
                     })
                 };
                 let done = commit_to_catalog(
@@ -1981,6 +2442,7 @@ impl Sink for ObjectStoreIcebergSink {
             snapshot_id: Some(snapshot_id),
             rebases,
             earlier_attempt: earlier,
+            overwrite: if earlier { None } else { overwrite_summary },
         })
     }
 }
@@ -2500,6 +2962,101 @@ fn expire_through_catalog(
     Ok(summary)
 }
 
+/// An object-store table's current metadata and its snapshot's manifests, as `check` and
+/// `sync verify` read them.
+fn store_table(url: &str) -> Result<(String, CheckTable)> {
+    let (store, base_key) = build_store(url)?;
+    let base_url = url.trim_end_matches('/').to_string();
+    let table = {
+        let store = store.clone();
+        let base_key = base_key.clone();
+        let base_url = base_url.clone();
+        block_on(async move {
+            let Some(version) = store_version(&store, &base_key).await? else {
+                return Err(sink_err(format!(
+                    "no Iceberg table at {base_url} (no metadata/version-hint.text)"
+                )));
+            };
+            let text = get_text(&store, &child_key(&base_key, &metadata_key(version))).await?;
+            let metadata: serde_json::Value = serde_json::from_str(&text).map_err(sink_err)?;
+            warn_if_elsewhere(&metadata, &base_url);
+            let manifests = match current_manifest_list(&metadata)? {
+                None => Vec::new(),
+                Some(_) => {
+                    let key = child_key(&base_key, &current_manifest_list_key(&metadata)?);
+                    read_manifest_list(&get_bytes(&store, &key).await?)?
+                }
+            };
+            Ok(CheckTable {
+                metadata,
+                manifests,
+            })
+        })?
+    };
+    Ok((base_url, table))
+}
+
+/// The live rows of an object-store table's current snapshot, a batch at a time
+/// ([`shapeshift_iceberg::for_each_live_batch`]): what `sync verify` compares.
+pub fn for_each_live_batch_iceberg(
+    url: &str,
+    each: impl FnMut(RecordBatch) -> Result<()>,
+) -> Result<SchemaRef> {
+    let (base_url, table) = store_table(url)?;
+    let files = StoreFiles::open(&base_url, Anchors::of(&table.metadata))?;
+    shapeshift_iceberg::for_each_live_batch(&files, &table.metadata, &table.manifests, each)
+}
+
+/// An object-store table to read: its files, and its current metadata with its snapshot's
+/// manifests. For a reader that looks at the metadata (its snapshots, their summaries, its
+/// partition spec) before it chooses what to read ([`shapeshift_iceberg::for_each_live_batch_where`]).
+pub fn open_iceberg(url: &str) -> Result<(StoreFiles, CheckTable)> {
+    let (base_url, table) = store_table(url)?;
+    let files = StoreFiles::open(&base_url, Anchors::of(&table.metadata))?;
+    Ok((files, table))
+}
+
+/// Check the rows of the table at `url` against `opts.rules` (`shapeshift check`): what
+/// [`check`](shapeshift_iceberg::check) reads, fetched from the store with ranged GETs. It
+/// reads the table and never writes it.
+pub fn check_iceberg(url: &str, opts: &CheckOptions) -> Result<CheckOutcome> {
+    let (base_url, table) = store_table(url)?;
+    let files = StoreFiles::open(&base_url, Anchors::of(&table.metadata))?;
+    check(&files, &table, opts)
+}
+
+/// [`check_iceberg`] for a table the REST catalog `catalog` names (`namespace.name`): its
+/// current metadata as the catalog has it, and its files where that metadata places them.
+pub fn check_in_catalog(
+    catalog: &CatalogConnection,
+    table: &str,
+    opts: &CheckOptions,
+) -> Result<CheckOutcome> {
+    let (_, t) = load_catalog_table(catalog, table, CatalogOptions::default())?;
+    let files = StoreFiles::open(&t.location, Anchors::at(&t.location))?;
+    check(
+        &files,
+        &CheckTable {
+            metadata: t.prior.metadata,
+            manifests: t.prior.manifests,
+        },
+        opts,
+    )
+}
+
+/// [`for_each_live_batch_iceberg`] of a table the REST catalog `catalog` names (`namespace.name`):
+/// its current snapshot's live rows, as the catalog has it, from its files where that metadata
+/// places them.
+pub fn for_each_live_batch_in_catalog(
+    catalog: &CatalogConnection,
+    table: &str,
+    each: impl FnMut(RecordBatch) -> Result<()>,
+) -> Result<SchemaRef> {
+    let (_, t) = load_catalog_table(catalog, table, CatalogOptions::default())?;
+    let files = StoreFiles::open(&t.location, Anchors::at(&t.location))?;
+    shapeshift_iceberg::for_each_live_batch(&files, &t.prior.metadata, &t.prior.manifests, each)
+}
+
 /// Read an Iceberg table's current metadata from an object store (via
 /// `version-hint.text`) and summarize it — the object-store analog of
 /// [`shapeshift_iceberg::inspect`].
@@ -2519,6 +3076,44 @@ pub fn inspect_iceberg(url: &str) -> Result<IcebergInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The schemes `shapeshift_iceberg::STORE_SCHEMES` lists, which other crates read to tell a
+    /// store's location (a resync's admission among them), are exactly those `build_store` opens
+    /// a store for, in any case it takes them: a scheme added to one and not the other fails
+    /// here. A store that is opened may still fail to build without its credentials; only the
+    /// refusal of the scheme itself counts.
+    #[test]
+    fn the_schemes_listed_as_a_stores_are_those_a_store_is_opened_for() {
+        // Every scheme a store might be named by, listed or not (so that one dropped from the
+        // list, or one `build_store` takes that the list lacks, is tried), and those listed.
+        let known = [
+            "s3", "s3a", "s3n", "gs", "gcs", "az", "azure", "abfs", "abfss", "adl", "file", "wasb",
+            "wasbs", "oss", "cos", "r2", "minio", "swift", "hdfs", "webhdfs", "http", "https",
+            "ftp", "sftp", "memory", "mem", "local", "s4", "gcs2", "abfsx",
+        ];
+        let names: std::collections::BTreeSet<String> = known
+            .iter()
+            .copied()
+            .chain(shapeshift_iceberg::STORE_SCHEMES.iter().copied())
+            .map(str::to_string)
+            .collect();
+        let candidates: Vec<String> = names
+            .iter()
+            .cloned()
+            .chain(names.iter().map(|s| s.to_ascii_uppercase()))
+            .collect();
+        for scheme in candidates {
+            let opened = match build_store(&format!("{scheme}://bucket/w/orders")) {
+                Ok(_) => true,
+                Err(e) => !e.to_string().contains("unsupported object-store scheme"),
+            };
+            assert_eq!(
+                opened,
+                shapeshift_iceberg::is_store_scheme(&scheme),
+                "{scheme}://"
+            );
+        }
+    }
 
     /// An error with a cause, as reqwest's "builder error" has.
     #[derive(Debug)]
@@ -2692,6 +3287,50 @@ mod tests {
         assert!(results[99].is_none());
     }
 
+    /// A store that refuses a conditional create (S3 with conditional puts turned off: the
+    /// client refuses it before any request) is said to, by name.
+    #[test]
+    fn a_create_on_a_store_without_conditional_creates_says_so() {
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::aws::AmazonS3Builder::new()
+                .with_bucket_name("lake")
+                .with_region("us-east-1")
+                .with_endpoint("http://127.0.0.1:9")
+                .with_allow_http(true)
+                .with_skip_signature(true)
+                .with_conditional_put(object_store::aws::S3ConditionalPut::Disabled)
+                .build()
+                .unwrap(),
+        );
+        let url = "s3://lake/t/resync/r1/log-start.json";
+        let err = block_on(create_in(
+            &store,
+            &ObjPath::from("t/resync/r1/log-start.json"),
+            url,
+            bytes::Bytes::from_static(b"{}"),
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(url) && err.contains("does not honour conditional creates"),
+            "{err}"
+        );
+    }
+
+    /// `create_file` writes only where nothing is: a second create, with other bytes, leaves
+    /// the first as it is and says so.
+    #[test]
+    fn a_create_leaves_a_file_already_there() {
+        let dir = tmp("create");
+        let url = format!("file://{}/t/start.json", dir.display());
+        assert!(create_file(&url, b"first").unwrap(), "written");
+        assert!(!create_file(&url, b"second").unwrap(), "one there already");
+        assert_eq!(std::fs::read(dir.join("t/start.json")).unwrap(), b"first");
+        delete_file(&url).unwrap();
+        assert!(create_file(&url, b"third").unwrap(), "written once gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn files_round_trip_on_both_sides_of_the_part_size() {
         let dir = tmp("roundtrip");
@@ -2737,8 +3376,10 @@ mod tests {
         /// A conditional create (`PutMode::Create`) fails: after the store applied it (a
         /// lost response), or before.
         create_fails: Option<Applied>,
-        /// Every read fails.
+        /// Every read of an object's bytes fails (a `HEAD` does not).
         get_fails: bool,
+        /// Every `HEAD` fails.
+        head_fails: bool,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2793,7 +3434,7 @@ mod tests {
             location: &ObjPath,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
-            if self.get_fails {
+            if (self.get_fails && !options.head) || (self.head_fails && options.head) {
                 return Err(object_store::Error::Generic {
                     store: "Counting",
                     source: "the read timed out".into(),
@@ -2899,7 +3540,9 @@ mod tests {
         let ours = br#"{"format-version":2,"ours":true}"#.to_vec();
         let publish = |store: &Arc<dyn ObjectStore>| {
             let (store, base, ours) = (store.clone(), base.clone(), ours.clone());
-            block_on(async move { Ok(publish_metadata(&store, &base, 3, ours).await) }).unwrap()
+            // The commit's own judgment, past the adoption's guard (below, its own test).
+            block_on(async move { Ok(publish_metadata_unguarded(&store, &base, 3, ours).await) })
+                .unwrap()
         };
         let key = child_key(&base, &metadata_key(3));
 
@@ -2943,6 +3586,68 @@ mod tests {
             "not a retry: {}",
             nc.error
         );
+    }
+
+    /// A rebuild carrying an adoption's marker takes no commit, and nor does one whose marker
+    /// cannot be looked for: both are refused before anything is put, so what the write staged
+    /// is taken back. Without a marker, the commit goes through. A table that is no rebuild
+    /// makes no look: its commit goes through though the store refuses every `HEAD`.
+    #[test]
+    fn a_table_being_adopted_takes_no_commit() {
+        let base = ObjPath::from("t/resync/r1");
+        let key = child_key(&base, &metadata_key(1));
+        let publish = |store: &Arc<dyn ObjectStore>| {
+            let (store, base) = (store.clone(), base.clone());
+            block_on(async move { Ok(publish_metadata(&store, &base, 1, b"{}".to_vec()).await) })
+                .unwrap()
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(Counting::default());
+        let marker = child_key(
+            &base,
+            &format!("metadata/{}", shapeshift_iceberg::ADOPTION_MARKER),
+        );
+        block_on(put_bytes(&store, &marker, b"{}".to_vec())).unwrap();
+        let nc = publish(&store).expect_err("refused");
+        assert!(nc.refused, "{}", nc.error);
+        assert!(
+            nc.error.to_string().contains("being adopted"),
+            "{}",
+            nc.error
+        );
+        assert!(!exists(&store, &key));
+
+        // Its marker gone (the adoption's clean-up finished), the commit goes through.
+        block_on(async { store.delete(&marker).await.map_err(sink_err) }).unwrap();
+        assert!(publish(&store).is_ok());
+        assert!(exists(&store, &key));
+
+        // A marker that cannot be looked for: refused, nothing put.
+        let counting = Arc::new(Counting {
+            head_fails: true,
+            ..Counting::default()
+        });
+        let store: Arc<dyn ObjectStore> = counting.clone();
+        let nc = publish(&store).expect_err("refused");
+        assert!(nc.refused, "{}", nc.error);
+        assert!(
+            nc.error.to_string().contains("cannot be told"),
+            "{}",
+            nc.error
+        );
+        assert_eq!(counting.puts.load(Ordering::SeqCst), 0);
+
+        // The table itself, no rebuild: no look, so a store that fails every `HEAD` (a role
+        // that may not list the bucket, say) takes its commit.
+        let table = ObjPath::from("t");
+        let committed = {
+            let (store, table) = (store.clone(), table.clone());
+            block_on(async move { Ok(publish_metadata(&store, &table, 1, b"{}".to_vec()).await) })
+                .unwrap()
+        };
+        if let Err(nc) = committed {
+            panic!("a table that is no rebuild was refused: {}", nc.error);
+        }
+        assert_eq!(counting.puts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -2991,8 +3696,8 @@ mod tests {
         let (result, kept) = run(&store);
         assert!(result.is_err() && kept, "{result:?}");
 
-        // Our own metadata in place but unreadable: an error, and the files stay. (This
-        // store fails every read, its own HEAD included, so ask the store behind it.)
+        // Our own metadata in place but unreadable: an error, and the files stay. (Asked of
+        // the store behind it, whose reads do not fail.)
         let counting = Arc::new(Counting {
             get_fails: true,
             ..Counting::default()

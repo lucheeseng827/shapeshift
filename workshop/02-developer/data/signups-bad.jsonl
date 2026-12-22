@@ -1,0 +1,3 @@
+{"id": 105, "user": {"name": "Barbara"}, "plan": "pro", "price": "19.99", "items": [], "signed_up": "2026-11-04T08:00:00Z", "trial_ends": "2026-12-04", "last_seen": "2026-11-04T08:00:00Z", "coupon": null, "adjust": 0}
+{"id": 106.5, "user": {"name": "Dennis"}, "plan": "free", "price": 0, "items": [], "signed_up": "2026-11-04T09:00:00Z", "trial_ends": "2026-12-04", "last_seen": "2026-11-04T09:00:00Z", "coupon": null, "adjust": 0}
+{"id": 107, "user": {"name": "Ken"}, "plan": "team", "price": 30, "items": [], "signed_up": "yesterday", "trial_ends": "2026-12-04", "last_seen": "2026-11-04T10:00:00Z", "coupon": null, "adjust": 0}

@@ -106,13 +106,19 @@ pub struct SnapshotCounts {
     /// Data files the snapshot removes, and every row they held (deleted ones included).
     pub removed_data_files: i64,
     pub removed_records: i64,
-    /// Delete files the snapshot removes, and the positions they deleted.
+    /// Position-delete files the snapshot removes, and the positions they deleted.
     pub removed_delete_files: i64,
     pub removed_position_deletes: i64,
+    /// Equality-delete files (another engine's) the snapshot removes, and the rows they hold.
+    pub removed_equality_delete_files: i64,
+    pub removed_equality_deletes: i64,
     pub total_data_files: i64,
     pub total_records: i64,
     pub total_delete_files: i64,
     pub total_position_deletes: i64,
+    /// Another engine's equality deletes the table carries: shapeshift writes none, and only a
+    /// compaction removes them.
+    pub total_equality_deletes: i64,
     /// The snapshot rewrites files without changing the table's rows (a compaction).
     pub replace: bool,
 }
@@ -142,9 +148,16 @@ pub struct SnapshotTags {
     /// A change feed's merge that rewrote the table's tombstones: the file it wrote
     /// ([`crate::tombstones`]). Absent, the snapshot names the file the table already had.
     pub tombstones: Option<TombstoneRef>,
+    /// The snapshot says the table has no tombstones from it on, rather than naming the file it
+    /// had: an adoption of a rebuild that has none (`crate::adopt`). Recorded as an empty
+    /// `shapeshift.tombstones`, so the walk back to the table's earlier tombstones stops here.
+    pub tombstones_none: bool,
     /// A pulled source's position after this write: its kind and the position's JSON,
     /// recorded as `shapeshift.source.<kind>` ([`SOURCE_KEY_PREFIX`]).
     pub source: Option<(String, String)>,
+    /// What the write says of itself: its quality rules' counts (`shapeshift.quality.*`).
+    /// Unlike a source's position, never carried forward: each says what its own write held.
+    pub properties: Vec<(String, String)>,
 }
 
 /// The prefix of the snapshot summary key holding a pulled source's position: the key is
@@ -152,6 +165,17 @@ pub struct SnapshotTags {
 /// snapshot written onto the table carries it forward, so expiring the snapshot that wrote
 /// it, or another writer's append, loses nothing.
 pub const SOURCE_KEY_PREFIX: &str = "shapeshift.source.";
+
+/// The prefix of the snapshot summary keys a `sync` step records (`shapeshift.sync.seed`, its
+/// seed's position; `shapeshift.sync.state`). Carried forward as a source's position is, so a
+/// sync's state outlives the snapshot that wrote it.
+pub const SYNC_KEY_PREFIX: &str = "shapeshift.sync.";
+
+/// A `sync` key's value as the table's current state records it: the nearest snapshot in the
+/// current snapshot's ancestry that has it. `None`: none does.
+pub fn table_sync_value(meta: &Value, key: &str) -> Option<String> {
+    nearest_summary(meta, key).and_then(|s| s[key].as_str().map(str::to_string))
+}
 
 /// Refuse a source kind that would not make a plain summary key.
 pub fn validate_source_kind(kind: &str) -> Result<()> {
@@ -167,6 +191,66 @@ pub fn validate_source_kind(kind: &str) -> Result<()> {
             "a source kind is lowercase letters, digits and `-`, at most 64: {kind:?}"
         )))
     }
+}
+
+/// The position snapshot `snapshot_id` recorded for a `kind` source: the nearest one in that
+/// snapshot's ancestry, parsed (`None`: none by then). Refused for a snapshot the table no
+/// longer holds (expired), or one off its current history (rolled back from): a position read
+/// again from there was never this table's.
+pub fn snapshot_source_position(
+    meta: &Value,
+    snapshot_id: i64,
+    kind: &str,
+) -> Result<Option<Value>> {
+    let key = format!("{SOURCE_KEY_PREFIX}{kind}");
+    let snapshots = meta["snapshots"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let by_id = |id: i64| {
+        snapshots
+            .iter()
+            .find(|s| s["snapshot-id"].as_i64() == Some(id))
+    };
+    if by_id(snapshot_id).is_none() {
+        return Err(ShapeError::Sink(format!(
+            "the table holds no snapshot {snapshot_id}: expired, or another table's"
+        )));
+    }
+    // Walked from the current snapshot back: the one asked for is on the way, or off it.
+    let mut cur = meta["current-snapshot-id"].as_i64().filter(|&id| id != -1);
+    let mut on_history = false;
+    let mut found: Option<&Value> = None;
+    for _ in 0..=snapshots.len() {
+        let Some(s) = cur.and_then(by_id) else {
+            break;
+        };
+        let id = s["snapshot-id"].as_i64();
+        on_history |= id == Some(snapshot_id);
+        if on_history && !s["summary"][&key].is_null() {
+            found = Some(&s["summary"][&key]);
+            break;
+        }
+        cur = s["parent-snapshot-id"].as_i64();
+    }
+    if !on_history {
+        return Err(ShapeError::Sink(format!(
+            "snapshot {snapshot_id} is not in the table's current history (the table was rolled \
+             back from it, or it was replaced since)"
+        )));
+    }
+    let Some(raw) = found else {
+        return Ok(None);
+    };
+    raw.as_str()
+        .and_then(|t| serde_json::from_str(t).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            ShapeError::Sink(format!(
+                "snapshot {snapshot_id} records its `{kind}` source position ({key}) as {raw}, \
+                 which is not JSON"
+            ))
+        })
 }
 
 /// The position the table's current state records for a `kind` source: the nearest one in
@@ -203,6 +287,20 @@ pub fn table_source_position(meta: &Value, kind: &str) -> Result<Option<Value>> 
 
 /// Every source position the table's current state records, by summary key, as written.
 fn table_source_positions(meta: &Value) -> Vec<(String, Value)> {
+    nearest_keys(meta, |k| k.starts_with(SOURCE_KEY_PREFIX))
+}
+
+/// What a snapshot carries forward from the table's current state: its source positions and
+/// its sync state.
+pub(crate) fn carried(meta: &Value) -> Vec<(String, Value)> {
+    nearest_keys(meta, |k| {
+        k.starts_with(SOURCE_KEY_PREFIX) || k.starts_with(SYNC_KEY_PREFIX)
+    })
+}
+
+/// The summary keys `wanted` picks, each from the nearest snapshot of the current snapshot's
+/// ancestry that has it.
+fn nearest_keys(meta: &Value, wanted: impl Fn(&str) -> bool) -> Vec<(String, Value)> {
     let mut out: Vec<(String, Value)> = Vec::new();
     let Some(snapshots) = meta["snapshots"].as_array() else {
         return out;
@@ -218,7 +316,7 @@ fn table_source_positions(meta: &Value) -> Vec<(String, Value)> {
         };
         if let Some(summary) = s["summary"].as_object() {
             for (k, v) in summary {
-                if k.starts_with(SOURCE_KEY_PREFIX) && !out.iter().any(|(o, _)| o == k) {
+                if wanted(k) && !out.iter().any(|(o, _)| o == k) {
                     out.push((k.clone(), v.clone()));
                 }
             }
@@ -230,7 +328,9 @@ fn table_source_positions(meta: &Value) -> Vec<(String, Value)> {
 
 /// The snapshot summary keys that name a table's tombstone file, its tombstone count, and
 /// its size and footer size (so a later write can name it again with no lookup).
-pub const TOMBSTONES_KEY: &str = "shapeshift.tombstones";
+/// Read only through [`tombstone_key`] and [`table_tombstones`] (an empty key names no file),
+/// so it is not public.
+pub(crate) const TOMBSTONES_KEY: &str = "shapeshift.tombstones";
 pub const TOMBSTONES_COUNT_KEY: &str = "shapeshift.tombstones-count";
 pub const TOMBSTONES_BYTES_KEY: &str = "shapeshift.tombstones-bytes";
 pub const TOMBSTONES_FOOTER_KEY: &str = "shapeshift.tombstones-footer-bytes";
@@ -276,11 +376,39 @@ pub(crate) fn nearest_summary<'m>(meta: &'m Value, key: &str) -> Option<&'m Valu
     None // a cycle: malformed metadata
 }
 
-/// The tombstone file the table's current state has, if any.
+/// The tombstone file a snapshot's summary names, if it names one: an empty key names none (it
+/// says the table has none from that snapshot on). Every reader of [`TOMBSTONES_KEY`] goes
+/// through this, so an empty key is never read as a file.
+pub(crate) fn tombstone_key(summary: &Value) -> Option<&str> {
+    summary[TOMBSTONES_KEY].as_str().filter(|k| !k.is_empty())
+}
+
+/// The table's current state says it has no tombstones: the nearest snapshot naming
+/// [`TOMBSTONES_KEY`] names it empty.
+fn says_none(meta: &Value) -> bool {
+    nearest_summary(meta, TOMBSTONES_KEY).is_some_and(|s| s[TOMBSTONES_KEY].as_str() == Some(""))
+}
+
+/// The tombstone files any snapshot of the table names (its summary's [`TOMBSTONES_KEY`],
+/// non-empty).
+pub fn tombstone_keys_named(meta: &Value) -> std::collections::HashSet<&str> {
+    meta["snapshots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| tombstone_key(&s["summary"]))
+        .collect()
+}
+
+/// The tombstone file the table's current state has, if any. An empty key says the table has
+/// none from that snapshot on (an adopted rebuild that had none).
 pub fn table_tombstones(meta: &Value) -> Result<Option<TombstoneRef>> {
     let Some(s) = nearest_summary(meta, TOMBSTONES_KEY) else {
         return Ok(None);
     };
+    if s[TOMBSTONES_KEY].as_str() == Some("") {
+        return Ok(None);
+    }
     let unreadable = |k: &str| {
         ShapeError::Sink(format!(
             "the table names tombstones, but its `{k}` ({}) is unreadable: no merge goes on \
@@ -345,17 +473,36 @@ fn record_tombstones(
     summary[TOMBSTONES_FOOTER_KEY] = json!(t.footer_bytes.to_string());
     summary[TOMBSTONES_SNAPSHOT_KEY] = json!(t.snapshot_id.to_string());
     summary[TOMBSTONES_SEQUENCE_KEY] = json!(t.sequence_number.to_string());
+    let path = join_location(base_location, &t.key);
+    // The blob's type as the table already records it for this file, else this build's (a new
+    // file). Of the types recorded for it, the newest version: a build names a file it carries
+    // with the type recorded for it, or (0.6) as `v1` whatever it holds, so only the build that
+    // wrote a file records a version past `v1` for it.
+    let version = |ty: &str| {
+        ty.strip_prefix("shapeshift-tombstones-v")
+            .and_then(|v| v.parse::<u32>().ok())
+    };
+    let blob_type = m["statistics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["statistics-path"] == path.as_str())
+        .filter_map(|e| e["blob-metadata"][0]["type"].as_str())
+        .filter_map(|ty| version(ty).map(|v| (v, ty)))
+        .max_by_key(|&(v, _)| v)
+        .map_or(crate::tombstones::BLOB_TYPE, |(_, ty)| ty)
+        .to_string();
     push_array(
         m,
         "statistics",
         json!({
             "snapshot-id": snapshot_id,
-            "statistics-path": join_location(base_location, &t.key),
+            "statistics-path": path,
             "file-size-in-bytes": t.bytes,
             "file-footer-size-in-bytes": t.footer_bytes,
             "blob-metadata": [{
                 // As the blob itself records them: the write that computed the file.
-                "type": crate::tombstones::BLOB_TYPE,
+                "type": blob_type,
                 "snapshot-id": t.snapshot_id,
                 "sequence-number": t.sequence_number,
                 "fields": [],
@@ -422,12 +569,17 @@ pub fn snapshot_of_run(meta: &Value, run_id: &str) -> Option<RunSnapshot> {
 }
 
 /// The snapshot `summary`. A compaction is a `replace`: the rows stay the same, only the
-/// files holding them change. A snapshot that deletes rows is an `overwrite` — the
-/// operation Iceberg names for one that both adds and removes — otherwise an `append`.
+/// files holding them change. A snapshot that deletes rows, or removes files (an overwrite
+/// of partitions), is an `overwrite` — the operation Iceberg names for one that both adds
+/// and removes — otherwise an `append`.
 fn summary_json(c: &SnapshotCounts, tags: &SnapshotTags) -> Value {
     let operation = if c.replace {
         "replace"
-    } else if c.added_position_deletes > 0 {
+    } else if c.added_position_deletes > 0
+        || c.removed_data_files > 0
+        || c.removed_delete_files > 0
+        || c.removed_equality_delete_files > 0
+    {
         "overwrite"
     } else {
         "append"
@@ -440,7 +592,7 @@ fn summary_json(c: &SnapshotCounts, tags: &SnapshotTags) -> Value {
         "total-records": c.total_records.to_string(),
         "total-delete-files": c.total_delete_files.to_string(),
         "total-position-deletes": c.total_position_deletes.to_string(),
-        "total-equality-deletes": "0",
+        "total-equality-deletes": c.total_equality_deletes.to_string(),
     });
     if c.added_delete_files > 0 {
         summary["added-delete-files"] = json!(c.added_delete_files.to_string());
@@ -451,10 +603,18 @@ fn summary_json(c: &SnapshotCounts, tags: &SnapshotTags) -> Value {
         summary["deleted-data-files"] = json!(c.removed_data_files.to_string());
         summary["deleted-records"] = json!(c.removed_records.to_string());
     }
+    let removed_delete_files = c.removed_delete_files + c.removed_equality_delete_files;
+    if removed_delete_files > 0 {
+        summary["removed-delete-files"] = json!(removed_delete_files.to_string());
+    }
     if c.removed_delete_files > 0 {
-        summary["removed-delete-files"] = json!(c.removed_delete_files.to_string());
         summary["removed-position-delete-files"] = json!(c.removed_delete_files.to_string());
         summary["removed-position-deletes"] = json!(c.removed_position_deletes.to_string());
+    }
+    if c.removed_equality_delete_files > 0 {
+        summary["removed-equality-delete-files"] =
+            json!(c.removed_equality_delete_files.to_string());
+        summary["removed-equality-deletes"] = json!(c.removed_equality_deletes.to_string());
     }
     summary[VERSION_KEY] = json!(env!("CARGO_PKG_VERSION"));
     if let Some(id) = &tags.run_id {
@@ -470,6 +630,9 @@ fn summary_json(c: &SnapshotCounts, tags: &SnapshotTags) -> Value {
     }
     if let Some((kind, position)) = &tags.source {
         summary[format!("{SOURCE_KEY_PREFIX}{kind}")] = json!(position);
+    }
+    for (k, v) in &tags.properties {
+        summary[k.as_str()] = json!(v);
     }
     summary
 }
@@ -586,9 +749,9 @@ pub fn append_snapshot(inp: &AppendInput) -> Result<Value> {
         }
     }
     let mut summary = summary_json(&inp.counts, &tags);
-    // Source positions the table records, carried forward as they were (this write's own
-    // kind, if it has one, is already set).
-    for (key, value) in table_source_positions(inp.prior) {
+    // Source positions and sync state the table records, carried forward as they were (this
+    // write's own, if it has any, are already set).
+    for (key, value) in carried(inp.prior) {
         if summary[&key].is_null() {
             summary[key] = value;
         }
@@ -597,9 +760,18 @@ pub fn append_snapshot(inp: &AppendInput) -> Result<Value> {
         summary[crate::merge::CHANGES_ORDER_KEY] = json!(raw);
         summary[CHANGES_FORMAT_KEY] = json!(CHANGES_FORMAT.to_string());
     }
-    // The tombstones: this write's, or the ones the table had, named again on this snapshot.
+    // The tombstones: this write's, or the ones the table had, named again on this snapshot;
+    // or none, said so.
     let tombstones = match &tags.tombstones {
         Some(t) => Some(t.clone()),
+        // None, said so: by this write, or (said before, and none since) by the table, named
+        // again here as a file is, so the walk back to it (an expiry's, for the format) stops
+        // at this snapshot.
+        None if tags.tombstones_none || says_none(inp.prior) => {
+            summary[TOMBSTONES_KEY] = json!("");
+            summary[CHANGES_FORMAT_KEY] = json!(CHANGES_FORMAT.to_string());
+            None
+        }
         None => table_tombstones(inp.prior)?,
     };
     if let Some(t) = &tombstones {
@@ -803,6 +975,34 @@ fn advance_schema(m: &mut Value, fields: &[IceField]) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshots_feed_position_is_the_nearest_in_its_own_ancestry_and_on_the_tables_history() {
+        let key = format!("{SOURCE_KEY_PREFIX}log");
+        let snap = |id: i64, parent: Option<i64>, at: Option<u64>| {
+            let mut summary = json!({ "operation": "append" });
+            if let Some(at) = at {
+                summary[&key] = json!(json!({ "at": at, "of": "log x" }).to_string());
+            }
+            json!({ "snapshot-id": id, "parent-snapshot-id": parent, "summary": summary })
+        };
+        // 1 at 10; 2 records none (it carries 1's); 3 at 30, current; 4 off the history.
+        let meta = json!({
+            "current-snapshot-id": 3,
+            "snapshots": [snap(1, None, Some(10)), snap(2, Some(1), None),
+                          snap(3, Some(2), Some(30)), snap(4, Some(1), Some(40))],
+        });
+        let at =
+            |id| snapshot_source_position(&meta, id, "log").map(|v| v.map(|v| v["at"].clone()));
+        assert_eq!(at(3).unwrap(), Some(json!(30)));
+        assert_eq!(at(2).unwrap(), Some(json!(10)));
+        assert_eq!(at(1).unwrap(), Some(json!(10)));
+        assert_eq!(snapshot_source_position(&meta, 1, "kafka").unwrap(), None);
+        let e = at(4).unwrap_err().to_string();
+        assert!(e.contains("not in the table's current history"), "{e}");
+        let e = at(9).unwrap_err().to_string();
+        assert!(e.contains("no snapshot 9"), "{e}");
+    }
 
     #[test]
     fn a_run_is_found_in_the_history_even_after_main_was_rolled_back_past_it() {

@@ -17,8 +17,14 @@
 //! `SHAPESHIFT_MYSQL_PASSWORD_FILE` names; TLS is required to any host but this one, unless
 //! [`MysqlOptions::insecure`].
 
+mod seed;
 mod sql;
 mod types;
+
+/// The client this crate reads with, for a caller's own connections to the same server (its
+/// tests' set-up), so that the two cannot be of different versions.
+pub use mysql;
+pub use seed::{SeedChunk, SeedIdentity, SeedKey, Seeded, Unchecked};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,6 +117,26 @@ fn password() -> Result<Option<String>> {
     }
 }
 
+/// The CA certificates at `path`, read before the driver reads them, so a file whose PEM does not
+/// parse is refused in words of this source's own: the parser's can quote a line of the file. A
+/// file with no PEM in it at all is left to the driver, which reads it as one DER certificate
+/// (rustls's refusal of one names the kind of fault, never the bytes). The driver opens the path
+/// again, so this is a check of the file as it was: one changed in between is read as it then is
+/// (the window shapeshift-serve's README asks the console's directories to be kept closed to).
+fn check_ca(path: &str) -> Result<()> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let bytes = std::fs::read(path)
+        .map_err(|e| ShapeError::Spec(format!("`source.mysql.ca_file` {path}: {e}")))?;
+    for cert in CertificateDer::pem_slice_iter(&bytes) {
+        cert.map_err(|_| {
+            ShapeError::Spec(format!(
+                "`source.mysql.ca_file` {path}: not PEM certificates"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 impl MysqlSource {
     /// Check the spec and work out the connection: the password from the environment, and
     /// TLS to any host but this one. Nothing connects yet.
@@ -142,6 +168,7 @@ impl MysqlSource {
         if tls && !(options.insecure && spec.ca_file.is_none()) {
             let mut ssl = SslOpts::default();
             if let Some(ca) = &spec.ca_file {
+                check_ca(ca)?;
                 ssl = ssl.with_root_cert_path(Some(std::path::PathBuf::from(ca)));
             }
             b = b.ssl_opts(Some(ssl));
@@ -608,6 +635,36 @@ impl Drop for Pull {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ca_whose_pem_does_not_parse_is_refused_without_quoting_it() {
+        /// The test's files, removed however it ends.
+        struct Files(Vec<std::path::PathBuf>);
+        impl Drop for Files {
+            fn drop(&mut self) {
+                for f in &self.0 {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+        }
+        let dir = std::env::temp_dir();
+        let bad = dir.join(format!("ss-my-ca-bad-{}.pem", std::process::id()));
+        let der = dir.join(format!("ss-my-ca-der-{}.der", std::process::id()));
+        let _files = Files(vec![bad.clone(), der.clone()]);
+        std::fs::write(
+            &bad,
+            "-----BEGIN SECRET-abc123\n-----END SECRET-abc123-----\n",
+        )
+        .unwrap();
+        let e = check_ca(bad.to_str().unwrap()).unwrap_err().to_string();
+        assert!(
+            e.contains("not PEM certificates") && !e.contains("abc123"),
+            "{e}"
+        );
+        // A file with no PEM at all is the driver's to read (as one DER certificate).
+        std::fs::write(&der, [0x30, 0x03, 0x02, 0x01, 0x01]).unwrap();
+        assert!(check_ca(der.to_str().unwrap()).is_ok());
+    }
 
     #[test]
     fn a_tls_connection_finds_a_process_provider() {

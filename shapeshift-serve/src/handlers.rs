@@ -39,6 +39,8 @@ pub struct Ctx {
     counter: AtomicU64,
     /// Datasets may pull from sources (`serve --allow-sources`).
     allow_sources: std::sync::atomic::AtomicBool,
+    /// What a pulled source may reach and read (`serve --source-hosts`, `--allow-env`).
+    source_policy: std::sync::OnceLock<crate::pulled::SourcePolicy>,
     /// The runs this console started (`runs.jsonl` in the data dir).
     runs: RunLog,
     /// The datasets it keeps (`datasets/` in the data dir).
@@ -74,6 +76,7 @@ impl Ctx {
             data_dir,
             counter: AtomicU64::new(0),
             allow_sources: std::sync::atomic::AtomicBool::new(false),
+            source_policy: std::sync::OnceLock::new(),
             runs,
             datasets,
             alerts,
@@ -139,6 +142,24 @@ impl Ctx {
         self.allow_sources.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn set_log_urls(&self, prefixes: Vec<String>) -> anyhow::Result<()> {
+        self.connectors.set_log_urls(prefixes)
+    }
+
+    /// The object-store prefixes a connector's log may be kept under; none given, none.
+    pub(crate) fn log_urls(&self) -> &[String] {
+        self.connectors.log_urls()
+    }
+
+    pub(crate) fn set_source_policy(&self, p: crate::pulled::SourcePolicy) {
+        let _ = self.source_policy.set(p);
+    }
+
+    /// What a pulled source may reach and read; none given, any host and no credential.
+    pub(crate) fn source_policy(&self) -> crate::pulled::SourcePolicy {
+        self.source_policy.get().cloned().unwrap_or_default()
+    }
+
     fn tmp_dir(&self) -> PathBuf {
         self.data_dir.join("tmp")
     }
@@ -149,6 +170,34 @@ impl Ctx {
 
     fn next_id(&self) -> u64 {
         self.counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// An input path: absolute as the operator names it, or relative and then under the data
+    /// dir once links are followed, so a link inside it cannot lead a run (or a tool that names
+    /// paths in the data dir) outside it.
+    fn resolve_input(&self, p: &str) -> Result<PathBuf> {
+        let joined = self.resolve(p);
+        if Path::new(p).is_absolute() {
+            return Ok(joined);
+        }
+        let base = std::fs::canonicalize(&self.data_dir)
+            .map_err(|e| anyhow!("{}: {e}", self.data_dir.display()))?;
+        let outside =
+            || anyhow!("`{p}` leads outside the data dir (through a link): name the file itself");
+        // Not there: refused now, never handed on unchecked to be opened later (a file could
+        // appear through a link out of the data dir in between). A link to nothing is said so.
+        if !joined.exists() {
+            if joined.symlink_metadata().is_ok() {
+                bail!("`{p}` is a link to nothing: name the file itself");
+            }
+            bail!("`{p}` is not there in the data dir");
+        }
+        let real =
+            std::fs::canonicalize(&joined).map_err(|e| anyhow!("{}: {e}", joined.display()))?;
+        if !real.starts_with(&base) {
+            return Err(outside());
+        }
+        Ok(real)
     }
 
     /// Resolve a user-supplied path: absolute as-is, relative against the data dir.
@@ -227,11 +276,15 @@ fn do_infer(ctx: &Ctx, r: InferReq) -> Result<InferResp> {
             merge_on: Vec::new(),
             catalog: None,
             apply: None,
+            overwrite: None,
         },
         schema: SchemaMode::Infer,
         columns,
         drift: Default::default(),
+        quality: Vec::new(),
         options: Default::default(),
+        sync: None,
+        explode: None,
     };
     let spec_yaml = spec.to_yaml().map_err(|e| anyhow!("{e}"))?;
     let columns = spec
@@ -289,6 +342,9 @@ pub(crate) struct ShapeReq {
 struct RejectRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<u64>,
+    /// An exploded record's rejected element: its place in the array.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    element: Option<usize>,
     error: String,
     raw: Value,
 }
@@ -414,9 +470,15 @@ struct ShapeResp {
     /// `drift.policy: ignore`, or when the run matched its schema exactly.
     #[serde(skip_serializing_if = "Option::is_none")]
     drift: Option<DriftResp>,
+    /// What the spec's quality rules found: absent without rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality: Option<shapeshift_core::QualityReport>,
     /// A pulled source: its kind, the position it started from and committed, and its counts.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<Value>,
+    /// A pulled source that is a feed: where it stands after the run, its lag and headroom.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync: Option<Value>,
 }
 
 pub fn shape(ctx: &Ctx, req: &Request) -> Response {
@@ -443,19 +505,9 @@ pub(crate) fn run_shape(ctx: &Ctx, r: ShapeReq, extra: Value) -> Response {
     let mut run = ctx.runs.start(fields, "shaping");
     let resp = match do_shape(ctx, r, &mut run) {
         Ok(resp) => {
-            run.succeed(json!({
-                "rows_in": resp.rows_in,
-                "rows_out": resp.rows_out,
-                "rejected": resp.rejected,
-                "parse_errors": resp.parse_errors,
-                "row_groups": resp.row_groups,
-                "bytes": resp.bytes,
-                "snapshot_id": resp.snapshot_id,
-                "table_version": resp.table_version,
-                "rejects_path": resp.rejects_path,
-                "earlier_attempt": resp.earlier_attempt,
-                "source": resp.source,
-            }));
+            run.succeed(run_summary(
+                &serde_json::to_value(&resp).unwrap_or(Value::Null),
+            ));
             Response::json(200, &resp)
         }
         Err(e) => {
@@ -467,6 +519,31 @@ pub(crate) fn run_shape(ctx: &Ctx, r: ShapeReq, extra: Value) -> Response {
     // A run's outcome can open or resolve an incident: evaluate the rules now.
     ctx.alerts.poke();
     resp
+}
+
+/// What the run log keeps of a shape's response (`null` for what it lacks): the counts, the
+/// commit, the source's position, and a feed's report, from which the console's feed gauges
+/// are read (`Live::run_ended`).
+fn run_summary(resp: &Value) -> Value {
+    const KEPT: [&str; 12] = [
+        "rows_in",
+        "rows_out",
+        "rejected",
+        "parse_errors",
+        "row_groups",
+        "bytes",
+        "snapshot_id",
+        "table_version",
+        "rejects_path",
+        "earlier_attempt",
+        "source",
+        "sync",
+    ];
+    Value::Object(
+        KEPT.iter()
+            .map(|k| (k.to_string(), resp.get(*k).cloned().unwrap_or(Value::Null)))
+            .collect(),
+    )
 }
 
 fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
@@ -497,11 +574,15 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
                 merge_on: Vec::new(),
                 catalog: None,
                 apply: None,
+                overwrite: None,
             },
             schema: SchemaMode::Infer,
             columns: Vec::new(),
             drift: Default::default(),
+            quality: Vec::new(),
             options: Default::default(),
+            sync: None,
+            explode: None,
         },
     };
 
@@ -526,6 +607,14 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
         bail!(
             "a change feed (`changes:`) is applied from the command line (`shapeshift shape`) in \
              this release; the console shapes records as they are"
+        );
+    }
+    // The console writes logs (a connector with `log: true`) and reads none: a spec naming a
+    // directory of this machine's to read is the command line's.
+    if spec.source.log.is_some() {
+        bail!(
+            "a log (`source.log`) is read by `shapeshift shape`: the console seals one, from a \
+             connector made with `log: true`, and reads none"
         );
     }
     spec.output.format = r.to;
@@ -579,7 +668,7 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
     //    pulled source) nothing: the records come from the source.
     let (input_path, temp_input) = match r.input_path.as_deref().filter(|s| !s.is_empty()) {
         _ if pulling => (PathBuf::new(), false),
-        Some(p) => (ctx.resolve(p), false),
+        Some(p) => (ctx.resolve_input(p)?, false),
         None => {
             let text = r
                 .input
@@ -590,10 +679,21 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
         }
     };
 
+    // An input that is the output file itself would be emptied (the Parquet sink creates the
+    // file) before a row of it is read: refused, before anything is written. Two paths that
+    // do not both resolve are not taken for the same file.
+    if !pulling && !temp_input && same_file(&input_path, &output_path) {
+        bail!(
+            "the input is the output file `{}`: the run would empty it before reading it. Name \
+             another input, or another dataset",
+            output_path.display()
+        );
+    }
+
     // A pulled source is opened once, from the position its table records; inference reads
     // the head of its records, which the shaping pass then replays.
     let (pulled, mut pulled_records) = if pulling {
-        let (p, records) = crate::pulled::open(&spec, &output_path)?
+        let (p, records) = crate::pulled::open(&spec, &output_path, &ctx.source_policy())?
             .ok_or_else(|| anyhow!("the spec names no source to pull"))?;
         (Some(p), Some(records))
     } else {
@@ -656,8 +756,10 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
     // 6. For a fresh (non-append) Iceberg write, start from a clean table dir so a
     //    rerun never mixes stale data files. Safe: the path is always inside out_dir.
     //    A merge (`output.merge_on` in the spec) upserts into the table that is there,
-    //    as the CLI's does, so it never clears it.
-    if is_iceberg && !r.append && !merging && output_path.exists() {
+    //    as the CLI's does, so it never clears it; nor does an overwrite of partitions
+    //    (`output.overwrite`), which replaces only the partitions it writes.
+    let overwriting = spec.output.overwrite.is_some();
+    if is_iceberg && !r.append && !merging && !overwriting && output_path.exists() {
         std::fs::remove_dir_all(&output_path)
             .with_context(|| format!("clearing {}", output_path.display()))?;
     }
@@ -677,11 +779,14 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
                 &output_path,
                 schema,
                 spec.output.compression,
-                r.append,
+                r.append || overwriting,
                 &spec.output.partition_by,
             )
         }
         .map_err(anyhow::Error::from)?;
+        if overwriting {
+            s.overwrite_partitions().map_err(anyhow::Error::from)?;
+        }
         // The snapshot records which of this console's runs wrote it.
         let snapshot_run = r.run_id.clone().unwrap_or_else(|| run.id());
         s.set_run_id(&snapshot_run).map_err(anyhow::Error::from)?;
@@ -714,13 +819,19 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
                 .map(Ok)
                 .chain(rest),
         ),
-        None => open_source(&input_path, &spec.source).map_err(|e| anyhow!("{e}"))?,
+        None => open_input(&input_path, &spec.source)?,
     };
     for item in reader {
         match item {
             Ok(v) => {
                 rows_in += 1;
-                match shaper.push(&v).map_err(anyhow::Error::from)? {
+                // An exploded record's rows are written as they reach a row group.
+                let pushed = shaper.push_flushing(&v, rg, |batch| {
+                    sink.write_batch(&batch)?;
+                    batches += 1;
+                    Ok(())
+                });
+                match pushed.map_err(anyhow::Error::from)? {
                     PushOutcome::Appended => rows_out += 1,
                     PushOutcome::Filtered | PushOutcome::Skipped => {}
                     PushOutcome::Rejected(reason) => {
@@ -730,8 +841,31 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
                         if rejects_sample.len() < REJECT_SAMPLE_CAP {
                             rejects_sample.push(RejectRow {
                                 line: None,
+                                element: None,
                                 error: reason,
                                 raw: v,
+                            });
+                        }
+                    }
+                    // An `explode:` record: its rows, and its rejected ones kept as one line,
+                    // the record once with each rejected element's place in its array. The
+                    // sample shows each, with its element.
+                    PushOutcome::Exploded(e) => {
+                        rows_out += e.appended;
+                        rejected += e.rejected.len() as u64;
+                        // The record is copied only when one of its elements was rejected.
+                        if let Some(line) = e.reject_line(|| v.clone()) {
+                            write_reject(&mut reject_writer, &reject_path, &line)?;
+                        }
+                        for (at, reason) in e.rejected {
+                            if rejects_sample.len() >= REJECT_SAMPLE_CAP {
+                                break;
+                            }
+                            rejects_sample.push(RejectRow {
+                                line: None,
+                                element: at,
+                                error: reason,
+                                raw: v.clone(),
                             });
                         }
                     }
@@ -750,6 +884,7 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
                 if rejects_sample.len() < REJECT_SAMPLE_CAP {
                     rejects_sample.push(RejectRow {
                         line: Some(line),
+                        element: None,
                         error: message,
                         raw: Value::String(raw),
                     });
@@ -784,8 +919,18 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
         }
         None => None,
     };
+    // What the quality rules found goes into the same commit.
+    let quality = shaper.quality_report();
+    if let Some(q) = &quality {
+        sink.set_summary(&q.summary_properties())
+            .map_err(anyhow::Error::from)?;
+    }
     run.phase(if is_iceberg { "committing" } else { "closing" });
     let summary = sink.finish().map_err(anyhow::Error::from)?;
+    // Where the feed stands now that the run has committed.
+    let sync = pulled
+        .as_ref()
+        .and_then(|p| crate::pulled::follow(p, rejected + parse_errors));
     let filter_report = shaper.filter_report().cloned();
     let drift = shaper.into_drift_report();
 
@@ -824,10 +969,12 @@ fn do_shape(ctx: &Ctx, r: ShapeReq, run: &mut Run<'_>) -> Result<ShapeResp> {
         rejects_path: (rejects_total > 0).then(|| reject_path.to_string_lossy().into_owned()),
         rejects_sample,
         drift: drift.as_ref().filter(|r| !r.is_clean()).map(drift_resp),
+        quality,
         snapshot_id: summary.snapshot_id.map(|id| id.to_string()),
         table_version: summary.table_version,
         earlier_attempt: summary.earlier_attempt,
         source: source_report,
+        sync,
     })
 }
 
@@ -1093,6 +1240,27 @@ pub(crate) fn clean_dataset(name: Option<&str>) -> String {
 
 /// Write inline records to a unique temp file whose extension matches the format
 /// (so the file says what it holds), returning its path.
+/// Whether `a` and `b` are one file: the same device and inode where there are such (a hard
+/// link to it is the file too), else the same canonical path. Two paths that do not both
+/// resolve are not taken for one.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+    }
+}
+
 fn write_temp_input(ctx: &Ctx, text: &str, format: SourceFormat) -> Result<PathBuf> {
     let ext = match format {
         SourceFormat::Jsonl => "jsonl",
@@ -1100,10 +1268,28 @@ fn write_temp_input(ctx: &Ctx, text: &str, format: SourceFormat) -> Result<PathB
         SourceFormat::Csv => "csv",
         SourceFormat::Tsv => "tsv",
         SourceFormat::Xml => "xml",
+        SourceFormat::Avro | SourceFormat::Parquet => bail!(
+            "an input pasted into the console is text; an {} file is read by `shapeshift shape \
+             --input`",
+            format.name()
+        ),
     };
     let path = ctx.tmp_dir().join(format!("in-{}.{ext}", ctx.next_id()));
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
+}
+
+/// An input's records: a Parquet file through Arrow, as the CLI reads one; every other format
+/// by the source's own reader.
+fn open_input(path: &Path, source: &SourceSpec) -> Result<shapeshift_json::RecordSource> {
+    if source.format == shapeshift_core::SourceFormat::Parquet {
+        let rows = shapeshift_parquet::ParquetRecords::open(path)
+            .map_err(|e| anyhow!("opening {}: {e}", path.display()))?;
+        return Ok(Box::new(rows.map(|r| {
+            r.map_err(|e| JsonError::Io(std::io::Error::other(e.to_string())))
+        })));
+    }
+    open_source(path, source).map_err(|e| anyhow!("opening {}: {e}", path.display()))
 }
 
 /// Read up to `n` well-formed records (0 = all) that `filter` keeps, for inference;
@@ -1115,8 +1301,7 @@ fn sample_records(
     n: usize,
     filter: Option<&Predicate>,
 ) -> Result<Vec<Value>> {
-    let reader =
-        open_source(path, source).map_err(|e| anyhow!("opening {}: {e}", path.display()))?;
+    let reader = open_input(path, source)?;
     let mut out = Vec::new();
     for item in reader {
         match item {
@@ -1190,6 +1375,22 @@ fn write_reject(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_run_log_keeps_a_feeds_report_for_the_gauges() {
+        let sync = json!({ "state": "level", "lag": { "seconds": 0.0, "records": 0 } });
+        let resp = json!({
+            "run_id": "r", "rows_in": 5, "rows_out": 5, "rejected": 0,
+            "source": { "kind": "kafka", "new": 5 }, "sync": sync,
+        });
+        let summary = run_summary(&resp);
+        assert_eq!(summary["sync"], sync);
+        assert_eq!(summary["rows_out"], 5);
+        // What the response lacks is null, as it was: a source that is no feed has no report.
+        let summary = run_summary(&json!({ "rows_out": 1 }));
+        assert!(summary["sync"].is_null() && summary["snapshot_id"].is_null());
+        assert!(summary.get("run_id").is_none());
+    }
 
     #[test]
     fn clean_dataset_sanitizes_and_defaults() {

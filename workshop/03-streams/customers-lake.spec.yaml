@@ -1,0 +1,25 @@
+# The same sync into the kit's REST catalog: a second table, `shop.customers` in Polaris's
+# `lake`, seeded from the same Postgres table and following the same feed. The catalog's
+# credentials are SHAPESHIFT_CATALOG_CREDENTIAL, never here.
+dataset: customers
+source:
+  kafka: { brokers: [kafka:9092], topic: sync.public.customers }
+changes:
+  preset: debezium-postgres
+sync:
+  seed:
+    postgres:
+      url: postgres://lab@postgres/shop
+      table: public.customers
+      ca_file: /certs/ca.crt
+    chunk: 2
+  level_within: 5m                          # lag within which the table counts as `level`
+output:
+  format: iceberg
+  catalog: { uri: "http://polaris:8181/api/catalog", warehouse: lake, table: shop.customers }
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: name, type: string }
+  - { name: country, type: string }
+  - { name: updated_at, type: timestamp }

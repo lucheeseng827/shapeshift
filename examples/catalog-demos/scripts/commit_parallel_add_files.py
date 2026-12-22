@@ -9,10 +9,12 @@ tasks emit data files concurrently; the catalog commits them once, with optimist
 concurrency. The expensive part (shaping the bytes) is parallel; the commit is a fast
 metadata operation the catalog serializes safely.
 
-Why this is safe when concurrent ``--append`` is not: shapeshift's file-system append has
-no compare-and-swap on ``version-hint.text`` (last writer wins → lost snapshots). A catalog
-commit *does* CAS the table pointer, so a single ``add_files`` — or several, each retried on
-conflict — can never silently drop data.
+Why one commit rather than N concurrent ``--append`` runs: each commit, shapeshift's own or a
+catalog's, succeeds only if no other writer committed first, so N writers racing on one table
+commit one per round and the rest must run again (shapeshift's exit 75). A single ``add_files``
+commits every file at once. ``shapeshift add-files --catalog`` does the same without PyIceberg
+(see 05-parallel-multi-write.md, Pattern B); this script is for a catalog shapeshift does not
+reach.
 
 Usage:
   CATALOG_TYPE=rest CATALOG_URI=http://localhost:19120/iceberg/ CATALOG_WAREHOUSE=warehouse \

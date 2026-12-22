@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The Apache Iceberg sink for Kafka Connect, as a plugin directory: Apache publishes its jars on
+     Maven Central but not the plugin archive (that comes out of a build of Iceberg's source). This
+     resolves the sink, its SMTs (DebeziumTransform) and what they need at run time; the Kafka and
+     SLF4J classes are the worker's own. Every jar it resolves is checked against plugin.sha256. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>lab.workshop</groupId>
+  <artifactId>iceberg-sink-plugin</artifactId>
+  <version>1</version>
+  <packaging>pom</packaging>
+  <properties>
+    <iceberg.version>1.12.0</iceberg.version>
+    <hadoop.version>3.4.3</hadoop.version>
+  </properties>
+  <!-- As Iceberg's own plugin build forces it: a snappy-java without the known flaws. -->
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.xerial.snappy</groupId>
+        <artifactId>snappy-java</artifactId>
+        <version>1.1.10.8</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-kafka-connect</artifactId>
+      <version>${iceberg.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-kafka-connect-transforms</artifactId>
+      <version>${iceberg.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-parquet</artifactId>
+      <version>${iceberg.version}</version>
+    </dependency>
+    <!-- Iceberg's file IO for file:// paths is Hadoop's; the shaded client is two jars. -->
+    <dependency>
+      <groupId>org.apache.hadoop</groupId>
+      <artifactId>hadoop-client-api</artifactId>
+      <version>${hadoop.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.hadoop</groupId>
+      <artifactId>hadoop-client-runtime</artifactId>
+      <version>${hadoop.version}</version>
+    </dependency>
+  </dependencies>
+</project>

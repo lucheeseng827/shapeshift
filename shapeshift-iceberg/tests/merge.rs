@@ -29,6 +29,7 @@ fn col(name: &str, ty: ColumnType) -> ColumnSpec {
         ty,
         transform: None,
         required: false,
+        default: None,
     }
 }
 
@@ -283,6 +284,43 @@ fn a_write_with_only_null_keys_scans_nothing() {
     assert_eq!((m.data_files_scanned, m.data_files_pruned), (0, 0));
     assert_eq!(m.position_deletes, 0);
     assert_eq!(live(&dir).len(), 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A key column a record may leave out: null, it matches nothing and every run appends the
+/// row again; with a `default`, the key is whole and the row is replaced.
+#[test]
+fn a_key_columns_default_lets_a_record_without_it_be_replaced() {
+    let run = |dir: &std::path::Path, region_default: Option<Value>, v: i64| {
+        let mut region = col("region", ColumnType::String);
+        region.default = region_default;
+        let cols = vec![
+            col("id", ColumnType::Int64),
+            region,
+            col("v", ColumnType::Int64),
+        ];
+        let mut sh = Shaper::new(cols, false).unwrap();
+        sh.push(&json!({ "id": 1, "v": v })).unwrap();
+        let (schema, batch) = (sh.schema(), sh.flush().unwrap().unwrap());
+        let key = vec!["region".to_string(), "id".to_string()];
+        let mut sink =
+            IcebergSink::create_merge(dir, schema, Compression::Snappy, &[], &key).unwrap();
+        sink.write_batch(&batch).unwrap();
+        sink.finish().unwrap().merge.expect("a merge reports")
+    };
+    // Without one: the null key matches nothing, and the row lands twice.
+    let dir = tmp_dir("nodefault");
+    run(&dir, None, 1);
+    let m = run(&dir, None, 2);
+    assert_eq!((m.null_key_rows, m.prior_rows_replaced), (1, 0));
+    assert_eq!(live(&dir).len(), 2);
+    std::fs::remove_dir_all(&dir).ok();
+    // With `default: ""`: one key, replaced.
+    let dir = tmp_dir("keydefault");
+    run(&dir, Some(json!("")), 1);
+    let m = run(&dir, Some(json!("")), 2);
+    assert_eq!((m.null_key_rows, m.prior_rows_replaced), (0, 1));
+    assert_eq!(live(&dir), vec![(Some(1), "".into(), 2)]);
     std::fs::remove_dir_all(&dir).ok();
 }
 

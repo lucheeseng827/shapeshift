@@ -78,6 +78,10 @@ pub const SCOPE_ENV: &str = "SHAPESHIFT_CATALOG_SCOPE";
 /// The scope asked for when none is named: Iceberg's clients' default. Polaris wants
 /// `PRINCIPAL_ROLE:ALL`.
 pub const DEFAULT_SCOPE: &str = "catalog";
+/// The variable naming where the catalog's tables may be: the URLs of directories, separated by
+/// commas (`s3://lake/warehouse,s3://lake/staging`). Set, a table whose location the catalog
+/// gives under none of them is refused ([`CatalogConnection::locations`]).
+pub const LOCATIONS_ENV: &str = "SHAPESHIFT_CATALOG_LOCATIONS";
 
 /// How shapeshift proves itself to a REST catalog.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -215,6 +219,69 @@ pub struct CatalogConnection {
     /// to send, since anyone on the path could read them (OAuth 2.0 requires TLS at the
     /// token endpoint). Nothing turns it on but the caller: not the environment, not a spec.
     pub allow_plain_http: bool,
+    /// Where the catalog's tables may be ([`LOCATIONS_ENV`]): the URLs of directories. A table
+    /// the catalog gives a location under none of them is refused as it is loaded or made,
+    /// before anything is read, written or deleted there: a run writes, and deletes what it
+    /// wrote, only under a table's location, with this machine's store credentials. None (the
+    /// default), the catalog is trusted with the place, as its own writers trust it.
+    pub locations: Vec<String>,
+}
+
+/// The places [`LOCATIONS_ENV`] names (see [`CatalogConnection::locations`]), each the URL of a
+/// directory, without its trailing `/`; none when it is unset. Set, it must name one at least:
+/// set to nothing (empty, blank, only commas), as a variable expanded from an empty one is, it
+/// is refused, not taken as unset, which would trust the catalog with every place.
+pub fn locations_from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Vec<String>> {
+    let Some(names) = var(LOCATIONS_ENV) else {
+        return Ok(Vec::new());
+    };
+    let places = names
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            // A whole store (`s3://`, `file:/`) is not a place, and nor is a URL whose path
+            // would resolve to another (`..`, `%2e%2e`): only one read as it is written.
+            // `StorePlace::of` resolves those spellings, and matching goes by what it resolves
+            // to; a place is held to more, refused if spelled so, so that the place matched is
+            // the one written.
+            let url = p.trim_end_matches('/');
+            let place = crate::StorePlace::of(url);
+            let literal = !url.split(['/', '\\']).any(|s| {
+                let s = s.to_ascii_lowercase();
+                s == "." || s == ".." || s.contains("%2e") || s.contains("%2f") || s.contains("%5c")
+            });
+            if !place.is_some_and(|p| p.is_directory()) || !literal {
+                return Err(ShapeError::Spec(format!(
+                    "{LOCATIONS_ENV} names {p:?}, which is not the URL of a directory in a store \
+                     (`s3://bucket/warehouse`, `gs://…`, `az://…`, `file:/path`)"
+                )));
+            }
+            Ok(url.to_string())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if places.is_empty() {
+        return Err(ShapeError::Spec(format!(
+            "{LOCATIONS_ENV} is set but names no place ({names:?}): name the URLs of the \
+             directories the catalog's tables may be in, or unset it to trust the catalog with \
+             the place"
+        )));
+    }
+    Ok(places)
+}
+
+/// Whether `location` is the directory `place` or lies under it, both read as the store opens
+/// them ([`crate::StorePlace`]): the same store, bucket and container, and the place's key a
+/// prefix of the location's, part by part, once each is resolved and decoded (`file:///x` and
+/// `file:/x` are one; `…/wh/%2e%2e/etc` is `…/etc`). One that cannot be read so is under none.
+pub(crate) fn within(place: &str, location: &str) -> bool {
+    match (
+        crate::StorePlace::of(place),
+        crate::StorePlace::of(location),
+    ) {
+        (Some(p), Some(l)) => l.under(&p),
+        _ => false,
+    }
 }
 
 impl CatalogConnection {
@@ -227,14 +294,21 @@ impl CatalogConnection {
     }
 
     /// The catalog at `uri` and `warehouse`, with the credentials the environment names
-    /// ([`CatalogAuth::from_env`]). Plain http to another machine stays refused; only
+    /// ([`CatalogAuth::from_env`]) and the places its tables may be ([`LOCATIONS_ENV`]). Plain
+    /// http to another machine stays refused; only
     /// [`allow_plain_http`](Self::allow_plain_http) set by the caller allows it.
     pub fn from_env(uri: impl Into<String>, warehouse: Option<String>) -> Result<Self> {
+        if std::env::var_os(LOCATIONS_ENV).is_some_and(|v| v.to_str().is_none()) {
+            return Err(ShapeError::Spec(format!(
+                "{LOCATIONS_ENV} is not valid UTF-8; set it to plain text, or unset it"
+            )));
+        }
         Ok(CatalogConnection {
             uri: uri.into(),
             warehouse,
             auth: CatalogAuth::from_env()?,
             allow_plain_http: false,
+            locations: locations_from_vars(|name| std::env::var(name).ok())?,
         })
     }
 }
@@ -264,6 +338,8 @@ pub(crate) struct RestCatalog {
     /// The token in use. Shared by every call of the run, each from its own runtime, so
     /// a plain mutex, held only to read or replace it.
     bearer: Mutex<Option<Bearer>>,
+    /// Where its tables may be ([`CatalogConnection::locations`]).
+    locations: Vec<String>,
 }
 
 /// A table as `loadTable` / `createTable` return it.
@@ -350,6 +426,7 @@ impl RestCatalog {
             tokens,
             auth: conn.auth.clone(),
             bearer: Mutex::new(None),
+            locations: conn.locations.clone(),
         };
         let config_url = match conn.warehouse.as_deref().map(str::trim) {
             Some(w) if !w.is_empty() => {
@@ -666,8 +743,55 @@ impl RestCatalog {
             .collect())
     }
 
-    /// Load `t`, or `None` when the catalog has no such table (or no such namespace).
+    /// `table` (`t` as it `came` to this run), refused unless its location lies under a place
+    /// the catalog's tables may be ([`CatalogConnection::locations`]); any, when none is named.
+    fn placed(&self, t: &TableIdent, table: Loaded, came: Came) -> Result<Loaded> {
+        if self.locations.is_empty() {
+            return Ok(table);
+        }
+        let location = table.metadata["location"].as_str().unwrap_or_default();
+        if self.locations.iter().any(|p| within(p, location)) {
+            return Ok(table);
+        }
+        // A table the catalog made stays in it until dropped. Only one this run made, or an
+        // empty one, is said to be droppable: one holding data is another writer's.
+        let what = match came {
+            Came::Loaded => "",
+            Came::Made => {
+                ". The catalog made the table there: drop it, or give it a location under one \
+                 of those places"
+            }
+            Came::AfterCreate if main_snapshot(&table.metadata).is_none() => {
+                ". The catalog has the table there, empty, made by this run or another writer: \
+                 if nothing else uses it, drop it, or give it a location under one of those \
+                 places"
+            }
+            Came::AfterCreate => {
+                ". The table there holds data already, so another writer uses it, and this run \
+                 leaves it as it is"
+            }
+        };
+        Err(sink_err(format!(
+            "the catalog gives {t} the location {location:?}, under none of the places its \
+             tables may be ({LOCATIONS_ENV}: {}): nothing is read, written or deleted there{what}",
+            self.locations.join(", ")
+        )))
+    }
+
+    /// Load `t`, or `None` when the catalog has no such table (or no such namespace). One whose
+    /// location lies under none of [`CatalogConnection::locations`] is refused.
     pub(crate) async fn load(&self, t: &TableIdent) -> Result<Option<Loaded>> {
+        self.load_placed(t, Came::Loaded).await
+    }
+
+    /// [`Self::load`] after a create that said nothing of the table ([`Created::LoadIt`]): a
+    /// table there now was made by the catalog, for this run or another writer, who may have
+    /// written to it since. A refusal says to drop it only when it is empty.
+    pub(crate) async fn load_made(&self, t: &TableIdent) -> Result<Option<Loaded>> {
+        self.load_placed(t, Came::AfterCreate).await
+    }
+
+    async fn load_placed(&self, t: &TableIdent, came: Came) -> Result<Option<Loaded>> {
         let request = self.authorized(self.client.get(self.table_url(t))).await?;
         let resp = request
             .send()
@@ -675,7 +799,9 @@ impl RestCatalog {
             .map_err(|e| sink_err(format!("loading {t} from the catalog at {}: {e}", self.uri)))?;
         let (status, body) = read(resp).await?;
         match status.as_u16() {
-            200 => loaded(&body).map(Some),
+            200 => loaded(&body)
+                .and_then(|l| self.placed(t, l, came))
+                .map(Some),
             404 => Ok(None),
             _ => Err(sink_err(format!(
                 "the catalog at {} refused to load {t}: {}{}",
@@ -710,8 +836,9 @@ impl RestCatalog {
         };
         match status.as_u16() {
             // Created, but an answer that cannot be read says nothing of the table: load it.
+            // One made at a place its tables may not be is refused before anything is written.
             200 => Ok(match loaded(&body) {
-                Ok(table) => Created::Table(table),
+                Ok(table) => Created::Table(self.placed(t, table, Came::Made)?),
                 Err(e) => Created::LoadIt(format!("the create's answer could not be read ({e})")),
             }),
             409 => Ok(Created::LoadIt("another writer created it first".into())),
@@ -891,6 +1018,7 @@ impl RestCatalog {
                     "the table has not moved since, so the commit may still be applied".into(),
                     true,
                 ),
+                Reloaded::Replaced => unknown(replaced(&table), false),
             },
             Ok(None) => unknown("the table could not be found afterwards".into(), false),
             Err(e) => unknown(format!("loading the table again failed too ({e})"), false),
@@ -920,6 +1048,7 @@ impl RestCatalog {
                 Reloaded::Committed => Settled::Committed(own_location(&table, change)),
                 Reloaded::Refused => Settled::Refused(refusal),
                 Reloaded::Unknown => unknown("the table has not moved".into()),
+                Reloaded::Replaced => unknown(replaced(&table)),
             },
             Ok(None) => unknown("the table could not be found".into()),
             Err(e) => unknown(format!("loading the table failed ({e})")),
@@ -961,6 +1090,17 @@ pub(crate) fn backoff(n: u32) -> Duration {
     let ceiling_ms = 20u64 << n.min(4);
     let random = uuid::Uuid::new_v4().as_u128() as u64;
     Duration::from_millis(random % (ceiling_ms + 1))
+}
+
+/// Why a commit is not settled by the table loaded again: it is another table than the one the
+/// commit asserted.
+fn replaced(table: &Loaded) -> String {
+    format!(
+        "the catalog's table by that name is another now (its table-uuid is {}): the commit can \
+         never land in it, and the table it was sent to (renamed, or dropped with its files \
+         kept) may hold it",
+        table.metadata["table-uuid"].as_str().unwrap_or("none")
+    )
 }
 
 /// What a refused commit leaves behind: nothing it would have published, and (for one that
@@ -1015,6 +1155,18 @@ pub(crate) enum Created {
     /// The table may well exist (another writer created it, or the answer was lost): load
     /// it, and use it if it is there.
     LoadIt(String),
+}
+
+/// How a table came to this run, for what a refusal of its place says to do with it.
+#[derive(Clone, Copy)]
+enum Came {
+    /// Loaded: the catalog had it.
+    Loaded,
+    /// Made by this run's create, as the create's answer says: empty.
+    Made,
+    /// Loaded after a create that said nothing of it ([`Created::LoadIt`]): made by this run or
+    /// another writer, who may have written to it since.
+    AfterCreate,
 }
 
 /// What a commit came to, once settled.
@@ -1298,6 +1450,7 @@ mod tests {
                 warehouse: Some("w".into()),
                 auth,
                 allow_plain_http: false,
+                locations: Vec::new(),
             };
             let shown = format!("{conn:?}");
             assert!(

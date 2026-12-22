@@ -27,6 +27,7 @@ fn col(name: &str, ty: ColumnType) -> ColumnSpec {
         ty,
         transform: None,
         required: false,
+        default: None,
     }
 }
 
@@ -169,6 +170,11 @@ fn compaction_applies_every_delete_and_keeps_the_rows() {
         current_data_files(&dir).is_err(),
         "a merged table has deletes"
     );
+    // What a sync step's `deletes_since_compaction` reads: the current snapshot's summary.
+    assert_eq!(
+        current_snapshot(&metadata(&dir))["summary"]["total-position-deletes"],
+        "3"
+    );
 
     let s = compact(&dir, CompactOptions::default().target_file_size);
     assert!(s.snapshot_id.is_some());
@@ -201,6 +207,10 @@ fn compaction_applies_every_delete_and_keeps_the_rows() {
     assert_eq!(snap["summary"]["removed-delete-files"], "2");
     assert_eq!(snap["summary"]["removed-position-deletes"], "3");
     assert_eq!(snap["summary"]["total-delete-files"], "0");
+    assert_eq!(
+        snap["summary"]["total-position-deletes"], "0",
+        "no compaction due after it"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

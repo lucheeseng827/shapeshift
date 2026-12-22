@@ -15,7 +15,7 @@ no JVM, no catalog server, no Python, no row cap, no telemetry. It is the honest
 [![Image size](https://img.shields.io/docker/image-size/mancube/shapeshift?sort=semver&label=image)](https://hub.docker.com/r/mancube/shapeshift)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/shapeshift)
 
-**Status: released.** The current release is **0.6.0**. Each tagged release publishes:
+**Status: released.** The current release is **0.7.0**. Each tagged release publishes:
 - a static `shapeshift` binary for Linux x86_64 (musl), with its SHA-256, on the
   [release page](https://github.com/lucheeseng827/shapeshift/releases);
 - the multi-arch image (`linux/amd64`, `linux/arm64`) `mancube/shapeshift`, tagged with
@@ -65,7 +65,8 @@ your hardware. The details and every A/B are in [BENCHMARKS.md §7](./BENCHMARKS
 | jsonl→iceberg | 8,000,000 | 1,260 MB | 29.7 s | 269,506 | **14.1 MiB** |
 
 *Machine: Intel Xeon @ 2.80 GHz (4 cores), 15.7 GiB RAM · rustc 1.94.1 · the shipped musl-static
-binary (~4.0 MB, stripped).*
+binary (~4.0 MB, stripped, when these runs were made; it has grown since:
+[BENCHMARKS.md §7](./BENCHMARKS.md#7-performance-measured)).*
 
 Memory is bounded by the row group, not the input: the shaper flushes a batch every
 `row_group_rows` (default 50,000) and the sink closes that row group at once. (The sweep writes
@@ -229,9 +230,9 @@ correct types, dates/timestamps, flattened columns, and nulls; `iceberg_scan('ev
 the *same* rows and the *same* aggregates end-to-end — verified identical to the Parquet path
 (4 rows, `sum(amount)=115.49`).
 
-### Not JSON? CSV, TSV and XML
+### Not JSON? CSV, TSV, XML, Avro and Parquet
 
-The same commands read CSV, TSV and XML with `--format`, streaming with bounded RAM. A CSV row or an
+The same commands read CSV, TSV, XML, Avro and Parquet with `--format`, streaming with bounded RAM. A CSV row or an
 XML element becomes a JSON-shaped record, and `convert` shows you exactly which:
 
 ```sh
@@ -244,6 +245,12 @@ Plain numbers and booleans in a CSV arrive typed (a ZIP code with a leading zero
 XML attributes become `@name` fields, and a document type declaration is refused, so no external
 entity is ever read. The options live in the spec's `source.csv` and `source.xml`
 ([SPEC §2.2](docs/SPEC.md)).
+
+An Avro container file (`--format avro`) is read with the schema it carries, and a Parquet file
+(`--format parquet`) a batch of rows at a time. Their logical types arrive as what they mean: a date
+as `2026-11-29`, a timestamp as an RFC 3339 instant, a decimal as a number, a `float` as the decimal
+its writer meant. Checked against files fastavro (all four codecs, every logical type), pyarrow and
+Spark wrote. [SPEC §2.2.3](docs/SPEC.md) lists every type.
 
 ### Pull from an API — `--from` and `source.http` (0.6)
 
@@ -299,6 +306,37 @@ postgres://…` (a build with `--features postgres`) reads Postgres the same way
 hard `DELETE` leaves nothing a query can see, so it needs a change feed
 ([SPEC §2.7](docs/SPEC.md) says what `lookback` must cover).
 
+### Referee a topic copy — `shapeshift transition` (0.7)
+
+Moving a Kafka topic to a new cluster (MirrorMaker 2, a replicator, a new producer)? In a build
+with `--features transition`, `transition check` reads both sides and says when the copy is
+sound and the old side can go. It changes nothing on either side.
+
+```console
+$ shapeshift transition check --spec examples/transition/transition.yaml --require proven
+transition: proven, by sample
+  behind: 0 record(s) over 2 partition(s); old side fenced
+  records: 6 range(s); 300 records compared, all equal: fewer than 1 in 100 differ, at 95%
+  groups: 2 position(s) checked; 0 record(s) will be read again; 0 not yet judged
+```
+
+- **What it compares:** a sample of records (`sample.records: all` reads everything), consumer
+  groups' positions, topic settings, and schemas: each side's schema registry read over HTTP
+  (`registry: { url }`, the API Confluent's serves) resolves the ids the records carry, and the
+  topics' subjects are compared. A side with no registry and no `schemas.json` leaves its ids
+  unresolved, and says so. The two sides are clusters (TLS, SASL PLAIN or SCRAM) or directories
+  of topic dumps.
+- **What it rules:** `copying`, `level`, `fenced`, `proven` or `diverged`, with a bound on
+  what it read ("fewer than 1 in 100 differ, at 95%"). `--require` turns the ruling into an
+  exit status for a cutover script.
+- **Its state:** one hash-chained journal. A long check survives being stopped. `transition
+  journal verify` shows that each entry follows the one before; given the head a run printed,
+  that the journal is still the one that run left. Without the head, a journal rewritten from
+  some line on, its hashes made again, still passes.
+
+The spec, the states and the outputs:
+[`shapeshift-transition/README.md`](shapeshift-transition/README.md).
+
 ## The dataset transform spec
 
 The spec is the **product boundary**: write it once per source shape, then shape unbounded rows for
@@ -334,9 +372,17 @@ columns:
 - **`from`** selects a source path: dotted (`user.plan`), an optional leading `$`/`$.`, a numeric
   segment as an array index (`tags.0`), or `$` for the whole record; an unresolved path is null.
 - **`transform`** rewrites the value *before* coercion: `lowercase`, `uppercase`, `trim`,
-  `json_encode`, `to_string`, `dollars_to_cents`, `abs`, `empty_to_null`.
+  `json_encode`, `to_string`, `dollars_to_cents`, `abs`, `empty_to_null`, and `epoch_s`,
+  `epoch_ms`, `epoch_us`, `epoch_ns`, which read a count since the Unix epoch in that unit as the
+  instant it is (`1700000000` under `epoch_s` → `2023-11-14T22:13:20Z`) for a `timestamp`,
+  `timestamptz` or `date` column.
+- **`default`** is the value a row holds when its own is missing or null (`default: main`); it is
+  coerced to the column's type, and refused when the spec is read if it does not fit.
 - **Types** map cleanly through Arrow to Iceberg: `bool·int64·float64·string·date·timestamp`, plus
-  `json` (a nested value kept as a JSON-encoded string).
+  `json` (a nested value kept as a JSON-encoded string) and `binary` (base64 in, bytes out). Three
+  narrower types, `int32·float32·timestamptz`, write into another engine's `int`, `float` and
+  `timestamptz` columns (Flink's `INT`, `FLOAT`, `TIMESTAMP_LTZ`): each reads as its wider type
+  does, then must fit.
 
 **`schema: infer`** (the default) samples the first `infer_sample` records and builds the columns for
 you — flattening nested objects into dotted columns, widening `int`+`float` to `float64`, widening
@@ -345,6 +391,34 @@ mixed scalar shapes to `string`, and detecting `YYYY-MM-DD` → date and RFC3339
 **Reject policy.** *Lenient* (the default): a missing/null or uncoercible value in an **optional**
 column becomes null; the same in a **required** column is a soft **row reject** (the row is dropped
 and counted, the run continues). *Strict*: a required miss or *any* coercion failure aborts the run.
+
+### One row per element — `explode` (0.7)
+
+An order with its line items becomes a row per line, the order's own fields on each:
+
+```yaml
+explode: lines
+columns:
+  - { name: order_id, from: id, type: int64 }
+  - { name: sku, from: lines.sku, type: string }
+```
+
+Each element's row is filtered, checked and rejected on its own. The array is read in place, not
+copied. [SPEC §6b](./docs/SPEC.md) has the rest (`keep_empty`).
+
+### Replace the partitions a run writes — `output.overwrite` (0.7)
+
+A job that rebuilds one day writes that day's rows; the table holds them in place of the day's
+earlier ones, and every other day as it was:
+
+```yaml
+output: { format: iceberg, path: warehouse/events, partition_by: [day], overwrite: partitions }
+```
+
+One Iceberg `overwrite` snapshot: the written partitions' files go (their delete files with them),
+the rest stay, and the manifests of untouched partitions are carried as they are. An unpartitioned
+table is one partition. Checked against PyIceberg, DuckDB and Spark, which also commits onto it.
+[SPEC §2.3](./docs/SPEC.md) has the rest.
 
 ### Filter rows — `where` (0.5)
 
@@ -443,6 +517,143 @@ the same holds for any run that fails before its commit (a strict coercion, a so
 Detection costs about **6% of wall time** on a clean 1M-row run and leaves peak RSS unchanged
 ([BENCHMARKS.md §7](./BENCHMARKS.md#7-performance-measured)) — `--on-drift ignore` buys it back.
 
+## Quality rules
+
+Drift says the source changed shape. Quality rules say what a row's *values* must be, and are
+checked on every row a run writes, as it streams:
+
+```yaml
+quality:
+  - { rule: not_null, column: email }
+  - { rule: range, column: amount, min: 0, max: 10000, policy: quarantine }
+  - { rule: accepted_values, column: status, values: [new, paid, shipped] }
+  - { rule: matches, column: email, pattern: '^[^@]+@[^@]+$' }
+  - { rule: unique, columns: [id] }
+  - { rule: max_lateness, column: event_at, lateness: 1h }
+```
+
+```sh
+$ shapeshift shape --spec orders.yaml -i orders.jsonl
+shaped `orders` → orders (Iceberg)
+rows_in=6 rows_out=4 rejected=2 parse_errors=0 row_groups=1 bytes=1767
+quality: 6 row(s) checked against 5 rule(s): 4 broke a rule, 2 quarantined → orders.quality.json
+  not_null(email): 1 of 6 failed (warn); first at record 4: null
+  range(amount): 2 of 6 failed (quarantine); first at record 2: -3.0
+  accepted_values(status): 1 of 6 failed (warn); first at record 3: "lost"
+  matches(email): 1 of 6 failed (warn); first at record 6: "bad"
+```
+
+Each rule is `warn` (counted; the row is written), `quarantine` (the row goes to the rejects
+sidecar with the rule it broke) or `error` (the run fails and commits nothing). A rule reads the
+value as the table would hold it, after `from`, transforms and coercion; a null passes every rule
+but `not_null`. The report goes to `<output>.quality.json` and `--summary-json`, the console
+shows it, and an Iceberg snapshot records the counts (`shapeshift.quality.*`), so the table's
+history says which writes were clean. [SPEC §7a](./docs/SPEC.md) has every field.
+
+### Check a table another engine writes — `shapeshift check` (0.7)
+
+The same rules, run against an Iceberg table that Spark Structured Streaming, Flink or
+PyIceberg writes. `check` reads only the columns the rules name, only from the data files the
+snapshots since `--since` added, skips the rows a delete removed, and reports as `shape` does.
+It also reports the table's freshness (the newest event time read) and what each snapshot
+added. It reads the table and never writes it.
+
+```sh
+$ shapeshift check warehouse/db/orders --spec orders.yaml --since 8634360170335454121
+checked warehouse/db/orders at snapshot 5523…: 4210 row(s) in 3 data file(s) from 3 snapshot(s)
+quality: 4210 row(s) checked against 4 rule(s): 2 broke a rule, 1 a quarantine or error rule
+  range(amount): 1 of 4210 failed (quarantine); first in data/status=new/00012-….parquet at 87: -3.0
+  unique(id): 1 of 4210 failed (warn); first in data/status=paid/00013-….parquet at 4: 1182
+volume: 3 snapshot(s), 4210 row(s) added
+freshness: the newest `event_at` read is 2026-11-29T04:00:00Z (22m ago)
+next: --since 5523…
+check failed: 1 row(s) break a rule whose policy is quarantine or error; the first: …
+```
+
+- **The rules** come from a dataset spec (its `quality:`, and `output.merge_on` for a bare
+  `unique`) or a file of just `quality:`, and their columns are the table's. A rule's policy says
+  how bad a broken row is: a `quarantine` or `error` rule's failures are a breach (exit 1), and
+  `warn` is reported only. A check that could not run exits 2.
+- **The table** is a directory, its current `metadata/*.metadata.json` (a table a catalog keeps,
+  with no version hint), an object-store URL (`--features object_store`), or a REST catalog's
+  `namespace.name` (`--catalog`). zstd data files (PyIceberg's and Spark's) need
+  `--features zstd`.
+- **Since a snapshot**, each check passes the `snapshot_id` the last one reported. A compaction
+  since then that rewrote only older rows is not read again; one that rewrote newer rows with
+  older ones is read whole, and the report says so. `--since latest` starts from the current
+  snapshot and reads nothing, so a first check skips the table's history. A snapshot the table
+  no longer leads back to is its own error (`since_lost` in the JSON).
+- **Equality deletes** (Flink's upsert mode) are applied as Iceberg's readers apply them, and
+  the report counts the rows they removed. A merge still refuses them; `shapeshift compact`
+  applies them and removes them.
+
+Checked against tables PyIceberg and Spark wrote: deletes, overwrites, an added column,
+merge-on-read deletes and updates, and compactions; and against tables with equality deletes
+that Iceberg's own Java writers made, their commits modelled on Flink's upsert mode. Each check is held to a model
+of the rules over the rows the other engine reads ([`examples/check/`](./examples/check/)). [SPEC §7b](./docs/SPEC.md)
+has the details.
+
+### Watch a consumer group's lag — `shapeshift lag` (0.7, `--features kafka`)
+
+How far a consumer group is behind on a topic, whichever engine reads it (a Flink or Spark job,
+Kafka Connect): each partition's high watermark against the group's committed offset, and the
+age of the oldest record it has yet to read. It joins no group and commits nothing. The topic
+and how to reach it are a spec's `source.kafka`, so a stream's spec serves.
+
+```sh
+$ shapeshift lag --spec orders-stream.yaml --group flink-orders --max-lag 100000
+orders, group flink-orders on cluster x1y2: 1840 offset(s) behind in 2 of 6 partition(s); the oldest unread record is 41s old
+  partition 0: 1200 behind (committed 88120, end 89320)
+  partition 3: 640 behind (committed 87400, end 88040)
+```
+
+With `--max-lag`, it exits 1 past the bound, and for a group with no committed offset in any
+partition (a name misspelled, or offsets expired: its lag cannot be told); a look it could not
+make exits 2.
+`--summary-json` gives every partition, those with no committed offset, and those whose offset
+retention has passed.
+[SPEC §7d](./docs/SPEC.md) has the details.
+
+### Watch a Flink job's health — `shapeshift job` (0.7, `--features http`)
+
+A streaming job's health in one look, from its JobManager's REST API: its state, its
+checkpoints, its restarts, and the backpressure and records in and out of each operator. It
+changes nothing on the cluster.
+
+```sh
+$ cat job.yaml
+job:
+  flink: {url: 'https://flink-jm.internal:8081', job: orders-enrich, auth: {bearer_env: FLINK_TOKEN}}
+$ shapeshift job --spec job.yaml --max-checkpoint-age 10m
+orders-enrich (a1b2c3d4e5f60718293a4b5c6d7e8f90) on https://flink-jm.internal:8081: RUNNING; 3 restart(s)
+  checkpoints: 238 completed, 2 failed; the latest 20s ago
+  backpressure high on: Source: orders
+  Source: orders: 0 in, 120000 out; backpressure high
+  Sink: lake: 119500 in, 0 out; backpressure ok
+```
+
+It exits 1 when the job is not running, or with `--max-checkpoint-age` its latest checkpoint is
+older; a look it could not make exits 2. [SPEC §7e](./docs/SPEC.md) has the details.
+
+A **Spark Structured Streaming** query is read from its checkpoint (the `checkpointLocation` it
+was started with), since Spark's REST API does not give a structured query's progress: the
+batches it planned and committed, when its latest committed, a batch in flight, and where each
+source stands. With `kafka:`, a Kafka source's lag against the topic's end (`--features
+kafka`). A checkpoint in object storage needs `--features object_store`; a local one needs
+nothing.
+
+```sh
+$ cat query.yaml
+job:
+  spark: {checkpoint: 's3://lake/checkpoints/orders_enrich', kafka: {brokers: ['kafka-0:9092']}}
+$ shapeshift job --spec query.yaml --max-checkpoint-age 10m
+query f33ee32b-5365-4982-bb9d-12b622eda0f8 at s3://lake/checkpoints/orders_enrich: batch 812 committed 4s ago
+  source 0: Kafka orders, 1200 record(s) behind its end
+```
+
+Under `--max-checkpoint-age` it exits 1 when the latest batch committed longer ago, unless its
+Kafka sources hold nothing it has not read: an idle query commits no batch, and is not behind.
+
 ## Upsert — merge on a key
 
 A source with updates — a nightly snapshot of an orders table, a change feed reshaped to JSONL —
@@ -467,11 +678,24 @@ $ shapeshift inspect orders | grep records
   a key the input carries twice keeps its later row.
 - **A null key matches nothing** (as in SQL `MERGE`): the row is appended, counted, and warned about.
 - **Composite keys** — `--merge-on region,id` — match on every column. Key columns may be `int64`,
-  `string`, `date`, `timestamp`, or `bool`; a `float64` key is refused (a float is not a reliable
-  key). In a spec, it is `output.merge_on: [id]`.
+  `int32`, `string`, `date`, `timestamp`, `timestamptz`, or `bool`; a `float64` or `float32` key is
+  refused (a float is not a reliable key). In a spec, it is `output.merge_on: [id]`.
 - The merge **creates the table** if there is none, works across **partitions** (a key may move to
   another partition and its old row is still removed), and accepts **additive schema evolution**
   like `--append`.
+- **Onto a table Flink writes** in upsert mode, the merge applies its **equality deletes** as
+  Iceberg's readers do: a row one deletes is not live, so the merge neither matches it nor deletes
+  it again, and a key Flink deleted comes back as an insert. The deletes stay until `shapeshift
+  compact` removes them. Their keys are held within 512 MiB for the whole merge, beside the key
+  map's budget (`SHAPESHIFT_MERGE_MEMORY`): spilling the key map does not shrink them, so size the
+  machine for both. A key column Flink wrote as an `int` and the table has since promoted to
+  `long` is matched as the `long` it is. Declare the table's `int`, `float` and `timestamptz`
+  columns `int32`, `float32` and `timestamptz` to merge into them; a spec that says `int64` is
+  refused, and the refusal names `int32`. A data file migrated into the table without its
+  partition columns is matched through the values its partition records. Checked against tables
+  Iceberg's own Java writers made: its own reader reads exactly the merged rows
+  ([`examples/check/verify_equality.py`](./examples/check/verify_equality.py), by hand; a copy in
+  the tests).
 
 How it works: the delta is appended as new data files, and every row it supersedes is removed with
 an Iceberg v2 **position delete** — a small `(file_path, pos)` Parquet file per partition that lost
@@ -487,13 +711,16 @@ append them; when the updates touch only recent keys, files holding older keys a
 Memory grows with the **delta**, not the table: unlike an append, a merge holds an entry per distinct
 key in the delta and every position it deletes, one per earlier repeat of a key in the input among
 them (33 MiB peak for 100,000 keys, against 14 MiB for the append). It also loads the positions
-earlier merges deleted, which pile up until the table is compacted.
+earlier merges deleted, which pile up until the table is compacted. Past a budget of keys
+(`SHAPESHIFT_MERGE_MEMORY`, 1 GiB by default, some five million keys), the merge spills them to
+disk and still scans the table once: a merge of 2,000,000 changes peaked at 105 MiB instead of
+239 MiB with a 64 MiB budget, in the same time, with the same counts.
 
 It works the same on an **object-store table** (`-o s3://bucket/db/orders`, in a build with
 `--features object_store`): the existing table is read with ranged GETs — for each data file the
 merge must scan, its footer and then, per row group, its key columns' chunks only (the file's size
 comes from the manifest, so no `HEAD`). A store makes each request wait tens of milliseconds, so
-the merge reads **8 files at a time**: through a proxy adding 20 ms per request, a merge into a
+the merge reads **8 files at a time** (and a file of 16 MiB or more a row group per reader): through a proxy adding 20 ms per request, a merge into a
 336-file partitioned table took 18.0 s instead of 116.5 s. `SHAPESHIFT_READERS=N` changes the
 count (local tables use up to 4); each reader holds at most one row group's key chunks, so raise
 it for a table of many files and lower it for one with very large row groups.
@@ -534,6 +761,90 @@ Debezium feeds from Postgres and MySQL shuffled into several writes
 ([`examples/changes/debezium/`](./examples/changes/debezium/)); the rules are in
 [SPEC §5b](./docs/SPEC.md).
 
+### Plan a change before it runs — `shapeshift plan` (0.7)
+
+What a changed spec would do to the live table, read from its metadata alone. It shows the schema
+after the change, the partitioning, and whether a run would be accepted; if not, why and what to
+do instead. It exits 1 on a breaking change, so a CI job can run it on every pull request that
+edits a spec.
+
+```console
+$ shapeshift plan --spec orders.yaml --table s3://lake/sales/orders --append
+plan for `orders` → s3://lake/sales/orders: breaking
+  breaking: column `id` changed type from `long` to `string` (type changes are not supported)
+    instead: write to a new table (another `output.path`) and backfill it from the source, or change the spec back
+```
+
+It checks what a run checks before it writes a row:
+- the schema (additive evolution only);
+- the partitioning;
+- the merge key;
+- a change feed's order and the deletes it remembers;
+- one source per table.
+
+[SPEC §7c](./docs/SPEC.md) lists the verdicts.
+
+### Keep a table level with a database — `shapeshift sync` (0.7)
+
+A Postgres table, followed from the topic Debezium writes its changes to, and seeded by
+shapeshift in chunks by its primary key: no lock, no long transaction, and no change lost in the
+handoff between the two. Each `shapeshift sync --spec orders.yaml` is one bounded step. It reads
+the next seed chunk while chunks remain, drains the feed, and commits both, with both positions
+and the state, in one snapshot.
+
+```console
+$ shapeshift sync --spec orders.yaml --summary-json | jq .sync.state,.sync.seed
+"seeding"
+{ "remaining": true, "rows": 50000, "rows_total": 150000 }
+$ shapeshift sync status --spec orders.yaml
+orders: level
+  seed: done, 1840213 row(s) from postgres://db.example.com/shop as reader seed public.orders
+  feed: at {"offsets":{"0":918236}}
+$ shapeshift sync slot --spec orders.yaml --max-retained 10GiB
+slot `debezium`: logical, active, reserved; keeps 1.2 GiB of WAL, 18.8 GiB more before it is lost
+  its reader has yet to confirm 3.1 MiB
+```
+
+With `sync.slot`, each step also reads the capture's replication slot on the seed's server: the
+WAL it keeps against the server's `max_slot_wal_keep_size`, which the feed cannot show.
+`sync slot` reads it alone and exits 1 for a slot gone, lost or past its cap.
+
+`shapeshift sync verify --spec orders.yaml` compares the table with the database, by key and by a
+hash of each row as the spec shapes it: keys the table lacks, keys only it has, rows that differ. A
+difference counts once the table has applied what the database held when read (`--settle`: by the
+capture's slot, by a wait, or `none`), and only if a second read finds it again; it exits 1 then.
+`--sample N` and `--limit N` bound what it reads, and `--from KEY` `--to KEY` keep it to a range of
+an integer key. Keys only, never rows (`--no-keys`: the counts alone, in the report; the second read
+still asks the source for each difference by its key, an `extra`'s included, and a source that logs
+statements with their parameters records it; a warning on stderr says so when it does, and
+`--summary-json`'s `extra_keys_sent` counts the keys of `extra` sent).
+`--summary-json` also carries a `checksum` of each side: its row count and the sum of its rows'
+digests, under a spec a database can compute in its own SQL, so the number can be checked against
+one taken anywhere else. It reads a table on a disk, on an object store or in a REST catalog
+(`output.catalog`, read through the catalog; `--insecure-catalog` as for `shape`).
+
+A table whose changes have a hole the feed cannot fill (a failover that lost changes, a
+truncate, a feed that outran its retention) is resynced without stopping its readers:
+`shapeshift sync --spec orders.yaml --into ./lake/orders/resync/r1` steps a rebuild beside it
+(a new seed and the same feed) until it is `level`, and `shapeshift sync adopt --spec orders.yaml
+--from ./lake/orders/resync/r1` makes it the table in one snapshot: its rows, feed position, seed
+and tombstones become the table's, and the table's steps go on from there. Keep the rebuild's
+directory afterwards: its data files are the table's now. Step the rebuild just before adopting
+it, and pause the table's steps while `adopt` runs (a step of the table committing meanwhile
+makes `adopt` exit 75). A table on an object store or in a REST catalog is rebuilt under its
+location (`<its URL or location>/resync/<name>`). Checked against a live Postgres following a
+log, on a disk, in an object store and in Iceberg's own REST catalog; not yet against a live
+Kafka.
+
+A seed row goes in as a read of Debezium's own snapshot (`op: r`): a change to its key wins
+whichever arrives first, so the seed needs no snapshot of its own. The state goes `seeding`,
+then `catching-up` or `level`. Checked against a real Postgres and Kafka (3.9.2 and 4.4.0): a
+table seeded in chunks while it is updated, deleted from and inserted into, its changes written
+to the topic as Debezium writes them, ends as exactly the database's rows
+([`shapeshift-cli/tests/sync.rs`](./shapeshift-cli/tests/sync.rs)). A build with
+`--features postgres,kafka`. [SPEC §5c](./docs/SPEC.md) has the rules: start the capture first,
+and encode its values as the seed reads them.
+
 ### Compact — pay the merges back
 
 Each merge makes the table a little more expensive to read: more data files, one more delete
@@ -555,6 +866,14 @@ shapeshift compact orders
   them. Its manifest list names a single data manifest, however many the merges built up.
 - **Time travel still works.** Earlier snapshots keep their files, so a compaction briefly
   *adds* storage; `expire` (below) is what deletes the files only history reads.
+- **Equality deletes** (another engine's: Flink's upsert mode writes one every commit) are applied
+  too, as `check` applies them: every data file one can reach is rewritten without the rows it
+  deletes, and the delete files go with the position-delete files. A merge applies them too, and
+  leaves them for the compaction (see [Upsert](#upsert--merge-on-a-key)). Another engine's `int`,
+  `float` and `timestamptz` columns, and partitions on them, are written back as they are, and a
+  migrated file that left out its partition column is rewritten with the value its manifest
+  records. Stop a Flink job that commits every checkpoint while the compaction runs, or the commit
+  guard refuses it.
 - Nothing to do (no delete files, no partition with two small files) commits nothing.
 - It works on an object-store URL too, in a build with `--features object_store`.
 
@@ -595,6 +914,44 @@ compacted (the compaction keeps its inputs), **10.3 MiB in 38 files** after `exp
 0s` (0.01 s), which deleted 31 data files, 30 delete files and 92 manifests and manifest lists.
 The 8.3 MiB table it started from plus the 1.4 MiB of rows the merges added account for most of
 that; the old `metadata.json` files (one per commit) are kept.
+
+### Add files — adopt Parquet that already exists
+
+Parquet another engine wrote (a Spark job, a Hive table's directory, pyarrow, `shape --to
+parquet`) can become a table's without being read and written again. `shapeshift add-files` adds
+files that exist to a table that exists, in one `append` snapshot:
+
+```sh
+shapeshift add-files events archive/*.parquet --dry-run   # check every file first
+shapeshift add-files events archive/*.parquet
+# added 3 file(s) to events → snapshot 1379766679280501551 (append)
+#   3000 row(s), 34.0 KiB, in 1 partition(s)
+#   3 file(s) outside the table: it reads them where they are, and shapeshift never deletes them
+#   name mapping written: a file with no field ids is read by its columns' names
+```
+
+- **Checked before anything is added.** Each file must be readable as the table's:
+  - flat, each column one of the table's fields (by field id, or by name);
+  - of its field's type, or one Iceberg promotes to it;
+  - every required field present;
+  - for a partitioned table, every row in one partition.
+
+  A file that is not refuses the run, with every problem of every file named, and nothing is
+  committed. `--dry-run` checks and commits nothing.
+- **Described from its footer.** The manifest records each file's rows, size, value and null
+  counts, and min/max bounds where they are bounds Iceberg can use. For a partitioned table, the
+  columns it partitions by are read to know the partition. No row is rewritten.
+- **Read by name.** Files with no Iceberg field ids (most engines' plain Parquet) are read through
+  the table's name mapping, which the run writes or extends.
+- **Whose files they are.** A file under the table's directory becomes the table's: a compaction
+  and an expiry delete it once no snapshot reads it. A file elsewhere is read where it is, and
+  never deleted.
+- **Guarded**, as every commit is. A conflict exits 75 and removes only the manifests the run
+  wrote; `--run-id` makes a retry safe. `--from-list` reads the files from a list (`-` for stdin).
+- It works on an object-store URL and through a REST catalog (`--catalog`) too, in a build with
+  `--features object_store`: the files are then URLs in the table's own store.
+
+The rules in full: [docs/SPEC.md §7f](docs/SPEC.md#7f-adding-existing-parquet-shapeshift-add-files).
 
 ### Concurrent writers — the commit guard
 
@@ -697,6 +1054,16 @@ $ shapeshift shape -i day2.jsonl --catalog http://localhost:8181 --table lake.or
   Credentials go over https, or plain http only to this machine. On a network trusted on its
   own terms, such as a compose network (`http://polaris:8181`), `--insecure-catalog` lets them
   go over plain http for that run, with a warning; no variable or spec field turns that on.
+- **Where the catalog's tables may be.** The catalog says where each table is, and a run reads,
+  writes and deletes there with this machine's store credentials. `SHAPESHIFT_CATALOG_LOCATIONS`
+  bounds that: the URLs of directories, separated by commas (`s3://lake/warehouse,s3://lake/stage`).
+  A table the catalog places under none of them is refused before anything is read, written or
+  deleted there, by every command (SPEC §5a). That bounds where a run writes and deletes, not
+  what it reads: a table under a place can still name files elsewhere in its store, and those
+  are read; store credentials scoped to the warehouse bound reads too. A `file:` place is
+  matched by its path as written, so a symbolic link under it that leads elsewhere is not
+  bounded by it. Set to nothing, the variable is refused; unset, the catalog is trusted with the
+  place.
 - **The system's CA certificates must be installed** (the `ca-certificates` package on Debian,
   Ubuntu and Alpine): an `object_store` build checks TLS against the system's roots, and without
   any its HTTP client cannot start, so every catalog and object-store call fails, plain http
@@ -760,8 +1127,8 @@ writing to it afterwards.
   them, and needs a build with `--features zstd` (the lean binary stays free of C code and says
   so when it meets one).
 - **Refused rather than written wrong:** a format version 1 or 3 table (shapeshift writes v2
-  snapshots), a table whose partitioning has evolved, encrypted manifests, and, for a merge or
-  a compaction, equality deletes (Flink's).
+  snapshots), a table whose partitioning has evolved, and encrypted manifests. Another engine's
+  equality deletes (Flink's) are applied by a merge, `check` and `compact`.
 
 Checked against tables PyIceberg made: shapeshift appends, merges, compacts and expires them,
 PyIceberg writes to them in between, and DuckDB and PyIceberg both read exactly the expected
@@ -836,7 +1203,7 @@ $ shapeshift relocate s3://new/orders --catalog https://polaris.example.com/api/
 
 ### Script it — `--summary-json`
 
-`shape`, `compact`, `expire` and `relocate` take `--summary-json`: instead of the text report,
+`shape`, `compact`, `add-files`, `expire` and `relocate` take `--summary-json`: instead of the text report,
 stdout carries exactly **one JSON document on one line**, so a script or an orchestrator step
 reads what the run did without parsing prose. Logs and the text error still go to stderr.
 
@@ -854,8 +1221,9 @@ order is not part of the contract.)
 
 | Command | Fields besides `summary_version`, `command`, `ok` |
 |---|---|
-| `shape` | `dataset`; `run_id` (or null); `output` {`format`, `path`, `compression`, `catalog` {`uri`, `table`, `warehouse` (or null)} or null}; `rows` {`in`, `out`, `rejected`, `filtered`, `parse_errors`}; `where` {`expr`, `filtered`, `type_mismatches`, `first_mismatch`} (null without one); `row_groups`; `bytes`; `rejects` {`path`, `rows`} or null; `table` {`version` (null for a catalog commit), `snapshot_id`, `metadata`, `rebases`, `earlier_attempt` (true when an earlier attempt of the run had committed `snapshot_id`; `version` and `metadata` are then null)} (null for Parquet); `merge` (null unless `--merge-on`); `drift` (null under `--on-drift ignore`; `report` is the `.drift.json` path, null when nothing drifted) |
-| `compact` | `table`; `catalog` (the `--catalog` URI, or null); `warehouse` (or null); `committed`; `version` (null for a catalog commit) and `snapshot_id` (both null when there was nothing to compact); `data_files` {`rewritten`, `written`, `kept`}; `delete_files_removed`; `position_deletes_applied`; `rows_rewritten`; `bytes` {`rewritten`, `written`}; `partitions_compacted`; `options` {`target_file_size`, `compression`} |
+| `shape` | `dataset`; `run_id` (or null); `output` {`format`, `path`, `compression`, `catalog` {`uri`, `table`, `warehouse` (or null)} or null}; `rows` {`in`, `out`, `rejected`, `filtered`, `parse_errors`}; `where` {`expr`, `filtered`, `type_mismatches`, `first_mismatch`} (null without one); `row_groups`; `bytes`; `rejects` {`path`, `rows`} or null; `table` {`version` (null for a catalog commit), `snapshot_id`, `metadata`, `rebases`, `earlier_attempt` (true when an earlier attempt of the run had committed `snapshot_id`; `version` and `metadata` are then null)} (null for Parquet); `merge` (null unless `--merge-on`); `drift` (null under `--on-drift ignore`; `report` is the `.drift.json` path, null when nothing drifted); `source` {`kind`, `from`, `position`, `new`, `replayed`, `already_read`, `bounded`} (a pulled source only); `sync` {`state`, `follow` {`position`, `head`}, `lag` {`seconds`, `records`}, `capture` {`age_seconds`}, `headroom` {`seconds` {`retention`}}} (a source that is a feed only: a Kafka topic, SPEC §2.9; absent when the feed's offsets cannot be read; a time it cannot give is null, and `headroom.seconds` is `{}`, with no `retention` key, when the topic has no retention budget, the lag's age is not known, or the table's offset is already below what the topic holds) |
+| `compact` | `table`; `catalog` (the `--catalog` URI, or null); `warehouse` (or null); `committed`; `version` (null for a catalog commit) and `snapshot_id` (both null when there was nothing to compact); `data_files` {`rewritten`, `written`, `kept`}; `delete_files_removed` (position- and equality-delete files); `position_deletes_applied`; `equality_delete_files_removed`; `equality_deletes_applied`; `rows_rewritten`; `bytes` {`rewritten`, `written`}; `partitions_compacted`; `options` {`target_file_size`, `compression`} |
+| `add-files` | `table`; `catalog` (the `--catalog` URI, or null); `warehouse` (or null); `run_id` (or null); `dry_run`; `committed`; `earlier_attempt` (true when an earlier attempt of the run had committed `snapshot_id`; nothing was added again); `version` (null unless committed, and for a catalog commit) and `snapshot_id` (null unless committed, or an earlier attempt's); `files` {`added`, `outside_table`}; `rows_added`; `bytes_added`; `partitions`; `name_mapping` (`written`, `extended` or `kept`); on a dry run, these describe the plan |
 | `expire` | `table`; `catalog` (the `--catalog` URI, or null); `warehouse` (or null); `dry_run`; `committed`; `version` (null unless committed, and for a catalog commit); `snapshots` {`expired` (oldest first), `retained`}; `deleted` {`data_files`, `delete_files`, `manifests`, `manifest_lists`, `bytes`} — in a dry run, what a real run would delete; `files_outside_table`; `files_not_deleted`; `options` {`older_than_ms`, `retain_last`} |
 | `relocate` | `table`; `dry_run`; `committed`; `version` (null unless committed); `already_anchored`; `from` (the location it recorded); `to`; `table_uuid` (afterwards; in a dry run, as it is); `new_uuid` (in a dry run, whether it would be); `undecided` (in a dry run that needs `--moved` or `--copy`, why; else null); `snapshots`; `rewritten` {`manifest_lists`, `manifests`, `delete_files`} — in a dry run, what a real run would rewrite; `data_files`; `files_outside_table`; `superseded` {`files`, `deleted`, `not_deleted`}; `metadata` (the metadata file the table names afterwards; in a dry run that would commit, the one a real run would write, which does not exist yet); `catalog` {`uri`, `table`, `warehouse`, `registered` (true: registered now; false: the catalog already had it, which includes a request this run made that the catalog applied but whose answer was lost; null in a dry run)} or null |
 
@@ -872,11 +1240,15 @@ order is not part of the contract.)
 ### Let an agent use it — `shapeshift mcp`
 
 `shapeshift mcp` serves shapeshift's tools to an AI agent (Claude Desktop, an IDE, your own) over
-the Model Context Protocol, on stdio. It is read-only: the agent can infer a spec from a
-sample, check a spec, look at a file's records, inspect a table and its history, and preview
-rows, all under `--root`. With `--console http://127.0.0.1:8087` it reads a running console's
-datasets, runs, alerts and connectors instead. No tool takes a URL or a credential, results
-read from data are marked as data, and every call is logged to stderr.
+the Model Context Protocol, on stdio. It is read-only unless told: the agent can infer a spec
+from a sample, check a spec, look at a file's records, inspect a table and its history, and
+preview rows, all under `--root`. With `--console http://127.0.0.1:8087` it reads a running
+console's datasets, runs, alerts and connectors instead. `--allow-write` adds tools that shape a
+file into a table and compact one (in console mode: run and save datasets, flush a connector,
+resolve an incident), and `--allow-destructive` tools that expire and relocate, each a dry run
+first and then a call with the dry run's token. No tool takes a URL or a credential, an agent's
+spec reads local files only, results read from data are marked as data, and every call is
+logged to stderr.
 
 ```json
 { "mcpServers": { "shapeshift": { "command": "shapeshift", "args": ["mcp", "--root", "/data/samples"] } } }
@@ -886,7 +1258,7 @@ The tools, the two modes and the safety rules: [docs/MCP.md](docs/MCP.md).
 
 ### Monitor it — `--metrics-file`
 
-The same four commands take `--metrics-file <path>`: on exit, the run's numbers are written to
+The same five commands, `check`, `sync verify` and `transition check` take `--metrics-file <path>`: on exit, the run's numbers are written to
 that file in the Prometheus text format, replacing it whole (written beside it, then renamed),
 for node_exporter's textfile collector or any file scraper. A run lives seconds, so there is
 no listener to scrape. Off unless given: without the flag nothing is kept or written, and
@@ -895,21 +1267,52 @@ nothing is ever sent anywhere.
 ```console
 $ shapeshift shape -s orders.yaml --metrics-file /var/lib/node_exporter/textfile/orders.prom
 $ grep -v '^#' /var/lib/node_exporter/textfile/orders.prom | head -4
-shapeshift_build_info{version="0.6.0"} 1
+shapeshift_build_info{version="0.7.0"} 1
 shapeshift_run_last_bytes_written{dataset="orders",command="shape"} 868
 shapeshift_run_last_duration_seconds{dataset="orders",command="shape"} 0.014
 shapeshift_run_last_end_timestamp_seconds{dataset="orders",command="shape"} 1795759475.58
 ```
 
-| Metric (a gauge; labels `dataset` for `shape`, and `command`) | What it is |
+| Metric (a gauge; labels `dataset` for `shape`, `sync` and `sync verify`, `table` for `check`, and `command`) | What it is |
 |---|---|
-| `shapeshift_run_last_exit_status` | 0, 75 (another writer committed first: run it again) or 1 |
+| `shapeshift_run_last_exit_status` | 0, 75 (another writer committed first: run it again) or 1; a `check` or `sync verify` is 1 on a finding and 2 when it could not run |
 | `shapeshift_run_last_end_timestamp_seconds` | When the last run ended |
 | `shapeshift_run_last_success_timestamp_seconds` | When a run last succeeded: carried over by a failed run, so a freshness alert reads `time() - this` |
 | `shapeshift_run_last_duration_seconds` | How long the last run took |
+| `shapeshift_run_last_cpu_seconds`, `shapeshift_run_last_peak_memory_bytes` | What the last run cost, failed or not, as the operating system counts it (`getrusage`): its CPU time, user and system across its threads, and the most resident memory it held. Not written on Windows |
 | `shapeshift_run_last_rows_{in,out,rejected,filtered,deleted,stale}`, `shapeshift_run_last_bytes_written` | `shape`'s counts, as `--summary-json` gives them (a successful run only) |
 | `shapeshift_source_last_records_{new,replayed}`, `shapeshift_source_last_position_timestamp_seconds` | A pulled source's last pull, and its position when the cursor is a time (the lag is now minus it) |
+| `shapeshift_sync_state{state}`, `shapeshift_sync_lag_{seconds,records}`, `shapeshift_sync_capture_age_seconds`, `shapeshift_sync_headroom_seconds{budget}`, `shapeshift_sync_seed_rows`, `shapeshift_sync_slot_{retained,safe_wal_size}_bytes` | A feed's (a Kafka topic's) state after the last run (1 for `seeding`, `level` or `catching-up`), its lag, the age of its newest record, its retention less the lag, a `sync` step's seed rows so far, and the WAL the capture's slot keeps and may yet keep (`sync.slot`; SPEC §2.9, §5c) |
+| `shapeshift_check_last_rows_{read,failed,breaching,added}`, `shapeshift_check_last_snapshots`, `shapeshift_check_last_rule_failures{rule}`, `shapeshift_check_last_{event,commit}_timestamp_seconds` | A `check`'s findings, a breach included: the rows it read, those that broke a rule and a `quarantine` or `error` one, what the snapshots it covered added, each rule's failures, the newest event time read and the table's last commit |
+| `shapeshift_sync_verify_last_{source_rows,equal,missing,extra,differ,moved}`, `shapeshift_sync_verify_last_{whole,confirmed}` | A `sync verify`'s comparison, findings or not: the source rows it read, the keys whose row is the same on both sides, the keys missing from the table, extra in it or differing, those that changed while it read (not findings), and whether it read the whole table and confirmed each difference (1 or 0) |
 | `shapeshift_build_info{version}` | 1 |
+
+Ready-made dashboards and alert rules for these, one dashboard per kind of work (sync, migration,
+parity and quality checks, performance), are in [`docs/monitoring/`](./docs/monitoring/)
+([docs/METRICS.md](./docs/METRICS.md) lists them). Below, each is filled by ten minutes of runs
+in the [workshop](./workshop/README.md)'s kit, with Prometheus and Grafana scraping
+`--metrics-file` files and the console's `/metrics`. Every number is this one machine's.
+
+**Sync**: a 50,000-row Postgres table seeded in chunks of 7,000, then kept level while changes
+arrive through Kafka; its capture's replication slot keeps the WAL that grows on the right.
+
+![The sync dashboard: state, lag, seed rows, capture age, headroom, replication slot WAL, steps](./docs/images/dashboard-sync.png)
+
+**Migration**: a topic's move refereed by `transition check` (here fenced, every record proven
+equal), and a table's move by `relocate`.
+
+![The migration dashboard: transition state, reached and fenced, findings, records equal, behind, groups, check status and timing, relocations](./docs/images/dashboard-migration.png)
+
+**Parity and quality checks**: `sync verify` finds one key missing from a table and one
+differing (the difference comes and goes as the source row is changed back and forth); `check`
+finds three rows breaking an `accepted_values` rule.
+
+![The checks dashboard: verify differences over time, rows read and keys the same, check breaches by rule, freshness](./docs/images/dashboard-checks.png)
+
+**Performance**: each run's duration, CPU time and peak memory, as the run itself reports them,
+and the console's CPU, memory and ingest.
+
+![The performance dashboard: run duration, CPU time, peak memory, cores used, rows and bytes a second, the console's CPU and memory, ingest](./docs/images/dashboard-performance.png)
 
 A failed run writes its status, end time and duration. A run killed before it can write
 leaves the previous file, whose end time then goes stale: the same freshness alert catches
@@ -1003,7 +1406,6 @@ needing a look and once when it stops. **Connectors** take records pushed to an 
 (`shapeshift serve --ingest-addr 0.0.0.0:8088`; `POST /v1/ingest/<connector>` with the
 connector's token), batch them, and land each batch through a dataset. With `--catalog` (a build
 with `object_store`), a **Catalog** page browses a REST catalog's tables, read-only.
-*(Unreleased.)*
 
 It is a *shaper* console, not a control plane: single-user, and it binds to
 `127.0.0.1` with **no authentication of its own** — keep it on loopback, or front it
@@ -1211,19 +1613,28 @@ it does that one job completely.
 
 ## Status
 
-> **v0.6.0** (2026-11-29). 0.6 reads CSV, TSV and XML as well as JSON (and `convert`s them to JSON
-> Lines), applies change feeds (`changes:`, Debezium and Flink CDC presets) with deletes
-> remembered, and in builds with the `http`, `mysql` or `postgres` feature pulls from a REST or SOAP
-> endpoint, MySQL or Postgres, each run resuming where the table says the last stopped. The full loop — infer → shape → Parquet **and** Iceberg v2 — runs
-> end-to-end, with upsert (`--merge-on`) into local and object-store tables, and both outputs are
-> DuckDB-verified (`read_parquet` and `iceberg_scan`, identical rows and aggregates; merges by a
-> randomized model-check). 0.5 commits through an Iceberg REST catalog (`--catalog`, with a bearer
-> token or OAuth2 client credentials), re-anchors a moved or copied table (`relocate`), filters
-> rows (`where`), makes a retry safe (`--run-id`), writes into tables other engines made, and shows
-> runs and table history in the console. It is ~28,000 Rust LOC across the 6 core crates (plus the
-> opt-in `serve` console) with **298 tests passing** (with the `object_store` and `serve`
-> features); `cargo clippy --workspace --all-targets -- -D warnings` (default and all features)
-> and `cargo fmt --check` are both clean.
+> **v0.7.0** (2026-12-22). 0.7 checks what it lands against quality rules in the spec, runs the
+> same rules on tables Spark, Flink and PyIceberg wrote (`check`), says what a changed spec would
+> do before it runs (`plan`), adds Parquet that already exists to a table in place (`add-files`),
+> and reads Avro and Parquet as well. In a build with the `kafka` feature it drains a Kafka topic,
+> its offsets in the table and how far behind each run left it in the report; with `postgres` or
+> `mysql`, it keeps a table level with a database table (`sync`, checked by `sync verify`).
+>
+> 0.6 reads CSV, TSV and XML as well as JSON (and `convert`s them to JSON Lines), applies change
+> feeds (`changes:`, Debezium and Flink CDC presets) with deletes remembered, and in builds with the
+> `http`, `mysql` or `postgres` feature pulls from a REST or SOAP endpoint, MySQL or Postgres, each
+> run resuming where the table says the last stopped. The full loop — infer → shape → Parquet
+> **and** Iceberg v2 — runs end-to-end, with upsert (`--merge-on`) into local and object-store
+> tables, and both outputs are DuckDB-verified (`read_parquet` and `iceberg_scan`, identical rows
+> and aggregates; merges by a randomized model-check). 0.5 commits through an Iceberg REST catalog
+> (`--catalog`, with a bearer token or OAuth2 client credentials), re-anchors a moved or copied
+> table (`relocate`), filters rows (`where`), makes a retry safe (`--run-id`), writes into tables
+> other engines made, and shows runs and table history in the console.
+>
+> In all, 0.7 is about 125,000 lines of Rust across its 15 crates (inline tests included), with
+> **1,314 tests passing** under `cargo test --workspace --all-features` (those against a live
+> Postgres, MySQL or Kafka skip without one); `cargo clippy --workspace --all-targets -- -D
+> warnings` (default and all features) and `cargo fmt --check` are both clean.
 
 ### Done
 
@@ -1254,6 +1665,21 @@ it does that one job completely.
 - [x] **Schema drift detection & mitigation** — undeclared fields and silently-nulled coercions are
       counted, reported (`<output>.drift.json`, with the column declarations that would keep them),
       and handled by policy: `warn` (default), `rescue`, `quarantine`, `error`, or `ignore`.
+- [x] **Quality rules** — `not_null`, `unique`, `range`, `accepted_values`, `matches` and
+      `max_lateness`, each `warn`, `quarantine` or `error`, checked on every row as it streams and
+      reported per rule (`<output>.quality.json`, `--summary-json`, the snapshot summary).
+- [x] **`shapeshift check`** — the rules against an Iceberg table another engine writes, only
+      what the snapshots since a given one added, with its freshness and volume; checked against
+      PyIceberg's tables in CI, and Spark's by hand.
+- [x] **`shapeshift lag`** — a consumer group's lag on a Kafka topic, whichever engine reads it:
+      per partition and in all, with the age of the oldest record it has yet to read
+      (`--features kafka`). Unit-tested; its live test against a broker has not run yet.
+- [x] **`shapeshift job`** — a Flink job's health from its JobManager's REST API: state,
+      checkpoints, restarts, backpressure, records in and out (`--features http`). Tested
+      against a fake JobManager. A Spark Structured Streaming query's from its checkpoint:
+      its batches, its latest commit's age, a batch in flight, its sources' offsets and a
+      Kafka source's lag. Tested on checkpoints Spark 4.0.1 wrote, and on a query as it ran;
+      the lag against a live broker not yet.
 - [x] Hand-rolled, **field-id-carrying** Avro OCF encoder (no Avro crate; readable manifests).
 - [x] Embeddable: `shapeshift-core` (no I/O deps) driving sinks through the `Sink` trait.
 - [x] **Zero-allocation record parsing**: JSONL *and* `json-array` land on a reusable simd-json *tape* — a flat
@@ -1277,6 +1703,8 @@ it does that one job completely.
       so any engine reads it with no flag.
 - [x] **Row filter `where`**, **run ids** (`--run-id`), and **writing into tables other
       engines made** (0.5).
+- [x] **`shapeshift transition`** (0.7, a basic version, `--features transition`): a read-only
+      referee for a topic copied to a new cluster, resumable from its journal.
 
 ### Limits
 
@@ -1311,7 +1739,7 @@ it does that one job completely.
   original partitioning; merging into or compacting one whose data files are zstd needs a build
   with `--features zstd`.
 - Integer timestamps read as epoch-milliseconds, integer dates as epoch-days; `timestamp` is zone-less
-  (Iceberg `timestamp`, not `timestamptz`).
+  (Iceberg `timestamp`), and `timestamptz` the same instant labelled UTC (Iceberg `timestamptz`).
 - **Concurrent writers** are guarded, not coordinated: a writer that loses a race exits 75 and
   must run again (an orchestrator's retry). Through `--catalog` (0.5) an append that loses is
   rebuilt on the new head and committed again, up to 16 times; a merge is not. The guard needs a store that honours conditional

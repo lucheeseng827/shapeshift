@@ -1,0 +1,2 @@
+# A tape is hash-chained line by line: its bytes, line endings included, are kept as made.
+*.tape -text

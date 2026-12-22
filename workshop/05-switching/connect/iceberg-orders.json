@@ -1,0 +1,16 @@
+{
+  "connector.class": "org.apache.iceberg.connect.IcebergSinkConnector",
+  "topics": "pg.public.orders",
+  "tasks.max": "1",
+  "transforms": "dbz",
+  "transforms.dbz.type": "org.apache.iceberg.connect.transforms.DebeziumTransform",
+  "iceberg.tables": "connect.orders",
+  "iceberg.tables.auto-create-enabled": "true",
+  "iceberg.tables.evolve-schema-enabled": "true",
+  "iceberg.control.commit.interval-ms": "10000",
+  "iceberg.catalog.type": "rest",
+  "iceberg.catalog.uri": "http://polaris:8181/api/catalog",
+  "iceberg.catalog.warehouse": "lake",
+  "iceberg.catalog.credential": "${file:/lab/.polaris.properties:credential}",
+  "iceberg.catalog.scope": "PRINCIPAL_ROLE:ALL"
+}

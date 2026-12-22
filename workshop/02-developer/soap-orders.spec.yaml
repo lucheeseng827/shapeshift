@@ -1,0 +1,24 @@
+# Module 7: the same orders from the shop's SOAP service.
+dataset: soap_orders
+source:
+  http:
+    url: http://api:8080/ws/orders
+    soap:
+      action: urn:shop#GetOrders
+      body_template: >-
+        <GetOrders xmlns="urn:shop"><since>{{since}}</since><page>{{page}}</page><size>{{size}}</size></GetOrders>
+      username_env: SHOP_SOAP_USER          # a WS-Security UsernameToken, from the environment
+      password_env: SHOP_SOAP_PASSWORD
+    paging: { page: page, size: size, per_page: 3 }
+    incremental: { param: since, from: UpdatedAt, order: asc, tiebreak: "@id" }
+  xml:
+    record: /Envelope/Body/GetOrdersResponse/Order
+output:
+  format: iceberg
+  path: tables/soap_orders
+  merge_on: [id]
+columns:
+  - { name: id, from: "@id", type: int64, required: true }
+  - { name: customer, from: Customer, type: string }
+  - { name: amount, from: Amount, type: float64 }
+  - { name: updated_at, from: UpdatedAt, type: timestamp }

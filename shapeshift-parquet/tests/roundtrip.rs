@@ -21,6 +21,7 @@ fn cols() -> Vec<ColumnSpec> {
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "amt".into(),
@@ -28,6 +29,7 @@ fn cols() -> Vec<ColumnSpec> {
             ty: ColumnType::Float64,
             transform: None,
             required: false,
+            default: None,
         },
         ColumnSpec {
             name: "name".into(),
@@ -35,6 +37,7 @@ fn cols() -> Vec<ColumnSpec> {
             ty: ColumnType::String,
             transform: None,
             required: false,
+            default: None,
         },
     ]
 }
@@ -181,6 +184,7 @@ fn multiple_row_groups_stream() {
             ty: ColumnType::Int64,
             transform: None,
             required: false,
+            default: None,
         }],
         false,
     )

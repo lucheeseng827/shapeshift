@@ -1,0 +1,7 @@
+[
+  {"id": 1, "amount": 11.0, "status": "shipped"},
+  {"id": 5, "amount": 50.0, "status": "new"},
+  {"id": 2, "amount": 25.0, "status": "billed"},
+  {"id": 3, "amount": 32.0, "status": "shipped"},
+  {"id": 6, "amount": -1.0, "status": "refunded"}
+]

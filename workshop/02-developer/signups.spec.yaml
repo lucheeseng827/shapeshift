@@ -1,0 +1,19 @@
+# Module 1: every column chosen, typed and transformed by hand.
+dataset: signups
+source: { format: jsonl }
+output: { format: parquet, path: signups.parquet }
+schema: strict            # only these columns; nothing rides along
+columns:
+  - { name: id, type: int64, required: true }          # "101" and 103.0 coerce; 104.5 cannot
+  - { name: name, from: user.name, type: string, transform: trim }
+  - { name: email, from: $.user.email, type: string, transform: lowercase }
+  - { name: plan, type: string, transform: uppercase }
+  - { name: price_cents, from: price, type: int64, transform: dollars_to_cents }
+  - { name: first_sku, from: items.0.sku, type: string }   # an array index
+  - { name: items, type: json }                            # the whole array, as JSON text
+  - { name: signed_up, type: timestamp }                   # an offset is applied, then dropped
+  - { name: trial_ends, type: date }                       # an integer is epoch-days
+  - { name: last_seen, type: timestamp }                   # an integer is epoch-milliseconds
+  - { name: coupon, type: string, transform: empty_to_null }
+  - { name: adjust, type: float64, transform: abs }
+  - { name: raw, from: $, type: json }                     # the whole record

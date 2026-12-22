@@ -1,0 +1,4 @@
+{"id": 1011, "customer": {"name": "Alan", "country": "GB"}, "amount": "45.00", "currency": "GBP", "ordered_at": "2026-07-15T09:00:00Z", "day": "2026-07-15", "items": ["enigma"], "paid": true}
+{"id": 1012, "customer": {"name": "Katherine", "country": "US"}, "amount": "n/a", "currency": "USD", "ordered_at": "2026-07-15T10:00:00Z", "day": "2026-07-15", "items": ["slide rule"], "paid": false}
+{"customer": {"name": "Unknown", "country": "US"}, "amount": 8, "currency": "USD", "ordered_at": "2026-07-15T11:00:00Z", "day": "2026-07-15", "items": [], "paid": true}
+{"id": 1014, "customer": {"name": "Tim", "country": "GB"}, "amount": 30, "currency": "GBP", "ordered_at": "2026-07-15T12:00:00Z", "day": "2026-07-15", "items": ["www"], "paid": true}

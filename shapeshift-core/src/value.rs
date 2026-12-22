@@ -81,6 +81,11 @@ pub struct Segment {
 }
 
 impl Segment {
+    /// Whether the segment reads as an array index (`0`, `12`).
+    pub(crate) fn has_index(&self) -> bool {
+        self.index.is_some()
+    }
+
     /// One segment from its literal key: the row filter's quoted segments (`"a.b"`) carry
     /// characters a dotted path cannot.
     pub(crate) fn new(key: String) -> Segment {

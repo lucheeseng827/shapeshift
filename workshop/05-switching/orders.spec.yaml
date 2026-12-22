@@ -1,0 +1,17 @@
+# One day's orders merged into lake.shapeshift.orders on `id`: the same job as spark/merge.sql.
+# `schema: strict` keeps the table to these columns, so a field the spec does not name (day 2's
+# `coupon`) is drift: `warn` writes the rows without it, and says so.
+dataset: orders
+source: { format: jsonl }
+schema: strict
+drift: { policy: warn }
+output:
+  format: iceberg
+  catalog: { uri: http://polaris:8181/api/catalog, warehouse: lake, table: shapeshift.orders }
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer, type: string }
+  - { name: amount, type: float64 }
+  - { name: status, type: string }
+  - { name: updated_at, type: timestamp }

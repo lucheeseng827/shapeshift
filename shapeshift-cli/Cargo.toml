@@ -16,7 +16,7 @@ default = []
 # Object-store output (S3/GCS/Azure) via `--output <url>`. OFF by default so the
 # lean musl-static `shapeshift` binary never links the cloud SDKs; CI asserts their
 # absence from the default build.
-object_store = ["dep:shapeshift-objstore", "shapeshift-serve?/catalog"]
+object_store = ["dep:shapeshift-objstore", "shapeshift-serve?/catalog", "shapeshift-serve?/store-log"]
 # Opt-in "fat build": links the zstd C codec so `--compression zstd` works for both
 # Parquet output and the Iceberg data files. OFF by default — the lean binary stays
 # Snappy-only (pure Rust, musl-static with no C codecs).
@@ -38,11 +38,25 @@ mysql = ["dep:shapeshift-source-mysql", "shapeshift-serve?/mysql"]
 # Opt-in Postgres source (`shape --from postgres://…`, `source.postgres`), on the pure-Rust
 # client over rustls. OFF by default.
 postgres = ["dep:shapeshift-source-postgres", "shapeshift-serve?/postgres"]
+# Opt-in Kafka source (`shape --from kafka://<brokers>/<topic>`, `source.kafka`): a bounded
+# drain of a topic, its offsets kept in the table, on shapeshift's own pure-Rust client. OFF by
+# default so the lean binary links no Kafka client.
+kafka = ["dep:shapeshift-source-kafka", "shapeshift-serve?/kafka"]
+# Opt-in log source (`source.log`): a log of sealed segments on a disk (a console connector's),
+# read from the sequence number the table records, and pruned once passed. No new dependency
+# outside the workspace; OFF by default as the other sources are. (The console, `serve`, links
+# the same crate either way: its connectors write logs.)
+log = ["dep:shapeshift-source-log"]
+# Opt-in `shapeshift transition`: the referee of a topic copied to a new cluster (`check`,
+# `journal verify`), read-only, on the same Kafka client. A feature of its own, so a build that
+# drains topics carries no referee, and one that referees reads no topic into a table. OFF by
+# default.
+transition = ["dep:shapeshift-transition", "shapeshift-transition/kafka"]
 
 [dependencies]
 shapeshift-core = { workspace = true }
 shapeshift-json = { workspace = true }
-shapeshift-parquet = { workspace = true }
+shapeshift-parquet = { workspace = true, features = ["tape"] }
 shapeshift-iceberg = { workspace = true }
 # `shapeshift mcp`: in the default binary (it adds no dependency and opens no listener).
 shapeshift-mcp = { workspace = true }
@@ -51,14 +65,27 @@ shapeshift-serve = { workspace = true, optional = true }
 shapeshift-source-http = { workspace = true, optional = true }
 shapeshift-source-mysql = { workspace = true, optional = true }
 shapeshift-source-postgres = { workspace = true, optional = true }
+shapeshift-source-kafka = { workspace = true, optional = true }
+shapeshift-source-log = { workspace = true, optional = true }
+shapeshift-transition = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+chrono = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# The MCP server's dry-run tokens, and the names a rebuild's start is staged under.
+uuid = { workspace = true }
 
 [dev-dependencies]
 # The stand-in server of the http-source tests reads its query with it.
 url = { workspace = true }
+# The kafka-source tests put records on a broker to drain: the client's writes, for tests.
+shapeshift-kafka = { workspace = true, features = ["write"] }
+# The sync test changes a real Postgres table as it seeds.
+postgres = { version = "0.19" }
+# ...and reads the table it lands back, to the microsecond.
+parquet = { workspace = true }
+arrow-array = { workspace = true }

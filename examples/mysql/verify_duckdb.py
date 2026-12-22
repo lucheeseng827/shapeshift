@@ -7,7 +7,9 @@ and compares DuckDB's count, distinct ids and sums with MySQL's own:
 
   * a table read by `--source-table --watermark`, its rows updated and new ones inserted
     between rounds, many sharing one `updated_at`;
-  * a run killed part-way (`kill -9`): it lands nothing, and the next resumes;
+  * a run killed part-way (`kill -9`) each round, held at a debug build's pause point: while
+    it reads and just before its commit it lands nothing, just after it its rows and its
+    position have landed together; the next resumes;
   * soft deletes through `changes:` (`op: is_deleted`, `delete: [true]`), read by a query;
   * a million rows at flat memory: the peak RSS of a 1,000,000-row load is compared with a
     100,000-row one.
@@ -125,6 +127,29 @@ def position_of(table, kind):
     return json.loads(raw) if raw else None
 
 
+def kill_at(point, cmd, root):
+    """Run `cmd`, hold it at the pause point `point` (a debug build's: `record-read`, its first
+    record read; `pre-commit`, all read and nothing committed; `committed`, its commit made), and
+    kill it there (`kill -9`). A run that ends before it gets there fails the check (a release
+    build has no pause points). Returns its exit status and its stderr."""
+    pause = tempfile.mkdtemp(prefix="pause-", dir=root)
+    env = dict(os.environ, SHAPESHIFT_TEST_PAUSE=f"{point}:{pause}")
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    reached = os.path.join(pause, f"{point}.reached")
+    deadline = time.monotonic() + 60
+    while not os.path.exists(reached) and proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    held = os.path.exists(reached)
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGKILL)
+    _, err = proc.communicate()
+    if not held:
+        sys.exit(f"MISMATCH: the run to be killed never held at `{point}`: build shapeshift "
+                 "without --release (pause points are a debug build's)\n"
+                 + err.decode(errors="replace")[-2000:])
+    return proc.returncode, err
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bin", default="target/debug/shapeshift")
@@ -166,7 +191,6 @@ def main():
     news = drain(a.bin, args, 3000)
     print(f"    initial load: runs of {news}")
     compare(duck, mysql, t1, "", "table, initial load")
-    killed_mid_read = 0
     for r in range(3):
         # An update stamps its row now, after every row already there (as
         # `ON UPDATE CURRENT_TIMESTAMP` does); new rows come after that.
@@ -181,45 +205,29 @@ def main():
         pos_before = position_of(t1, "mysql")
         # Where a run that reads everything commits: the newest stamp.
         want_end = sql(mysql, "select date_format(max(updated_at), '%Y-%m-%dT%H:%i:%sZ') from orders")[0][0]
-        # The run to kill names its own session, and is killed once its read is under way.
-        kill_url = a.url
-        kill_args = [kill_url if x == a.url else x for x in args]
-        proc = subprocess.Popen([a.bin, "shape", *kill_args, "--max-records", "100000"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        started = False
-        for _ in range(4000):
-            if proc.poll() is not None:
-                break
-            if sql(mysql, "select count(*) from information_schema.PROCESSLIST where COMMAND in ('Query', 'Execute') and INFO like 'SELECT * FROM `orders` WHERE %'")[0][0]:
-                started = True
-                break
-            time.sleep(0.005)
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGKILL)
-        _, err = proc.communicate()
+        # Killed at one point a round: while it reads, before its commit, after it.
+        point = ["record-read", "pre-commit", "committed"][r]
+        code, err = kill_at(point, [a.bin, "shape", *args, "--max-records", "100000"], root)
         err = err.decode(errors="replace").replace(os.environ["SHAPESHIFT_MYSQL_PASSWORD"], "***")
-        # SIGKILL (-9), or it finished first (0). Anything else is the run failing by itself.
-        if proc.returncode not in (0, -9):
-            sys.exit(f"MISMATCH: the run to be killed failed on its own:\n{err}")
-        if started and proc.returncode == -9:
-            killed_mid_read += 1
+        if code != -9:
+            sys.exit(f"MISMATCH: the run to be killed at `{point}` ended by itself ({code}):\n{err}")
         after = duck.sql(f"select count(*), sum(amount) from iceberg_scan('{t1}')").fetchall()
         pos_after = position_of(t1, "mysql")
-        # A commit is all or nothing: the rows and the position move together, or neither does.
-        if before == after and pos_after != pos_before:
-            sys.exit(f"MISMATCH: the killed run moved the position ({pos_before} -> {pos_after}) "
-                     f"and not the rows")
-        if before != after:
-            if not pos_after or pos_after.get("at") != want_end:
-                sys.exit(f"MISMATCH: the run's rows landed with the position {pos_after}, "
-                         f"not at {want_end}")
+        if point != "committed":
+            # Killed before its commit: neither its rows nor its position landed.
+            if after != before or pos_after != pos_before:
+                sys.exit(f"MISMATCH: the run killed at `{point}` landed something: rows "
+                         f"{before} -> {after}, position {pos_before} -> {pos_after}")
+        else:
+            # Killed after it: its rows and its position landed together, all of them.
+            if after == before or not pos_after or pos_after.get("at") != want_end:
+                sys.exit(f"MISMATCH: the run killed after its commit landed rows {before} -> "
+                         f"{after} with the position {pos_after}, not at {want_end}")
             compare(duck, mysql, t1, "", f"round {r + 1}, the run killed after its commit")
         news = drain(a.bin, args, 3000)
         print(f"    round {r + 1}: runs of {news}")
         compare(duck, mysql, t1, "", f"table, round {r + 1}")
-    if killed_mid_read == 0:
-        sys.exit("MISMATCH: no run was killed while it read: the kill was never tested")
-    print(f"    {killed_mid_read} of 3 runs killed while they read")
+    print("    3 runs killed: while one read, before one's commit, after one's commit")
 
     # Soft deletes, read by a query, applied through `changes:`.
     t2 = os.path.join(root, "soft")

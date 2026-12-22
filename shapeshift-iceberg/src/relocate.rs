@@ -954,11 +954,14 @@ fn commit_relocation(
     commit: RelocateCommit,
     summary: &mut RelocateSummary,
 ) -> Result<()> {
-    if let Err(e) = crate::publish_metadata_local(table_dir, commit.version, &commit.metadata_bytes)
-    {
-        for key in &commit.written {
-            let _ = std::fs::remove_file(table_dir.join(key));
+    if let Err(u) = crate::publish_local(table_dir, commit.version, &commit.metadata_bytes) {
+        // Kept while a snapshot may name them (an outcome unknown).
+        if !u.keep {
+            for key in &commit.written {
+                let _ = std::fs::remove_file(table_dir.join(key));
+            }
         }
+        let e = u.error;
         return Err(match crate::local_version(table_dir) {
             Ok(now) => crate::moved_on(e, base, now),
             Err(_) => e,

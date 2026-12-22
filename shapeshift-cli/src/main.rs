@@ -22,9 +22,16 @@ use shapeshift_json::{
 };
 use shapeshift_parquet::ParquetSink;
 
+mod check;
+mod job;
+mod lag;
 mod mcp;
+mod plan;
+mod spark_job;
+mod sync;
+mod verify;
 
-/// shapeshift — a streaming JSON, CSV and XML → Parquet/Iceberg shaper.
+/// shapeshift — a streaming JSON, CSV, XML, Avro and Parquet → Parquet/Iceberg shaper.
 #[derive(Parser)]
 #[command(name = "shapeshift", version, about, long_about = None)]
 struct Cli {
@@ -47,8 +54,36 @@ enum Cmd {
     /// Compact an Iceberg table: apply every delete and pack small files, in one
     /// `replace` snapshot.
     Compact(CompactArgs),
+    /// Add Parquet files that already exist to an Iceberg table, in place: one append snapshot
+    /// whose manifest lists them, each described from its footer. No row is rewritten and no
+    /// file is copied, moved or deleted. Every file is checked first; one the table could not
+    /// read refuses the run, every problem named, and nothing is committed.
+    AddFiles(AddFilesArgs),
     /// Expire old snapshots of an Iceberg table and delete the files only they read.
     Expire(ExpireArgs),
+    /// Check an Iceberg table another engine writes (Spark, Flink, PyIceberg) against a
+    /// spec's quality rules: only the data files added since a snapshot, with the table's
+    /// freshness and the rows each snapshot added. Read-only; exits 1 on a breach.
+    Check(check::CheckArgs),
+    /// How far a consumer group is behind on a Kafka topic, whichever engine reads it: per
+    /// partition, the high watermark against the group's committed offset, and the age of the
+    /// oldest record it has yet to read. Read-only (it joins no group); exits 1 past
+    /// `--max-lag`. A build with `--features kafka`.
+    Lag(lag::LagArgs),
+    /// A streaming job's health in one look, whichever cluster runs it: a Flink job's state,
+    /// checkpoints, restarts, backpressure and records in and out, from its JobManager's REST
+    /// API. Read-only; exits 1 when the job is not running or its latest checkpoint is past
+    /// `--max-checkpoint-age`. A build with `--features http`.
+    Job(job::JobArgs),
+    /// One bounded step of keeping a table level with a database table: the next chunk of its
+    /// seed (by primary key) and its change feed (`source.kafka`), committed in one snapshot
+    /// with both positions and the state. `sync status` prints what the table records.
+    Sync(sync::SyncArgs),
+    /// What running a spec would do to the table it writes, before it runs: the schema after
+    /// the change, the partitioning, and whether the write would be accepted, and if not, why
+    /// and what would work instead. Reads the table's metadata only; exits 1 on a breaking
+    /// change, so a CI job can run it on a pull request that edits a spec.
+    Plan(plan::PlanArgs),
     /// Re-anchor an Iceberg table that was copied or moved, so every path it records names
     /// where it is now and any engine reads it with no flag.
     Relocate(RelocateArgs),
@@ -60,6 +95,19 @@ enum Cmd {
     /// Serve shapeshift's tools to an AI agent over the Model Context Protocol (stdio).
     /// Read-only: it looks at files under --root, or at a running console (--console).
     Mcp(McpArgs),
+    /// Referee a topic copied to a new cluster: compare a sample of both sides' records, their
+    /// consumer groups, schemas and settings, and rule whether the copy is level, fenced and
+    /// proven. Read-only. A build with `--features transition`.
+    #[cfg(feature = "transition")]
+    Transition(TransitionArgs),
+    /// A build without the referee still knows the word, so `transition` says how to get it.
+    /// Hidden from --help: this build has no referee.
+    #[cfg(not(feature = "transition"))]
+    #[command(hide = true, disable_help_flag = true)]
+    Transition {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        _args: Vec<String>,
+    },
     /// Serve a local web console over the shaper (infer/shape/inspect/cost).
     /// Requires a build with `--features serve`.
     #[cfg(feature = "serve")]
@@ -81,6 +129,10 @@ enum CliSourceFormat {
     Csv,
     Tsv,
     Xml,
+    /// An Avro Object Container File (its schema in its header).
+    Avro,
+    /// A Parquet file.
+    Parquet,
 }
 impl From<CliSourceFormat> for SourceFormat {
     fn from(v: CliSourceFormat) -> Self {
@@ -90,7 +142,128 @@ impl From<CliSourceFormat> for SourceFormat {
             CliSourceFormat::Csv => SourceFormat::Csv,
             CliSourceFormat::Tsv => SourceFormat::Tsv,
             CliSourceFormat::Xml => SourceFormat::Xml,
+            CliSourceFormat::Avro => SourceFormat::Avro,
+            CliSourceFormat::Parquet => SourceFormat::Parquet,
         }
+    }
+}
+
+/// Whether the regular file at `path` ends as a Parquet file does: its footer's length, then
+/// `PAR1`, after the leading `PAR1`.
+/// Whether `a` and `b` are one file: the same device and inode where there are such (a hard
+/// link to it is the file too), else the same canonical path. Two paths that do not both
+/// resolve are not taken for one.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+    }
+}
+
+fn parquet_tail(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    // The footer's length, then `PAR1`: a length the file can hold (the leading magic, the
+    // footer, its length and the trailing magic), so a text file that merely ends in `PAR1`
+    // is not taken for one.
+    let mut tail = [0u8; 8];
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    len >= 12
+        && f.seek(SeekFrom::End(-8)).is_ok()
+        && f.read_exact(&mut tail).is_ok()
+        && &tail[4..] == b"PAR1"
+        && {
+            let footer = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+            footer > 0 && footer + 12 <= len
+        }
+        // And the footer is Parquet's metadata, read as a reader reads it: a text file whose
+        // last bytes only look like a length is still text.
+        && shapeshift_parquet::inspect(path).is_ok()
+}
+
+/// A Parquet or Avro file read as a text format: what it is, and the `--format` that reads it,
+/// rather than a parse error for every line of it.
+fn misread_binary(path: &Path, format: SourceFormat) -> Option<String> {
+    // Only a regular file is read twice: a pipe or `/dev/stdin` would lose what the sniff read.
+    if format.is_binary_file() || is_stdin(path) || !shapeshift_json::is_rereadable(path) {
+        return None;
+    }
+    let mut head = Vec::with_capacity(4);
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(std::fs::File::open(path).ok()?, 4),
+        &mut head,
+    )
+    .ok()?;
+    let (what, flag) = match head.as_slice() {
+        // A Parquet file ends with its magic too: a text file that starts `PAR1` (a CSV header
+        // of that name) is read as the text it is.
+        b"PAR1" if parquet_tail(path) => ("a Parquet file", "parquet"),
+        b"Obj\x01" => ("an Avro container file", "avro"),
+        _ => return None,
+    };
+    Some(format!(
+        "{} is {what}, not {}: read it with --format {flag} (`source.format: {flag}`)",
+        display_input(path),
+        format.name()
+    ))
+}
+
+/// An input's records, whatever its format: [`open_source`]'s, and a Parquet file's, which is
+/// read through Arrow ([`shapeshift_parquet::ParquetRecords`]).
+fn open_records(path: &Path, source: &SourceSpec) -> std::result::Result<RecordSource, JsonError> {
+    if let Some(e) = misread_binary(path, source.format) {
+        return Err(JsonError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            e,
+        )));
+    }
+    if source.format != SourceFormat::Parquet {
+        return open_source(path, source);
+    }
+    let rows = open_parquet(path)?;
+    Ok(Box::new(rows.map(|r| r.map_err(parquet_io))))
+}
+
+/// A Parquet input's rows: a file, never standard input (it is read from its footer).
+fn open_parquet(path: &Path) -> std::result::Result<shapeshift_parquet::ParquetRecords, JsonError> {
+    if is_stdin(path) {
+        return Err(JsonError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a Parquet input is read from its footer, so it is a file: name it (not `-`)",
+        )));
+    }
+    shapeshift_parquet::ParquetRecords::open(path).map_err(parquet_io)
+}
+
+fn parquet_io(e: ShapeError) -> JsonError {
+    JsonError::Io(std::io::Error::other(e.to_string()))
+}
+
+/// A Parquet file's rows straight onto the tape, and as values for inference, off one reader.
+struct ParquetTape(shapeshift_parquet::ParquetRecords);
+
+impl TapeSource for ParquetTape {
+    fn next_tape(&mut self) -> Option<std::result::Result<shapeshift_json::Tape<'_>, JsonError>> {
+        self.0.next_tape().map(|r| r.map_err(parquet_io))
+    }
+
+    fn next_owned(&mut self) -> Option<std::result::Result<serde_json::Value, JsonError>> {
+        self.0.next().map(|r| r.map_err(parquet_io))
     }
 }
 
@@ -327,6 +500,9 @@ struct ShapeArgs {
     /// in an existing namespace; one that holds data needs --append or --merge-on. An
     /// append another writer beat to the commit is rebuilt onto the new head and committed
     /// again; a merge is not (exit 75). A build with the `object_store` feature.
+    /// SHAPESHIFT_CATALOG_LOCATIONS (the URLs of directories, comma-separated) bounds where
+    /// the catalog's tables may be: one it places elsewhere is refused before anything is
+    /// written there.
     #[arg(long, requires = "table", conflicts_with = "output")]
     catalog: Option<String>,
     /// The catalog's table, `<namespace>.<name>` (with --catalog).
@@ -413,7 +589,7 @@ struct ShapeArgs {
     #[arg(long, value_name = "N")]
     max_records: Option<u64>,
     /// Stop an incremental source's run after this many pages, counted from the first
-    /// with a new record.
+    /// with a new record (a log's pages are its segments).
     #[arg(long, value_name = "N")]
     max_pages: Option<u64>,
     /// Stop an incremental source's run once this long has passed since its first new
@@ -428,9 +604,21 @@ struct ShapeArgs {
     /// The only hosts the source may connect to (`host` or `host:port`, comma-separated),
     /// whatever its spec says: the first URL, each redirect and page, a database's hosts as its
     /// driver reads them. For a runner that holds runs to a list of its own (a worker's
-    /// `--allow-source`). Unset: no limit.
+    /// `--allow-source`). Unset: no limit. Each is the name asked for: through a proxy the
+    /// environment names, the proxy decides where the connection lands.
     #[arg(long, value_name = "HOSTS", value_delimiter = ',')]
     source_hosts: Vec<String>,
+    /// Set by `shapeshift sync`: this run is a sync step (its seed, then its feed).
+    #[arg(skip)]
+    sync_step: bool,
+    /// Set by `shapeshift sync --into`: the step is a rebuild's, whose feed starts at its end
+    /// (see `cmd_shape`).
+    #[arg(skip)]
+    rebuild: bool,
+    /// Set by `shapeshift sync --replay-from`: the step reads its feed from the position this
+    /// snapshot of the table recorded.
+    #[arg(skip)]
+    replay_from: Option<i64>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -493,6 +681,54 @@ struct CompactArgs {
     /// Codec of the rewritten files.
     #[arg(long, value_enum, default_value_t = CliCompression::Snappy)]
     compression: CliCompression,
+    /// Print one JSON summary to stdout instead of the text report (`summary_version: 1`;
+    /// see the README). On failure stdout carries a JSON error instead; the exit status
+    /// is unchanged.
+    #[arg(long)]
+    summary_json: bool,
+    /// On exit, write the run's numbers to this file in the Prometheus text format (for
+    /// node_exporter's textfile collector or any file scraper), replacing it whole. A failed
+    /// run writes it too. Off unless given: nothing is kept or written otherwise.
+    #[arg(long, value_name = "PATH")]
+    metrics_file: Option<PathBuf>,
+}
+
+#[derive(Parser)]
+struct AddFilesArgs {
+    /// The Iceberg table: a directory, or an `s3://` / `gs://` / `az://` / `file://` URL
+    /// (in a build with `--features object_store`); with --catalog, `<namespace>.<name>`.
+    table: String,
+    /// The Parquet files to add: paths, for a table in a directory; URLs in the table's own
+    /// store, for a table in a store or a catalog. A file under the table's directory becomes
+    /// the table's (a later compaction and expiry delete it); one elsewhere is read where it is
+    /// and never deleted.
+    files: Vec<String>,
+    /// Also add the files this file lists, one per line (`-` reads them from stdin). Blank
+    /// lines and lines starting with `#` are skipped.
+    #[arg(long, value_name = "PATH")]
+    from_list: Option<String>,
+    /// Add the files through the REST catalog at this URI (`http(s)://host:port`); TABLE is
+    /// then the catalog's `<namespace>.<name>`. The commit goes through the catalog, with the
+    /// table's name mapping as a table property, asserting the table is as read: another
+    /// writer's commit in between refuses it (exit 75), and it is not retried. A build with the
+    /// `object_store` feature.
+    #[arg(long)]
+    catalog: Option<String>,
+    /// Which of the catalog's warehouses holds the table (with --catalog). Credentials
+    /// come from the environment: SHAPESHIFT_CATALOG_TOKEN, or SHAPESHIFT_CATALOG_CREDENTIAL.
+    #[arg(long, requires = "catalog")]
+    warehouse: Option<String>,
+    /// Insecure mode: let the catalog's credentials go over plain `http://` to another
+    /// machine (with --catalog). Without it they go only over https, or to this machine.
+    #[arg(long, requires = "catalog")]
+    insecure_catalog: bool,
+    /// Name this run: recorded in its snapshot, so a retry of a run that committed (its answer
+    /// lost, say) reports that commit and adds nothing twice.
+    #[arg(long)]
+    run_id: Option<String>,
+    /// Check every file and plan the snapshot, and commit nothing.
+    #[arg(long)]
+    dry_run: bool,
     /// Print one JSON summary to stdout instead of the text report (`summary_version: 1`;
     /// see the README). On failure stdout carries a JSON error instead; the exit status
     /// is unchanged.
@@ -605,25 +841,8 @@ fn parse_duration_ms(s: &str) -> std::result::Result<i64, String> {
     shapeshift_core::parse_duration_ms(s)
 }
 
-/// A byte size: a number with an optional binary suffix (`K`/`KiB`, `M`/`MiB`,
-/// `G`/`GiB`; `B` and a trailing `B` are optional).
-fn parse_size(s: &str) -> std::result::Result<u64, String> {
-    let t = s.trim();
-    let split = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
-    let (num, unit) = t.split_at(split);
-    let n: u64 = num
-        .parse()
-        .map_err(|_| format!("`{s}` is not a size (try 512MiB, 64M or 1048576)"))?;
-    let shift = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 0,
-        "k" | "kb" | "kib" => 10,
-        "m" | "mb" | "mib" => 20,
-        "g" | "gb" | "gib" => 30,
-        _ => return Err(format!("`{s}`: unknown size unit (use K, M or G)")),
-    };
-    n.checked_mul(1u64 << shift)
-        .ok_or_else(|| format!("`{s}` is too large"))
-}
+/// Byte sizes, read and printed as every flag and manifest key does.
+use shapeshift_core::{human_bytes, parse_size};
 
 #[cfg(feature = "serve")]
 #[derive(Parser)]
@@ -662,12 +881,161 @@ struct ServeArgs {
     /// there, and the console has no login, so start it only where nobody else can reach it.
     #[arg(long)]
     allow_sources: bool,
+    /// The only hosts a dataset's source may connect to (`host` or `host:port`,
+    /// comma-separated), with --allow-sources: every URL, redirect and page, every broker the
+    /// cluster names, a database's hosts. A source that would send a credential the console
+    /// holds (a variable that is set) is refused without this list.
+    #[arg(
+        long,
+        value_name = "HOSTS",
+        value_delimiter = ',',
+        requires = "allow_sources"
+    )]
+    source_hosts: Vec<String>,
+    /// A credential variable a spec may name besides those named `SHAPESHIFT_…`
+    /// (repeatable), with --allow-sources. Any other is refused: a spec could otherwise send
+    /// any of the console's secrets to a host.
+    #[arg(long = "allow-env", value_name = "NAME", requires = "allow_sources")]
+    allow_env: Vec<String>,
+    /// A directory a file a dataset's spec names (a CA certificate, `ca_file`) may be in,
+    /// besides the data dir (repeatable), with --allow-sources. Any other is refused: a spec
+    /// could otherwise have the console read any file on this machine.
+    #[arg(long = "allow-file", value_name = "DIR", requires = "allow_sources")]
+    allow_file: Vec<PathBuf>,
     /// Serve the console's metrics at `GET /metrics` on this address, in the Prometheus text
     /// format (e.g. `127.0.0.1:9187`): a listener of its own that serves nothing else and asks
     /// no login, so keep it on a network you trust. Off unless given: nothing is counted.
     #[arg(long)]
     metrics_addr: Option<String>,
+    /// The object-store prefixes a connector's log may be kept under (`log_url`,
+    /// comma-separated, e.g. `s3://bucket/logs`), in a build with `object_store`. None: no
+    /// connector keeps its log in a store, as the console has no login and whoever reaches it
+    /// would otherwise choose where it writes, with the store credentials it holds.
+    #[arg(long, value_name = "PREFIXES", value_delimiter = ',')]
+    log_urls: Vec<String>,
 }
+
+#[cfg(feature = "transition")]
+#[derive(Parser)]
+struct TransitionArgs {
+    #[command(subcommand)]
+    cmd: TransitionCmd,
+}
+
+#[cfg(feature = "transition")]
+#[derive(Subcommand)]
+enum TransitionCmd {
+    /// Read the two sides the spec names (topic dumps, or clusters), compare a sample of their
+    /// records, their consumer groups, schemas and settings, and print what it found. It
+    /// changes nothing on either side. Its journal is its only state: a check that was
+    /// interrupted carries on from it, and one that finished prints its verdict again without
+    /// reading anything. Exit status: 0 when the state asked for was reached (with no
+    /// --require: when nothing was found wrong); 1 when it was not, or the check could not be
+    /// made (--summary-json's `ok` tells which). A drill (--drill) always exits 1.
+    Check(TransitionCheckArgs),
+    /// Check a check's journal.
+    #[command(subcommand)]
+    Journal(JournalCmd),
+}
+
+#[cfg(feature = "transition")]
+#[derive(Subcommand)]
+enum JournalCmd {
+    /// Check that every entry of a journal follows the one before; given the HEAD a run
+    /// printed, that the journal still ends there (a change to the last entry shows in
+    /// nothing else). Exit status 1 when it does not hold.
+    Verify { file: PathBuf, head: Option<String> },
+}
+
+#[cfg(feature = "transition")]
+#[derive(Parser)]
+struct TransitionCheckArgs {
+    /// The transition spec (`transition:` with `old`, `new` and `topics`).
+    #[arg(long, value_name = "FILE")]
+    spec: PathBuf,
+    /// The journal's file (default: beside the spec, its name with `.journal` for its
+    /// extension: `transition.yaml` → `transition.journal`).
+    #[arg(long, value_name = "FILE")]
+    journal: Option<PathBuf>,
+    /// The state the check must reach to exit 0.
+    #[arg(long, value_enum)]
+    require: Option<CliRequire>,
+    /// The sample's seed (default: drawn, and kept in the journal). With --drill, the drill's
+    /// seed too.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// A drill: alter this share of the records read from the new side (a fraction in (0, 1]:
+    /// 0.001 is one in a thousand), chosen by the seed, as they are read. Nothing is written to
+    /// either side. It shows on this stream that a fault at that rate is caught. The journal
+    /// and the report say it is a drill, it is never proven, and it always exits 1, so it is
+    /// not given with --require. A drill needs a journal of its own.
+    #[arg(
+        long,
+        value_name = "SHARE",
+        value_parser = parse_drill_share,
+        conflicts_with_all = ["require", "only"]
+    )]
+    drill: Option<f64>,
+    /// Print one JSON document on stdout instead of the text report (`summary_version: 1`).
+    #[arg(long)]
+    summary_json: bool,
+    /// Write the check's numbers to this file in the Prometheus text format on exit.
+    #[arg(long, value_name = "PATH")]
+    metrics_file: Option<PathBuf>,
+    /// Ask one range again, now, instead of running the check: `topic[partition]:from..to`
+    /// (old-side offsets, as a report names them) or a journal's `topic/partition/from-to`.
+    /// It reads that range on both sides as a run does, prints what it finds, and writes no
+    /// journal. A finding that stays is in the copy; one that is gone was the copy not there
+    /// yet. Exit status 1 when it found something.
+    #[arg(long, value_name = "RANGE", conflicts_with = "metrics_file")]
+    only: Option<String>,
+    /// With --only: also keep the range in this directory (it must not exist), both sides'
+    /// records as topic dumps and a spec that referees them offline. The dumps hold the
+    /// records themselves, keys and values in the clear: keep them where the data may be. The
+    /// range is then checked from those dumps, so what is said is what they hold.
+    #[arg(long, value_name = "DIR", requires = "only")]
+    keep: Option<PathBuf>,
+    /// Allow a side's `sasl` without `tls`, or its registry's credentials over `http://`:
+    /// credentials over plaintext.
+    #[arg(long)]
+    insecure_source: bool,
+}
+
+/// A drill's share (`--drill`): a fraction in (0, 1].
+#[cfg(feature = "transition")]
+fn parse_drill_share(s: &str) -> std::result::Result<f64, String> {
+    let share: f64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("`{s}` is not a fraction (try 0.001)"))?;
+    shapeshift_transition::Drill::new(share, None)
+        .validate()
+        .map(|()| share)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "transition")]
+#[derive(Copy, Clone, ValueEnum)]
+enum CliRequire {
+    Level,
+    Proven,
+}
+
+/// A check that was made, and did not reach what was asked: exit 1, its report already
+/// printed, and no error to add to it.
+#[cfg(feature = "transition")]
+#[derive(Debug)]
+struct NotReached;
+
+#[cfg(feature = "transition")]
+impl std::fmt::Display for NotReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the state asked for was not reached")
+    }
+}
+
+#[cfg(feature = "transition")]
+impl std::error::Error for NotReached {}
 
 #[derive(Parser)]
 struct McpArgs {
@@ -686,6 +1054,18 @@ struct McpArgs {
     /// to look up (a lookup could hang past the server's deadline).
     #[arg(long, value_name = "URL")]
     console: Option<String>,
+    /// Also offer the write tier: tools that add data or rewrite files without losing history
+    /// (shape, compact; a console's run, save, flush and resolve).
+    #[arg(long)]
+    allow_write: bool,
+    /// Also offer the destructive tier (and the write tier): tools that delete files (expire,
+    /// relocate), each a dry run first and then a call with the dry run's token.
+    #[arg(long)]
+    allow_destructive: bool,
+    /// The longest a write or destructive tool's run (shape, compact, relocate) may take
+    /// before it is stopped, so one long run does not hold every call queued behind it.
+    #[arg(long, value_name = "DURATION", default_value = "30m", value_parser = parse_duration_ms)]
+    call_timeout: i64,
 }
 
 #[derive(Parser)]
@@ -730,15 +1110,41 @@ fn main() -> Result<()> {
     let json_command = match &cli.cmd {
         Cmd::Shape(a) if a.summary_json => Some("shape"),
         Cmd::Compact(a) if a.summary_json => Some("compact"),
+        Cmd::AddFiles(a) if a.summary_json => Some("add-files"),
         Cmd::Expire(a) if a.summary_json => Some("expire"),
+        Cmd::Check(a) if a.summary_json => Some("check"),
+        Cmd::Lag(a) if a.summary_json => Some("lag"),
+        Cmd::Job(a) if a.summary_json => Some("job"),
+        Cmd::Sync(a) if a.summary_json && a.what.is_none() => Some("sync"),
+        Cmd::Sync(sync::SyncArgs {
+            what: Some(sync::SyncWhat::Adopt {
+                summary_json: true, ..
+            }),
+            ..
+        }) => Some("sync adopt"),
+        Cmd::Plan(a) if a.summary_json => Some("plan"),
         Cmd::Relocate(a) if a.summary_json => Some("relocate"),
+        #[cfg(feature = "transition")]
+        Cmd::Transition(TransitionArgs {
+            cmd: TransitionCmd::Check(a),
+        }) if a.summary_json => Some("transition check"),
         _ => None,
     };
     let metrics = match &cli.cmd {
         Cmd::Shape(a) => a.metrics_file.clone().map(|p| (p, "shape")),
         Cmd::Compact(a) => a.metrics_file.clone().map(|p| (p, "compact")),
+        Cmd::AddFiles(a) => a.metrics_file.clone().map(|p| (p, "add-files")),
         Cmd::Expire(a) => a.metrics_file.clone().map(|p| (p, "expire")),
+        Cmd::Check(a) => a.metrics_file.clone().map(|p| (p, "check")),
+        Cmd::Sync(a) => match &a.what {
+            Some(sync::SyncWhat::Verify(v)) => v.metrics_file.clone().map(|p| (p, "sync verify")),
+            _ => a.metrics_file.clone().map(|p| (p, "sync")),
+        },
         Cmd::Relocate(a) => a.metrics_file.clone().map(|p| (p, "relocate")),
+        #[cfg(feature = "transition")]
+        Cmd::Transition(TransitionArgs {
+            cmd: TransitionCmd::Check(a),
+        }) => a.metrics_file.clone().map(|p| (p, "transition check")),
         _ => None,
     };
     // A `shape` run's dataset, as far as its flags and spec file say before the run reads them:
@@ -748,17 +1154,90 @@ fn main() -> Result<()> {
             report_dataset(&d);
         }
     }
+    // A check's, a compaction's, an expiry's and a relocation's series are labelled by the
+    // table they read, failed or not: two tables' files in one textfile directory write two
+    // sets, not one series twice.
+    let table = match &cli.cmd {
+        Cmd::Check(a) => Some(a.table.as_str()),
+        Cmd::Compact(a) => Some(a.table.as_str()),
+        Cmd::AddFiles(a) => Some(a.table.as_str()),
+        Cmd::Expire(a) => Some(a.table.as_str()),
+        Cmd::Relocate(a) => Some(a.table.as_str()),
+        _ => None,
+    };
+    if let (Some(t), Some(_)) = (table, &metrics) {
+        report_dataset(&check::table_label(t));
+    }
+    // A check's and a lag's 1 is a finding; their trouble is 2.
+    let checking = matches!(cli.cmd, Cmd::Check(_) | Cmd::Lag(_) | Cmd::Job(_))
+        || matches!(&cli.cmd, Cmd::Sync(s) if matches!(
+            s.what,
+            Some(sync::SyncWhat::Slot { .. } | sync::SyncWhat::Verify(_))
+        ));
     let started = std::time::Instant::now();
     let result = match cli.cmd {
         Cmd::Infer(a) => cmd_infer(a),
         Cmd::Shape(a) => cmd_shape(*a),
         Cmd::Inspect(a) => cmd_inspect(a),
         Cmd::Compact(a) => cmd_compact(a),
+        Cmd::AddFiles(a) => cmd_add_files(a),
         Cmd::Expire(a) => cmd_expire(a),
+        Cmd::Check(a) => check::cmd_check(a),
+        Cmd::Lag(a) => lag::cmd_lag(a),
+        Cmd::Job(a) => job::cmd_job(a),
+        Cmd::Plan(a) => plan::cmd_plan(a),
+        Cmd::Sync(a) => match a.what {
+            Some(sync::SyncWhat::Status {
+                spec,
+                insecure_catalog,
+                summary_json,
+            }) => sync::status(&spec, insecure_catalog, summary_json),
+            Some(sync::SyncWhat::Verify(v)) => verify::verify(v),
+            Some(sync::SyncWhat::Adopt {
+                spec,
+                from,
+                insecure_catalog,
+                summary_json,
+            }) => sync::adopt(&spec, &from, insecure_catalog, summary_json),
+            Some(sync::SyncWhat::Slot {
+                spec,
+                max_retained,
+                insecure_source,
+                source_hosts,
+                summary_json,
+            }) => sync::slot(
+                &spec,
+                max_retained,
+                &SourceAccess {
+                    insecure: insecure_source,
+                    hosts: source_hosts,
+                },
+                summary_json,
+            ),
+            None => sync::shape_args(&a).and_then(cmd_shape),
+        },
         Cmd::Relocate(a) => cmd_relocate(a),
         Cmd::Cost(a) => cmd_cost(a),
         Cmd::Convert(a) => cmd_convert(a),
-        Cmd::Mcp(a) => mcp::run(a.root, a.console),
+        Cmd::Mcp(a) => mcp::run(
+            a.root,
+            a.console,
+            if a.allow_destructive {
+                shapeshift_mcp::Tier::Destructive
+            } else if a.allow_write {
+                shapeshift_mcp::Tier::Write
+            } else {
+                shapeshift_mcp::Tier::Read
+            },
+            std::time::Duration::from_millis(a.call_timeout.max(0) as u64),
+        ),
+        #[cfg(feature = "transition")]
+        Cmd::Transition(a) => cmd_transition(a),
+        #[cfg(not(feature = "transition"))]
+        Cmd::Transition { .. } => {
+            eprintln!("{TRANSITION_NOT_BUILT}");
+            std::process::exit(2);
+        }
         #[cfg(feature = "serve")]
         Cmd::Serve(a) => cmd_serve(a),
         #[cfg(not(feature = "serve"))]
@@ -768,7 +1247,7 @@ fn main() -> Result<()> {
         }
     };
     if let Some((path, command)) = &metrics {
-        let status = exit_code(&result);
+        let status = exit_code(&result, checking);
         // The run's own outcome stands: a metrics file that cannot be written is said, not
         // made the run's failure.
         if let Err(e) = write_run_metrics(path, command, status, started.elapsed()) {
@@ -778,24 +1257,52 @@ fn main() -> Result<()> {
     let Err(e) = &result else {
         return result;
     };
+    // A check that found a breach, or a plan a breaking change, has said so in its report.
+    if e.downcast_ref::<check::Breached>().is_some()
+        || e.downcast_ref::<lag::Over>().is_some()
+        || e.downcast_ref::<job::Unhealthy>().is_some()
+        || e.downcast_ref::<sync::SlotTrouble>().is_some()
+        || e.downcast_ref::<verify::Found>().is_some()
+        || e.downcast_ref::<plan::Refused>().is_some()
+    {
+        std::process::exit(1);
+    }
+    // A check that did not reach what was asked has said so in its report.
+    #[cfg(feature = "transition")]
+    if e.downcast_ref::<NotReached>().is_some() {
+        std::process::exit(1);
+    }
     // Another writer committed first: nothing of this run was published, and running it
     // again will work. Its own exit status lets an orchestrator retry it and nothing else.
-    let code = exit_code(&result);
+    let code = exit_code(&result, checking);
     if let Some(command) = json_command {
         println!("{}", error_json(command, e));
         eprintln!("Error: {e:?}");
         std::process::exit(code);
     }
-    if code == EXIT_CONFLICT {
-        eprintln!("Error: {e}");
-        std::process::exit(EXIT_CONFLICT);
+    if code == EXIT_CONFLICT || code == EXIT_CHECK_FAILED {
+        eprintln!("Error: {e:?}");
+        std::process::exit(code);
     }
     result
 }
 
+/// A read that failed, as the run's error: the engine's own when a pulled source raised one (it
+/// rides inside the reader's I/O error), so its kind is reported and its message kept whole;
+/// otherwise the I/O error's text after `what`.
+fn read_failed(e: std::io::Error, what: String) -> anyhow::Error {
+    let text = e.to_string();
+    match e.into_inner().map(|inner| inner.downcast::<ShapeError>()) {
+        Some(Ok(s)) => anyhow::Error::from(*s),
+        _ => anyhow!("{what}: {text}"),
+    }
+}
+
 /// The exit status a run's result gives: 0, [`EXIT_CONFLICT`] when another writer committed
-/// first, 1 for any other failure. The metrics file and the process exit both read it.
-fn exit_code(result: &Result<()>) -> i32 {
+/// first, 1 for any other failure — except a `check` (`checking`), where 1 is a breach and a
+/// check that could not run is [`EXIT_CHECK_FAILED`]. The metrics file and the process exit
+/// both read it.
+fn exit_code(result: &Result<()>, checking: bool) -> i32 {
     match result {
         Ok(()) => 0,
         Err(e)
@@ -805,6 +1312,16 @@ fn exit_code(result: &Result<()>) -> i32 {
             ) =>
         {
             EXIT_CONFLICT
+        }
+        Err(e)
+            if checking
+                && e.downcast_ref::<check::Breached>().is_none()
+                && e.downcast_ref::<lag::Over>().is_none()
+                && e.downcast_ref::<job::Unhealthy>().is_none()
+                && e.downcast_ref::<sync::SlotTrouble>().is_none()
+                && e.downcast_ref::<verify::Found>().is_none() =>
+        {
+            EXIT_CHECK_FAILED
         }
         Err(_) => 1,
     }
@@ -846,6 +1363,86 @@ fn report_summary(doc: &Value) {
     }
 }
 
+/// A table check's numbers: the rows it read and what the rules found of them, the rows the
+/// snapshots it covered added, and the table's freshness. What the check could not say (no
+/// event time, no snapshot) is left out, not written as 0.
+fn check_gauges(
+    r: &mut shapeshift_core::metrics::Registry,
+    names: &[&str],
+    values: &[&str],
+    doc: &Value,
+) -> Result<()> {
+    let q = &doc["quality"];
+    for (name, v, help) in [
+        (
+            "shapeshift_check_last_rows_read",
+            &doc["rows"]["read"],
+            "Live rows the last check read.",
+        ),
+        (
+            "shapeshift_check_last_rows_failed",
+            &q["rows_failed"],
+            "Rows the last check read that broke at least one rule.",
+        ),
+        (
+            "shapeshift_check_last_rows_breaching",
+            &q["rows_breaching"],
+            "Rows the last check read that broke a rule whose policy is quarantine or error.",
+        ),
+        (
+            "shapeshift_check_last_rows_added",
+            &doc["volume"]["rows_added"],
+            "Rows the snapshots the last check covered added, by their summaries.",
+        ),
+        (
+            "shapeshift_check_last_snapshots",
+            &doc["volume"]["snapshots"],
+            "Snapshots the last check covered.",
+        ),
+    ] {
+        if let Some(v) = v.as_f64() {
+            r.gauge(name, help, names)?;
+            r.set(name, values, v)?;
+        }
+    }
+    for (name, at, help) in [
+        (
+            "shapeshift_check_last_event_timestamp_seconds",
+            &doc["freshness"]["newest"],
+            "The newest event time the last check read, in Unix seconds.",
+        ),
+        (
+            "shapeshift_check_last_commit_timestamp_seconds",
+            &doc["committed_at"],
+            "When the table's current snapshot was committed, as the last check read it, in \
+             Unix seconds.",
+        ),
+    ] {
+        if let Some(t) = at.as_str().and_then(shapeshift_core::metrics::unix_seconds) {
+            r.gauge(name, help, names)?;
+            r.set(name, values, t)?;
+        }
+    }
+    // Each rule's failures, by its name.
+    if let Some(rules) = q["rules"].as_array().filter(|r| !r.is_empty()) {
+        let labels = [names, &["rule"]].concat();
+        r.gauge(
+            "shapeshift_check_last_rule_failures",
+            "Rows the last check read that broke each rule.",
+            &labels,
+        )?;
+        for rule in rules {
+            let (Some(name), Some(failed)) = (rule["name"].as_str(), rule["failed"].as_f64())
+            else {
+                continue;
+            };
+            let at = [values, &[name]].concat();
+            r.set("shapeshift_check_last_rule_failures", &at, failed)?;
+        }
+    }
+    Ok(())
+}
+
 /// The run's numbers (the README's "Monitor it" lists them), written whole to `path`. A failed
 /// run writes its status, end time and duration; its last success time is carried from the
 /// file it replaces, so a run failing since Tuesday reads as such.
@@ -864,21 +1461,29 @@ fn write_run_metrics(
     let previous = std::fs::read_to_string(path).ok();
     // `shape` is labelled by its dataset and command, always the same two, so a failed run
     // replaces the series a successful one wrote rather than starting others. Its dataset is
-    // the run's, else the one the file it replaces names, else empty. The table commands are
-    // labelled by command alone.
+    // the run's, else the one the file it replaces names, else empty. `check`, `compact`,
+    // `add-files`, `expire` and `relocate` are labelled by the table they read and command; the
+    // rest by command alone.
+    let by_table = matches!(
+        command,
+        "check" | "compact" | "add-files" | "expire" | "relocate"
+    );
     let dataset = match (command, dataset) {
-        ("shape", Some(d)) => Some(d),
-        ("shape", None) => Some(
+        ("shape" | "sync" | "sync verify", Some(d)) => Some(d),
+        ("shape" | "sync" | "sync verify", None) => Some(
             previous
                 .as_deref()
                 .and_then(|t| read_labels(t, "shapeshift_run_last_exit_status"))
-                .filter(|l| l.iter().any(|(k, v)| k == "command" && v == "shape"))
+                // The series this command wrote last, and no other command's.
+                .filter(|l| l.iter().any(|(k, v)| k == "command" && v == command))
                 .and_then(|l| l.into_iter().find(|(k, _)| k == "dataset").map(|(_, v)| v))
                 .unwrap_or_default(),
         ),
+        (_, t) if by_table => Some(t.unwrap_or_default()),
         _ => None,
     };
     let (names, values): (Vec<&str>, Vec<&str>) = match &dataset {
+        Some(t) if by_table => (vec!["table", "command"], vec![t.as_str(), command]),
         Some(d) => (vec!["dataset", "command"], vec![d.as_str(), command]),
         None => (vec!["command"], vec![command]),
     };
@@ -909,9 +1514,10 @@ fn write_run_metrics(
     )?;
     // A run that found its `--run-id` already committed read and wrote nothing: it succeeds,
     // but it is no news of the data, so it neither advances the success time nor counts.
-    let replayed = doc
-        .as_ref()
-        .is_some_and(|d| d["table"]["earlier_attempt"] == Value::Bool(true));
+    let replayed = doc.as_ref().is_some_and(|d| {
+        d["table"]["earlier_attempt"] == Value::Bool(true)
+            || d["earlier_attempt"] == Value::Bool(true)
+    });
     let last_success = if status == 0 && !replayed {
         Some(now)
     } else {
@@ -930,6 +1536,24 @@ fn write_run_metrics(
             "When a run last succeeded, in Unix seconds.",
             t,
         )?;
+    }
+    // A table check's findings, breach or not: a check that could not read the table has
+    // none.
+    if let Some(d) = doc.as_ref().filter(|d| d["command"] == "check") {
+        check_gauges(&mut r, &names, &values, d)?;
+    }
+    // A verify's comparison, findings or not: a verify that could not compare has none.
+    if let Some(d) = doc.as_ref().filter(|d| d["command"] == "sync verify") {
+        verify_gauges(&mut r, &names, &values, d)?;
+    }
+    // A transition check's ruling, whether or not it reached what was asked: a check that
+    // could not be made has none.
+    if let Some(t) = doc
+        .as_ref()
+        .and_then(|d| d.get("transition"))
+        .filter(|t| t.is_object())
+    {
+        transition_gauges(&mut r, &names, &values, t)?;
     }
     if let Some(doc) = doc.filter(|_| status == 0 && !replayed) {
         let n = |v: &Value| v.as_f64().unwrap_or(0.0);
@@ -983,6 +1607,91 @@ fn write_run_metrics(
                 gauge(&mut r, "shapeshift_source_last_position_timestamp_seconds", "The source position after the last pull, when its cursor is a time, in Unix seconds.", t)?;
             }
         }
+        // A feed's state, lag, capture age and headroom. What the feed could not say is left
+        // out, not written as 0.
+        if let Some(sync) = doc.get("sync").filter(|v| v.is_object()) {
+            let and = |label: &'static str| [names.as_slice(), &[label]].concat();
+            r.gauge(
+                "shapeshift_sync_state",
+                "The table against its feed after the last run: 1 for the state it is in.",
+                &and("state"),
+            )?;
+            for state in ["seeding", "level", "catching-up"] {
+                let now = f64::from(u8::from(sync["state"] == state));
+                let mut at = values.clone();
+                at.push(state);
+                r.set("shapeshift_sync_state", &at, now)?;
+            }
+            for (name, v, help) in [
+                (
+                    "shapeshift_sync_lag_seconds",
+                    &sync["lag"]["seconds"],
+                    "The age of the oldest record the last run left unread; 0 when none waits.",
+                ),
+                (
+                    "shapeshift_sync_lag_records",
+                    &sync["lag"]["records"],
+                    "What waited in the feed after the last run, as far as the feed counts it.",
+                ),
+                (
+                    "shapeshift_sync_capture_age_seconds",
+                    &sync["capture"]["age_seconds"],
+                    "The age of the newest record the feed held after the last run.",
+                ),
+                (
+                    "shapeshift_sync_seed_rows",
+                    &sync["seed"]["rows_total"],
+                    "Rows the table's seed has read so far (a `sync` step).",
+                ),
+                (
+                    "shapeshift_sync_slot_retained_bytes",
+                    &sync["slot"]["retained_bytes"],
+                    "The WAL the capture's replication slot keeps on the seed's server (`sync.slot`).",
+                ),
+                (
+                    "shapeshift_sync_slot_safe_wal_size_bytes",
+                    &sync["slot"]["safe_wal_size_bytes"],
+                    "The WAL the seed's server may write before the slot is lost, under its cap.",
+                ),
+            ] {
+                if let Some(v) = v.as_f64() {
+                    gauge(&mut r, name, help, v)?;
+                }
+            }
+            if let Some(h) = sync["headroom"]["seconds"]
+                .as_object()
+                .filter(|h| !h.is_empty())
+            {
+                r.gauge(
+                    "shapeshift_sync_headroom_seconds",
+                    "Per budget (the feed's retention): its length less the lag, after the last run.",
+                    &and("budget"),
+                )?;
+                for (budget, s) in h {
+                    if let Some(s) = s.as_f64() {
+                        let mut at = values.clone();
+                        at.push(budget.as_str());
+                        r.set("shapeshift_sync_headroom_seconds", &at, s)?;
+                    }
+                }
+            }
+        }
+    }
+    // What the run cost the machine, failed or not, as the operating system counts it: its CPU
+    // time (every thread) and the most memory it held. Not on a platform without getrusage.
+    if let Some(u) = shapeshift_core::metrics::process_usage() {
+        gauge(
+            &mut r,
+            "shapeshift_run_last_cpu_seconds",
+            "CPU time the last run used, user and system, every thread.",
+            u.cpu_seconds,
+        )?;
+        gauge(
+            &mut r,
+            "shapeshift_run_last_peak_memory_bytes",
+            "The most resident memory the last run held.",
+            u.peak_resident_bytes,
+        )?;
     }
     r.gauge(
         "shapeshift_build_info",
@@ -992,6 +1701,245 @@ fn write_run_metrics(
     r.set("shapeshift_build_info", &[env!("CARGO_PKG_VERSION")], 1.0)?;
     write_atomic(path, &r.render())?;
     Ok(())
+}
+
+/// A `sync verify`'s numbers: the source rows it read and compared, and what it found of them
+/// (missing from the table, extra in it, differing), counted whether or not it found any.
+fn verify_gauges(
+    r: &mut shapeshift_core::metrics::Registry,
+    names: &[&str],
+    values: &[&str],
+    d: &Value,
+) -> Result<()> {
+    let n = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let count = |v: &Value| v["count"].as_f64().unwrap_or(0.0);
+    let flag = |v: &Value| if v.as_bool() == Some(true) { 1.0 } else { 0.0 };
+    for (name, help, v) in [
+        (
+            "shapeshift_sync_verify_last_source_rows",
+            "Source rows the last verify read.",
+            n(&d["source_rows"]),
+        ),
+        (
+            "shapeshift_sync_verify_last_equal",
+            "Keys the last verify found the same in the table and the source (of its sample).",
+            n(&d["compared"]),
+        ),
+        (
+            "shapeshift_sync_verify_last_missing",
+            "Keys in the source and not the table, at the last verify.",
+            count(&d["missing"]),
+        ),
+        (
+            "shapeshift_sync_verify_last_extra",
+            "Keys in the table and not the source, at the last verify.",
+            count(&d["extra"]),
+        ),
+        (
+            "shapeshift_sync_verify_last_differ",
+            "Keys whose row differs between the table and the source, at the last verify.",
+            count(&d["differ"]),
+        ),
+        (
+            "shapeshift_sync_verify_last_moved",
+            "Keys that changed after the last verify read them (not counted as findings).",
+            n(&d["moved"]),
+        ),
+        (
+            "shapeshift_sync_verify_last_whole",
+            "1 when the last verify compared the whole table, 0 when --limit stopped it.",
+            flag(&d["whole"]),
+        ),
+        (
+            "shapeshift_sync_verify_last_confirmed",
+            "1 when the last verify read every difference again to confirm it.",
+            flag(&d["confirmed"]),
+        ),
+    ] {
+        r.gauge(name, help, names)?;
+        r.set(name, values, v)?;
+    }
+    Ok(())
+}
+
+/// A transition check's numbers, labelled as the run's are (`command`), from its summary's
+/// `transition` object.
+fn transition_gauges(
+    r: &mut shapeshift_core::metrics::Registry,
+    names: &[&str],
+    values: &[&str],
+    t: &Value,
+) -> Result<()> {
+    use shapeshift_core::metrics::Registry;
+    let and = |label: &'static str| [names, &[label]].concat();
+    let at = |v: &str| {
+        let mut l: Vec<String> = values.iter().map(|x| x.to_string()).collect();
+        l.push(v.to_string());
+        l
+    };
+    let set = |r: &mut Registry, name: &str, labels: Vec<String>, v: f64| -> Result<()> {
+        let l: Vec<&str> = labels.iter().map(String::as_str).collect();
+        r.set(name, &l, v)?;
+        Ok(())
+    };
+    r.gauge(
+        "shapeshift_transition_state",
+        "The last transition check's ruling: 1 for the state it found.",
+        &and("state"),
+    )?;
+    for state in ["copying", "level", "fenced", "proven", "diverged"] {
+        let now = f64::from(u8::from(t["state"] == state));
+        set(r, "shapeshift_transition_state", at(state), now)?;
+    }
+    r.gauge(
+        "shapeshift_transition_behind_records",
+        "Records the new side still lacked at the last check, by topic.",
+        &and("topic"),
+    )?;
+    let mut behind: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();
+    for p in t["partitions"].as_array().into_iter().flatten() {
+        if let (Some(topic), Some(b)) = (p["topic"].as_str(), p["behind"].as_f64()) {
+            *behind.entry(topic).or_default() += b;
+        }
+    }
+    for (topic, b) in behind {
+        set(r, "shapeshift_transition_behind_records", at(topic), b)?;
+    }
+    r.gauge(
+        "shapeshift_transition_findings",
+        "What the last check found wrong, by kind: records, or groups, schemas and settings.",
+        &and("kind"),
+    )?;
+    for (kind, n) in t["findings_by_kind"].as_object().into_iter().flatten() {
+        if let Some(n) = n.as_f64() {
+            set(r, "shapeshift_transition_findings", at(kind), n)?;
+        }
+    }
+    let gauge = |r: &mut Registry, name: &str, help: &str, v: f64| -> Result<()> {
+        r.gauge(name, help, names)?;
+        r.set(name, values, v)?;
+        Ok(())
+    };
+    for (name, v, help) in [
+        (
+            "shapeshift_transition_records_equal",
+            &t["equal_records"],
+            "Records the last check compared and found equal.",
+        ),
+        (
+            "shapeshift_transition_unverified_records",
+            &t["unverified_records"],
+            "Records the last check could not judge.",
+        ),
+        (
+            "shapeshift_transition_groups_reading_again_records",
+            &t["groups"]["reading_again_records"],
+            "Records consumer groups would read a second time after the move.",
+        ),
+    ] {
+        if let Some(v) = v.as_f64() {
+            gauge(r, name, help, v)?;
+        }
+    }
+    for (name, v, help) in [
+        (
+            "shapeshift_transition_fenced",
+            t["fenced"] == true,
+            "1 when the old side's ends held still at the last check.",
+        ),
+        (
+            "shapeshift_transition_reached",
+            t["reached"] == true,
+            "1 when the last check reached the state asked for.",
+        ),
+        (
+            "shapeshift_transition_drill",
+            !t["drill"].is_null(),
+            "1 when the last check was a drill: a share of what it read from the new side \
+             altered on purpose.",
+        ),
+    ] {
+        gauge(r, name, help, f64::from(u8::from(v)))?;
+    }
+    Ok(())
+}
+
+/// `shapeshift transition check` and `shapeshift transition journal verify`.
+#[cfg(feature = "transition")]
+fn cmd_transition(a: TransitionArgs) -> Result<()> {
+    use shapeshift_transition::{run, Require};
+    match a.cmd {
+        TransitionCmd::Check(c) if c.only.is_some() => {
+            let asked = run::run_only(
+                &c.spec,
+                c.only.as_deref().unwrap_or_default(),
+                c.keep.as_deref(),
+                c.insecure_source,
+            )?;
+            if c.summary_json || c.metrics_file.is_some() {
+                let doc = serde_json::json!({
+                    "summary_version": SUMMARY_VERSION,
+                    "command": "transition check",
+                    "ok": true,
+                    "asked": asked.to_json(),
+                });
+                report_summary(&doc);
+                if c.summary_json {
+                    println!("{doc}");
+                }
+            }
+            if !c.summary_json {
+                print!("{}", asked.text());
+            }
+            if asked.clean() {
+                Ok(())
+            } else {
+                Err(NotReached.into())
+            }
+        }
+        TransitionCmd::Check(c) => {
+            let checked = run::run_check(&run::CheckArgs {
+                spec: c.spec.clone(),
+                journal: c.journal.clone(),
+                require: c.require.map(|r| match r {
+                    CliRequire::Level => Require::Level,
+                    CliRequire::Proven => Require::Proven,
+                }),
+                seed: c.seed,
+                drill: c.drill,
+                insecure: c.insecure_source,
+            })?;
+            if c.summary_json || c.metrics_file.is_some() {
+                let doc = serde_json::json!({
+                    "summary_version": SUMMARY_VERSION,
+                    "command": "transition check",
+                    "ok": true,
+                    "transition": checked.to_json(),
+                });
+                report_summary(&doc);
+                if c.summary_json {
+                    println!("{doc}");
+                }
+            }
+            if !c.summary_json {
+                print!("{}", checked.report.text());
+            }
+            if checked.reached() {
+                Ok(())
+            } else {
+                Err(NotReached.into())
+            }
+        }
+        TransitionCmd::Journal(JournalCmd::Verify { file, head }) => {
+            let (holds, words) = run::verify_journal(&file, head.as_deref())?;
+            println!("{words}");
+            if holds {
+                Ok(())
+            } else {
+                Err(NotReached.into())
+            }
+        }
+    }
 }
 
 /// What `serve` says in a build without the console (the release binary and image are lean).
@@ -1007,8 +1955,28 @@ source with the `serve` feature:
 
 Every other command works in this build.";
 
+/// What `transition` says in a build without the referee (the release binary and image are
+/// lean).
+#[cfg(not(feature = "transition"))]
+const TRANSITION_NOT_BUILT: &str =
+    "error: this shapeshift was built without the referee (`transition`).
+
+The release binary and the container image are the lean build. To referee a topic copied to a
+new cluster, build from source with the `transition` feature:
+
+  git clone https://github.com/lucheeseng827/shapeshift && cd shapeshift
+  cargo build --release -p shapeshift-cli --features transition
+  ./target/release/shapeshift transition check --spec transition.yaml
+
+Every other command works in this build.";
+
 /// Exit status of a run refused by the commit guard (`EX_TEMPFAIL`: try again).
 const EXIT_CONFLICT: i32 = 75;
+
+/// `check` could not run (a table it cannot read, an unknown `--since`, a rule of a column the
+/// table lacks): 2, so a scheduler tells it from a breach (1), as `grep` and `diff` tell
+/// trouble from a finding.
+const EXIT_CHECK_FAILED: i32 = 2;
 
 /// Version of the `--summary-json` documents. Fields may be added within a version;
 /// renaming or removing one, or changing its meaning, bumps it.
@@ -1022,10 +1990,13 @@ fn error_json(command: &str, e: &anyhow::Error) -> Value {
         Some(ShapeError::Schema(_)) => "schema",
         Some(ShapeError::Record(_)) => "record",
         Some(ShapeError::Drift(_)) => "drift",
+        Some(ShapeError::Quality(_)) => "quality",
         Some(ShapeError::Arrow(_)) => "arrow",
         Some(ShapeError::Sink(_)) => "sink",
         Some(ShapeError::Conflict(_)) => "conflict",
         Some(ShapeError::Source(_)) => "source",
+        Some(ShapeError::SinceLost(_)) => "since_lost",
+        Some(ShapeError::PositionLost(_)) => "position_lost",
         None => "other",
     };
     serde_json::json!({
@@ -1048,7 +2019,11 @@ fn cmd_serve(a: ServeArgs) -> Result<()> {
         catalog_warehouse: a.warehouse,
         insecure_catalog: a.insecure_catalog,
         allow_sources: a.allow_sources,
+        source_hosts: a.source_hosts,
+        allow_env: a.allow_env,
+        allow_files: a.allow_file,
         metrics_addr: a.metrics_addr,
+        log_urls: a.log_urls,
     };
     shapeshift_serve::serve(cfg).map_err(|e| anyhow!("{e}"))
 }
@@ -1073,7 +2048,7 @@ fn sample_records(
     filter: Option<&Predicate>,
 ) -> Result<Vec<Value>> {
     let reader =
-        open_source(path, source).map_err(|e| anyhow!("opening {}: {e}", path.display()))?;
+        open_records(path, source).map_err(|e| anyhow!("opening {}: {e}", path.display()))?;
     let mut out = Vec::new();
     // Inference tolerates malformed *lines* — they are surfaced properly in the
     // shaping pass — but a genuine I/O error must not silently yield a partial
@@ -1135,7 +2110,7 @@ fn infer_and_chain(
     flatten: bool,
     filter: Option<&Predicate>,
     row: Option<&str>,
-) -> Result<(Vec<ColumnSpec>, usize, ShapeSource)> {
+) -> Result<(Vec<ColumnSpec>, usize, Vec<bool>, ShapeSource)> {
     // A change feed's columns are its rows', not the envelope's.
     let row_of = |v: &'_ Value| -> Option<Value> {
         match row {
@@ -1164,6 +2139,7 @@ fn infer_and_chain(
         return Ok((
             columns,
             samples.len(),
+            Vec::new(),
             ShapeSource {
                 reader: tape("reading")?,
                 prefix: Vec::new(),
@@ -1212,7 +2188,7 @@ fn infer_and_chain(
                 prefix.push(Err(e));
             }
             Some(Err(JsonError::Io(e))) => {
-                return Err(anyhow!("reading {}: {e}", display_input(path)))
+                return Err(read_failed(e, format!("reading {}", display_input(path))))
             }
         }
     }
@@ -1256,7 +2232,9 @@ fn infer_and_chain(
         .filter_map(row_of)
         .collect::<Vec<_>>();
     let columns = infer_columns(kept.iter(), flatten);
-    Ok((columns, good, ShapeSource { reader, prefix }))
+    // Which records the source handed on were sampled, in order: a source that decodes them
+    // with schemas of their own declares the columns from those alone.
+    Ok((columns, good, sampled, ShapeSource { reader, prefix }))
 }
 
 /// Open the tape-backed reader for `path` (or standard input) as `source` says.
@@ -1264,9 +2242,21 @@ fn infer_and_chain(
 /// The array reader validates the opening `[` eagerly, so a document that is not an
 /// array fails here — at open time, naming the file — rather than at the first record.
 fn open_tape_reader(path: &Path, source: &SourceSpec) -> Result<Box<dyn TapeSource + Send>> {
+    // An Avro file's datums are decoded straight onto the tape, no value built for them.
+    if source.format == SourceFormat::Avro {
+        let reader = shapeshift_json::open_avro(path)
+            .map_err(|e| anyhow!("reading {}: {e}", display_input(path)))?;
+        return Ok(Box::new(reader));
+    }
+    // A Parquet file's rows are written straight onto the tape from its batches.
+    if source.format == SourceFormat::Parquet {
+        let rows =
+            open_parquet(path).map_err(|e| anyhow!("reading {}: {e}", display_input(path)))?;
+        return Ok(Box::new(ParquetTape(rows)));
+    }
     // CSV, TSV and XML read into owned values, which are then taped.
     if !matches!(source.format, SourceFormat::Jsonl | SourceFormat::JsonArray) {
-        let records = open_source(path, source)
+        let records = open_records(path, source)
             .map_err(|e| anyhow!("reading {}: {e}", display_input(path)))?;
         return Ok(Box::new(OwnedTape::new(records)));
     }
@@ -1274,6 +2264,9 @@ fn open_tape_reader(path: &Path, source: &SourceSpec) -> Result<Box<dyn TapeSour
     // its own, so a missing file or a `json-array` document that is not an array would
     // otherwise print `No such file or directory` — or the array reader's complaint —
     // with nothing to say which file it meant.
+    if let Some(e) = misread_binary(path, source.format) {
+        bail!(e);
+    }
     let inner: Box<dyn std::io::BufRead + Send> = if is_stdin(path) {
         Box::new(std::io::BufReader::new(std::io::stdin()))
     } else {
@@ -1288,7 +2281,11 @@ fn open_tape_reader(path: &Path, source: &SourceSpec) -> Result<Box<dyn TapeSour
                 .map_err(|e| anyhow!("reading {}: {e}", display_input(path)))?,
         ),
         SourceFormat::Jsonl => Box::new(TapeJsonlReader::new(inner)),
-        SourceFormat::Csv | SourceFormat::Tsv | SourceFormat::Xml => unreachable!("taped above"),
+        SourceFormat::Csv
+        | SourceFormat::Tsv
+        | SourceFormat::Xml
+        | SourceFormat::Avro
+        | SourceFormat::Parquet => unreachable!("taped above"),
     })
 }
 
@@ -1331,7 +2328,16 @@ impl ShapeLoop<'_> {
     /// Shape one record.
     fn record<'r, R: Record<'r>>(&mut self, rec: R) -> Result<()> {
         self.rows_in += 1;
-        let outcome = match self.shaper.push(rec) {
+        // An exploded record's rows are written as they reach a row group, so one record of
+        // many elements is never held whole.
+        let (sink, batches) = (&mut *self.sink, &mut self.batches);
+        let pushed = self.shaper.push_flushing(rec, self.rg, |batch| {
+            sink.write_batch(batch)
+                .map_err(|e| shapeshift_core::ShapeError::Sink(format!("{e:#}")))?;
+            *batches += 1;
+            Ok(())
+        });
+        let outcome = match pushed {
             Ok(o) => o,
             Err(e) => {
                 // A fail-closed policy (`schema: strict`, or `drift.policy: error`)
@@ -1351,6 +2357,16 @@ impl ShapeLoop<'_> {
             PushOutcome::Filtered => {}
             // A change feed's `skip` op: counted by the shaper's change report.
             PushOutcome::Skipped => {}
+            // An `explode:` record: its elements' rows, and its rejected ones kept as one line,
+            // the record once with each rejected element's place in its array.
+            PushOutcome::Exploded(e) => {
+                self.rows_out += e.appended;
+                self.rows_rejected += e.rejected.len() as u64;
+                // The record is copied only when one of its elements was rejected.
+                if let Some(line) = e.reject_line(|| rec.to_owned_value()) {
+                    write_reject(self.rejects, self.reject_path, &line)?;
+                }
+            }
             PushOutcome::Rejected(reason) => {
                 self.rows_rejected += 1;
                 tracing::debug!(reason, "row rejected");
@@ -1387,7 +2403,7 @@ impl ShapeLoop<'_> {
                     &serde_json::json!({"line": line, "error": message, "raw": raw}),
                 )
             }
-            JsonError::Io(e) => Err(anyhow!("read error: {e}")),
+            JsonError::Io(e) => Err(read_failed(e, "read error".into())),
         }
     }
 
@@ -1409,6 +2425,7 @@ impl ShapeLoop<'_> {
 trait ShapeWriter {
     fn write_batch(&mut self, batch: RecordBatch) -> Result<()>;
     fn set_source_position(&mut self, kind: &str, position: &Value) -> Result<()>;
+    fn set_summary(&mut self, properties: Vec<(String, String)>) -> Result<()>;
     fn finish(&mut self) -> Result<SinkSummary>;
 }
 
@@ -1424,6 +2441,9 @@ impl ShapeWriter for DirectSink {
             .set_source_position(kind, position)
             .map_err(anyhow::Error::from)
     }
+    fn set_summary(&mut self, properties: Vec<(String, String)>) -> Result<()> {
+        self.0.set_summary(&properties).map_err(anyhow::Error::from)
+    }
     fn finish(&mut self) -> Result<SinkSummary> {
         self.0.finish().map_err(anyhow::Error::from)
     }
@@ -1435,6 +2455,9 @@ impl ShapeWriter for PipelinedSink {
     }
     fn set_source_position(&mut self, kind: &str, position: &Value) -> Result<()> {
         PipelinedSink::set_source_position(self, kind, position)
+    }
+    fn set_summary(&mut self, properties: Vec<(String, String)>) -> Result<()> {
+        PipelinedSink::set_summary(self, properties)
     }
     fn finish(&mut self) -> Result<SinkSummary> {
         PipelinedSink::finish(self)
@@ -1454,6 +2477,8 @@ enum WriterMsg {
     Batch(RecordBatch),
     /// A pulled source's position, for the commit `Finish` makes.
     Position(String, Value),
+    /// What the commit records about the write (its quality rules' counts).
+    Summary(Vec<(String, String)>),
     Finish,
 }
 
@@ -1511,6 +2536,9 @@ impl PipelinedSink {
                     WriterMsg::Position(kind, p) => sink
                         .set_source_position(&kind, &p)
                         .map_err(anyhow::Error::from)?,
+                    WriterMsg::Summary(props) => {
+                        sink.set_summary(&props).map_err(anyhow::Error::from)?
+                    }
                     // Asked to commit: close the footer / write the table metadata.
                     WriterMsg::Finish => {
                         return sink.finish().map(Some).map_err(anyhow::Error::from)
@@ -1556,6 +2584,24 @@ impl PipelinedSink {
                 .collect(None)
                 .err()
                 .unwrap_or_else(|| anyhow!("the writer stopped before the run finished"))),
+        }
+    }
+
+    /// Hand over what the commit records about the write, ahead of it.
+    fn set_summary(&mut self, properties: Vec<(String, String)>) -> Result<()> {
+        match &mut self.state {
+            WriterState::Inline(sink) => sink.set_summary(&properties).map_err(anyhow::Error::from),
+            WriterState::Threaded { tx, .. } => {
+                let tx = tx.as_ref().expect("sender live until finish");
+                match tx.send(WriterMsg::Summary(properties)) {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(self
+                        .collect(None)
+                        .err()
+                        .unwrap_or_else(|| anyhow!("the writer stopped before the run finished"))),
+                }
+            }
+            WriterState::Done => Err(anyhow!("the writer was already collected")),
         }
     }
 
@@ -1691,11 +2737,15 @@ fn infer_spec(
             merge_on: Vec::new(),
             catalog: None,
             apply: None,
+            overwrite: None,
         },
         schema: SchemaMode::Infer,
         columns,
         drift: Default::default(),
+        quality: Vec::new(),
         options: Default::default(),
+        sync: None,
+        explode: None,
     })
 }
 
@@ -1772,6 +2822,13 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
                 filter: None,
                 changes: None,
                 source: match &a.from {
+                    Some(url) if shapeshift_core::KafkaSourceSpec::is_url(url) => SourceSpec {
+                        kafka: Some(
+                            shapeshift_core::KafkaSourceSpec::from_url(url)
+                                .map_err(anyhow::Error::from)?,
+                        ),
+                        ..SourceSpec::default()
+                    },
                     Some(url) if shapeshift_core::DbKind::of_url(url).is_some() => {
                         let db = shapeshift_core::DbSourceSpec {
                             url: url.clone(),
@@ -1799,6 +2856,11 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
                             SourceFormat::Jsonl | SourceFormat::JsonArray => {
                                 shapeshift_core::HttpFormat::Json
                             }
+                            SourceFormat::Avro | SourceFormat::Parquet => bail!(
+                                "an endpoint's body is read as JSON, CSV, TSV or XML; a file \
+                                 in {} is read with --input",
+                                s.format.name()
+                            ),
                         };
                         s.format = SourceFormat::Jsonl;
                         s.http = Some(shapeshift_core::HttpSourceSpec {
@@ -1819,11 +2881,15 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
                     merge_on: Vec::new(),
                     catalog: None,
                     apply: None,
+                    overwrite: None,
                 },
                 schema: SchemaMode::Infer,
                 columns: Vec::new(),
                 drift: Default::default(),
+                quality: Vec::new(),
                 options: Default::default(),
+                sync: None,
+                explode: None,
             }
         }
     };
@@ -1837,7 +2903,32 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
     }
     if let Some(url) = &a.from {
         spec.source.path = None;
-        if let Some(kind) = shapeshift_core::DbKind::of_url(url) {
+        // A URL names an endpoint, a database or a topic: never a log.
+        spec.source.log = None;
+        if shapeshift_core::KafkaSourceSpec::is_url(url) {
+            // A topic's records have no file format; where a table with no position starts
+            // carries over from the spec.
+            spec.source.http = None;
+            spec.source.mysql = None;
+            spec.source.postgres = None;
+            spec.source.format = SourceFormat::Jsonl;
+            spec.source.csv = None;
+            spec.source.xml = None;
+            // The URL names the brokers and the topic; what it cannot say (where a new table
+            // starts, the format and its registry, TLS, SASL, the fields added to each record)
+            // is the spec's.
+            let kept = spec.source.kafka.take().unwrap_or_default();
+            spec.source.kafka = Some(shapeshift_core::KafkaSourceSpec {
+                start: kept.start,
+                format: kept.format,
+                registry: kept.registry,
+                tls: kept.tls,
+                sasl: kept.sasl,
+                metadata: kept.metadata,
+                ..shapeshift_core::KafkaSourceSpec::from_url(url).map_err(anyhow::Error::from)?
+            });
+        } else if let Some(kind) = shapeshift_core::DbKind::of_url(url) {
+            spec.source.kafka = None;
             // A database's rows have no file format: what the spec said for a file goes.
             spec.source.http = None;
             spec.source.format = SourceFormat::Jsonl;
@@ -1854,6 +2945,7 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
         } else {
             spec.source.mysql = None;
             spec.source.postgres = None;
+            spec.source.kafka = None;
             spec.source.http.get_or_insert_with(Default::default).url = url.clone();
         }
     }
@@ -1894,8 +2986,30 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
             None => bail!("--records is where an endpoint's records are: it goes with --from"),
         }
     }
+    // Before anything reads the table (a sync step's seed and feed state included): a step of
+    // a rebuild (`sync --into`) is given it as its `--output`.
     if let Some(output) = &a.output {
         spec.output.path = output.clone();
+    }
+    // A rebuild's feed starts at its end (its first step's; later ones resume where it is):
+    // its seed reads the database from then on, and a change from before, replayed over the
+    // seed, would outrank it and bring back what a hole in the feed lost (SPEC §5c).
+    // A rebuild of a catalog's table is a table at its URL, in no catalog: its steps write it
+    // there (`sync --into` made it with the table's schema, reaching the catalog to find it).
+    // Read from the spec before `--catalog` below: only `sync --into` sets `rebuild`, and the
+    // step's arguments it builds carry no `--catalog`, so the spec's is the table's.
+    let catalogs_rebuild = a.rebuild && spec.output.catalog.is_some();
+    if a.rebuild {
+        spec.output.catalog = None;
+        if let Some(k) = spec.source.kafka.as_mut() {
+            k.start = shapeshift_core::KafkaStart::Latest;
+        }
+        // A log, from its head likewise. And a rebuild prunes nothing of it: the log is the
+        // table's, which reads on behind the rebuild's position until it adopts it.
+        if let Some(l) = spec.source.log.as_mut() {
+            l.from_head = true;
+            l.retain = None;
+        }
     }
     if let Some(fmt) = a.to {
         spec.output.format = fmt.into();
@@ -1923,7 +3037,9 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
             ),
         }
     }
-    if a.insecure_catalog && spec.output.catalog.is_none() {
+    // A step of a catalog's table's rebuild is given it by `sync --into`, as the table's: the
+    // step itself writes to no catalog.
+    if a.insecure_catalog && spec.output.catalog.is_none() && !catalogs_rebuild {
         bail!(
             "--insecure-catalog lets a REST catalog's credentials go over plain http; this run \
              writes to no catalog (give --catalog, or `output.catalog` in the spec)"
@@ -1955,16 +3071,61 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
         report_dataset(&spec.dataset);
     }
     spec.validate().map_err(anyhow::Error::from)?;
+    // A spec with `sync:` seeds as it follows: a `shape` of it would follow only, and record
+    // none of its state.
+    match (&spec.sync, a.sync_step) {
+        (Some(_), false) => bail!(
+            "a spec with `sync:` runs with `shapeshift sync --spec …`, which reads its seed as it \
+             follows its feed"
+        ),
+        (None, true) => bail!(
+            "`shapeshift sync` runs a spec with a `sync:` block (its seed); this one has none: run \
+             it with `shapeshift shape`"
+        ),
+        _ => {}
+    }
+    // A log keeps a change as long as its spec's `retain` says: the tombstones must last as
+    // long, before anything is read. (A topic says its own, read with its head.)
+    if let Some(log) = spec.source.log.as_ref().filter(|_| a.sync_step) {
+        sync::tombstones_cover(
+            &spec,
+            log.retain_ms().map_err(anyhow::Error::from)?,
+            "`source.log.retain`",
+        )?;
+    }
 
     // 3. Resolve the input: a path, or an endpoint (named in messages without its query).
     let database = spec.source.mysql.as_ref().or(spec.source.postgres.as_ref());
     let input = match (&spec.source.http, database, &spec.source.path) {
+        _ if spec.source.kafka.is_some() => {
+            let k = spec.source.kafka.as_ref().expect("checked");
+            format!("kafka://{}/{}", k.brokers.join(","), k.topic)
+        }
+        _ if spec.source.log.is_some() => {
+            format!("log {}", spec.source.log.as_ref().expect("checked").path)
+        }
         (Some(h), _, _) => endpoint_name(&h.url),
         (None, Some(m), _) => endpoint_name(&m.url),
         (None, None, Some(p)) => p.clone(),
         (None, None, None) => bail!("no input path (set source.path in the spec or pass --input)"),
     };
     let input = PathBuf::from(input);
+    // A local Parquet output that is the input itself would be emptied (its sink creates the
+    // file) before a row of it is read: refused, before anything is written.
+    if spec.output.format == OutputFormat::Parquet
+        && spec.output.catalog.is_none()
+        && !looks_like_url(&spec.output.path)
+        && spec.source.path.is_some()
+    {
+        let out = resolve_parquet_path(&spec.output.path, &spec.dataset);
+        if same_file(&input, &out) {
+            bail!(
+                "the input `{}` is the output file: writing it would empty it before it is \
+                 read. Write elsewhere (and move the result over it after)",
+                input.display()
+            );
+        }
+    }
     let source = spec.source.clone();
     let bounds = shapeshift_core::Bounds {
         max_records: a.max_records,
@@ -1979,11 +3140,23 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
             .transpose()
             .map_err(anyhow::Error::from)?,
     };
+    // A log is read from this machine's disk: no host, no credential. A sync step's seed reads
+    // its database over the network, and `sync step` hands it these.
+    if spec.source.log.is_some()
+        && !a.sync_step
+        && (a.insecure_source || !a.source_hosts.is_empty())
+    {
+        bail!(
+            "--insecure-source and --source-hosts apply to a source over the network, and a log \
+             (`source.log`) is read from this machine's disk"
+        );
+    }
     if !is_pulled(&spec.source) && (bounds.any() || a.insecure_source || !a.source_hosts.is_empty())
     {
         bail!(
-            "--max-records, --max-pages, --max-wait, --insecure-source and --source-hosts apply to an endpoint \
-             or a database (--from, or `source.http` / `source.mysql` / `source.postgres`)"
+            "--max-records, --max-pages, --max-wait, --insecure-source and --source-hosts apply to an endpoint, \
+             a database, a topic or a log (--from, or `source.http` / `source.mysql` / `source.postgres` / \
+             `source.kafka` / `source.log`)"
         );
     }
 
@@ -1995,7 +3168,15 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
     }
     let merging = !spec.output.merge_on.is_empty();
     // A changelog is the table's history: each run adds to it, never replaces it.
-    let append = a.append || spec.output.apply == Some(shapeshift_core::ApplyMode::Changelog);
+    // An overwrite of partitions writes onto the table too, and replaces only what it writes.
+    let overwrite = spec.output.overwrite.is_some();
+    // A source that reads on from the table's position adds to it: each run holds only what
+    // is new. (Only an Iceberg table records a position.)
+    let positioned = spec.output.format == OutputFormat::Iceberg && keeps_position(&spec.source);
+    let append = a.append
+        || overwrite
+        || positioned
+        || spec.output.apply == Some(shapeshift_core::ApplyMode::Changelog);
     let run_id = a.run_id.as_deref();
 
     // A run that an earlier attempt already committed is done: report its snapshot and
@@ -2054,33 +3235,152 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
         insecure: a.insecure_source,
         hosts: a.source_hosts.clone(),
     };
-    let mut pulled = open_pulled(&spec, &bounds, &access, a.insecure_catalog)?;
+    // A rebuild's first step over a log: where it starts, written beside it before its source
+    // opens, so the table's prune keeps what it reads from there until this step commits.
+    #[cfg(feature = "log")]
+    if a.rebuild && a.sync_step {
+        if let Some(log) = &spec.source.log {
+            mark_rebuild_start(&spec, &log.path, a.insecure_catalog)?;
+        }
+    }
+    let mut pulled = open_pulled(&spec, &bounds, &access, a.insecure_catalog, a.replay_from)?;
+    if a.rebuild {
+        pause_point("rebuild-opened");
+    }
     let mut records = pulled
         .as_mut()
         .map(|p| p.records.take().expect("just opened"));
+    // A resumed run's source and where it began: a loss while it reads (in inference's sample
+    // or the run's own pass) is a conflict when the table's position moved meanwhile.
+    let resumed = pulled
+        .as_ref()
+        .filter(|p| p.resumed)
+        .map(|p| (p.source.kind(), p.table_at.clone()));
+    // A sync step: the seed's next chunk goes in ahead of the feed's changes, as the reads of
+    // a snapshot (`op: r`), which every change to their keys outranks.
+    let mut seed = None;
+    // How many of the records ahead of the source's own are the seed's.
+    let mut seed_rows = 0usize;
+    let mut feed_lsn: Option<std::sync::Arc<std::sync::atomic::AtomicU64>> = None;
+    let mut feed_gtid: Option<std::sync::Arc<std::sync::OnceLock<String>>> = None;
+    if a.sync_step {
+        let meta = table_metadata(&spec, a.insecure_catalog)?;
+        // A rebuild's first step records its feed's position with its first chunk (the end,
+        // where its feed starts): one with a seed and no position would start its feed at the
+        // end again, past what changed since that first chunk.
+        if a.rebuild {
+            let positioned = match &meta {
+                Some(m) => shapeshift_iceberg::table_source_position(m, spec.feed_kind())
+                    .map_err(anyhow::Error::from)?
+                    .is_some(),
+                None => false,
+            };
+            if let Some(m) = &meta {
+                let seeded = sync::recorded_seed(Some(m))?.is_some();
+                if seeded && !positioned {
+                    bail!(
+                        "the rebuild at {} records its seed and no feed position: its feed would \
+                         start again at the end, past changes to rows already seeded. Rebuild at \
+                         a new name",
+                        spec.output.path
+                    );
+                }
+            }
+            // Its first step over a log: the head it takes now is where its feed starts, so
+            // what the capture posted before the hole must be sealed by now (SPEC §5c).
+            if !positioned && spec.source.log.is_some() {
+                eprintln!(
+                    "note: this rebuild's feed starts at the log's head as it is now. Changes the \
+                     capture made before the hole are behind it only once the capture has \
+                     posted past the hole and its connector has sealed them (flushed): if not, \
+                     they would be replayed over the seed (SPEC §5c)"
+                );
+            }
+        }
+        let mut step = sync::seed_step(&spec, meta.as_ref(), access.insecure, &access.hosts)?;
+        if let Some(why) = &step.waiting {
+            eprintln!("note: {why}");
+        }
+        let rows: Vec<Value> = std::mem::take(&mut step.records);
+        seed_rows = rows.len();
+        // The lowest WAL position of a change the step reads (Debezium's `source.lsn`): the
+        // capture started at or before it, and a seed read from a standby waits for it.
+        let lowest = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let seen = lowest.clone();
+        // And the first GTID (Debezium for MySQL's `source.gtid`) of a change that has one
+        // (a snapshot's reads, `op: r`, may have none): a seed from a replica waits until the
+        // replica holds every transaction of its source through it. One feed of one server
+        // gives its changes in the server's order, so the first is the earliest; were it not
+        // (a later change read first), the wait would only be for a later point, never an
+        // earlier one, so a replica is never read sooner for it.
+        let first_gtid = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let gtid_seen = first_gtid.clone();
+        records = records.map(|feed| {
+            let feed = feed.inspect(move |r| {
+                let Ok(v) = r.as_ref() else { return };
+                if let Some(n) = v.pointer("/source/lsn").and_then(Value::as_u64) {
+                    seen.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(g) = v.pointer("/source/gtid").and_then(Value::as_str) {
+                    // The first one alone is kept: later ones leave it as it is.
+                    let _ = gtid_seen.set(g.to_string());
+                }
+            });
+            Box::new(rows.into_iter().map(Ok).chain(feed)) as shapeshift_json::RecordSource
+        });
+        feed_lsn = Some(lowest);
+        feed_gtid = Some(first_gtid);
+        seed = Some(step);
+    }
 
     // 4. Build the shaper (inferring in Infer mode). The source is opened **once**:
     // inference reads the head and hands back a reader that still yields every record,
     // so a pipe or `-` shapes the same rows a regular file would.
-    let (inferred, reader) = if spec.schema == SchemaMode::Infer {
+    // A feed (a topic, a log) reads nothing again at its position, unlike an endpoint or a
+    // database.
+    let feed = spec.source.kafka.is_some() || spec.source.log.is_some();
+    let (mut inferred, reader) = if spec.schema == SchemaMode::Infer {
         let filter = spec
             .filter
             .as_deref()
             .map(Predicate::parse)
             .transpose()
             .map_err(anyhow::Error::from)?;
-        let (columns, sampled, reader) = infer_and_chain(
+        let row = spec.changes.as_ref().and_then(|c| c.row.as_deref());
+        let (columns, sampled, flags, reader) = infer_and_chain(
             &input,
             &mut records,
             &source,
             spec.options.infer_sample,
             spec.options.flatten,
             filter.as_ref(),
-            spec.changes.as_ref().and_then(|c| c.row.as_deref()),
-        )?;
+            row,
+        )
+        .map_err(|e| match &resumed {
+            Some((kind, start)) => {
+                lost_or_moved(e, &spec, a.insecure_catalog, kind, start.as_ref())
+            }
+            None => e,
+        })?;
+        // A source that decodes its records with their own schemas (a topic's, from its
+        // registry) says the columns' types: the sample's values only show what they look like.
+        // Only the records sampled say so, not others read with them or dropped by the filter;
+        // a seed's rows, ahead of the source's own, are not its.
+        let declared = pulled
+            .as_ref()
+            .map(|p| p.source.declared(&flags[seed_rows.min(flags.len())..]))
+            .unwrap_or_default();
+        let columns = shapeshift_core::with_declared(columns, &declared, row, spec.options.flatten);
         // Only when it kept nothing (records it kept that carry no field to infer from
         // are the same case they are without a filter), and nothing is declared either.
-        if let (Some(f), 0, true) = (&filter, sampled, spec.columns.is_empty()) {
+        // A topic with nothing new is not a filter that kept nothing: it had nothing to keep.
+        let nothing_read = feed
+            && pulled
+                .as_ref()
+                .and_then(|p| p.source.outcome())
+                .is_some_and(|(_, progress)| progress.new == 0);
+        if let (Some(f), 0, true, false) = (&filter, sampled, spec.columns.is_empty(), nothing_read)
+        {
             bail!(
                 "`where {f}` kept none of the records sampled from {} (`infer_sample` is {}), \
                  so there is no schema to infer: check the expression, or declare the \
@@ -2093,6 +3393,60 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
     } else {
         (Vec::new(), None)
     };
+    // A topic's run that read no row (a topic, unlike an endpoint or a database, reads nothing
+    // again at its position). If its position did not move either, there is nothing to write
+    // or record: it says so, and commits nothing. If it moved (past tombstones, transaction
+    // markers or an aborted transaction, or to where a new table starts), the position is
+    // committed in an empty snapshot, in the table's own columns when there is nothing to
+    // infer them from. Endpoints and databases are left to the path below.
+    // A sync step whose seed read rows commits them, however idle its feed.
+    let seed_read = seed.as_ref().is_some_and(|s: &sync::SeedStep| s.changed);
+    if let Some(p) = pulled.as_ref().filter(|_| feed) {
+        if let Some((end, progress)) = p.source.outcome() {
+            if progress.new == 0 && progress.replayed == 0 && !seed_read {
+                let no_columns = inferred.is_empty() && spec.columns.is_empty();
+                let table = if end != p.start && no_columns {
+                    table_metadata(&spec, a.insecure_catalog)?
+                } else {
+                    None
+                };
+                if let Some(meta) = &table {
+                    inferred =
+                        shapeshift_iceberg::table_columns(meta).map_err(anyhow::Error::from)?;
+                } else if end != p.start
+                    && no_columns
+                    && p.start.is_none()
+                    && spec
+                        .source
+                        .kafka
+                        .as_ref()
+                        .is_some_and(|k| k.start == shapeshift_core::KafkaStart::Latest)
+                {
+                    bail!(
+                        "`source.kafka.start: latest` read nothing on the table's first run (it \
+                         starts at the topic's end), and a new table needs columns to keep that \
+                         position in: declare `columns`, and the first run creates the table"
+                    );
+                }
+                if end == p.start || (no_columns && table.is_none()) {
+                    let report: PullReport =
+                        (p.source.kind(), p.start.clone(), p.start.clone(), progress);
+                    let follow = follow_of(p.source.as_ref(), 0);
+                    let idle = idle_sync(&spec, seed.as_ref(), follow.as_ref())?;
+                    report_nothing_new(&spec, &a, &input, &report, follow.as_ref(), idle, run_id);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    // A source that keeps a position and read nothing to infer columns from adds nothing to a
+    // table it has written before: its columns are the table's own, the declared ones taking
+    // precedence (`effective_columns` keeps a declared column over an inferred one).
+    if positioned && inferred.is_empty() {
+        if let Some(meta) = table_metadata(&spec, a.insecure_catalog)? {
+            inferred = shapeshift_iceberg::table_columns(&meta).map_err(anyhow::Error::from)?;
+        }
+    }
     let mut shaper = Shaper::from_spec(&spec, &inferred).map_err(anyhow::Error::from)?;
     // The table's schema: a change feed's batches carry one more column, which marks the
     // deletes for the merge sink and is never written.
@@ -2123,6 +3477,7 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
                     keys: &spec.output.merge_on,
                     order_by,
                     retention_ms,
+                    overwrite,
                 },
                 run_id,
             )?;
@@ -2150,6 +3505,7 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
                     keys: &spec.output.merge_on,
                     order_by,
                     retention_ms,
+                    overwrite,
                 },
                 run_id,
             )?;
@@ -2178,6 +3534,9 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
             if !order_by.is_empty() {
                 s.order_changes_by(order_by, retention_ms)
                     .map_err(anyhow::Error::from)?;
+            }
+            if overwrite {
+                s.overwrite_partitions().map_err(anyhow::Error::from)?;
             }
             if let Some(id) = run_id {
                 s.set_run_id(id).map_err(anyhow::Error::from)?;
@@ -2213,9 +3572,15 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
     } else {
         PathBuf::from(format!("{}.drift.json", spec.output.path))
     };
+    // The quality report too, written whenever the spec has rules, a clean run's included.
+    let quality_path = if output_is_url {
+        PathBuf::from(format!("{}.quality.json", spec.dataset))
+    } else {
+        PathBuf::from(format!("{}.quality.json", spec.output.path))
+    };
     // Start clean: a stale sidecar from a previous run must not sit beside fresh
     // output (a clean rerun would otherwise leave old rejects behind).
-    for stale in [&reject_path, &drift_path] {
+    for stale in [&reject_path, &drift_path, &quality_path] {
         match std::fs::remove_file(stale) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2257,16 +3622,32 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
     // buffer: nothing is allocated per record. Whatever inference had to keep replays
     // first, as owned values — both models implement `Record`, so the loop is the same.
     let ShapeSource { mut reader, prefix } = reader;
+    // A feed's lost position met part way: a conflict where the table moved meanwhile.
+    let lost = |e: anyhow::Error| match &resumed {
+        Some((kind, start)) => lost_or_moved(e, &spec, a.insecure_catalog, kind, start.as_ref()),
+        None => e,
+    };
+    // A test holds a run at its first record read, nothing committed, to kill it while it reads
+    // (`SHAPESHIFT_TEST_PAUSE`; a debug build's, and nothing in a release one).
+    let mut read_one = false;
     for item in prefix {
         match item {
             Ok(v) => run.record(&v)?,
-            Err(e) => run.source_error(e)?,
+            Err(e) => run.source_error(e).map_err(lost)?,
+        }
+        if !read_one {
+            read_one = true;
+            pause_point("record-read");
         }
     }
     while let Some(item) = reader.next_tape() {
         match item {
             Ok(tape) => run.record(TapeRecord::new(tape.as_value()))?,
-            Err(e) => run.source_error(e)?,
+            Err(e) => run.source_error(e).map_err(lost)?,
+        }
+        if !read_one {
+            read_one = true;
+            pause_point("record-read");
         }
     }
 
@@ -2288,6 +3669,23 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
                 .outcome()
                 .ok_or_else(|| anyhow!("the endpoint was not read to the end of its run"))?;
             if let Some(pos) = &position {
+                // The table's position as the run read it, still: else another writer (an
+                // adoption, another step) committed since, and this run's rows and position,
+                // read from the old one, would land on a table that no longer is there. A
+                // commit after this read is the commit's own guard's: the sink loaded the
+                // table it commits onto when it was opened, before this, and a write that
+                // carries a position is never rebuilt onto another writer's commit (a local
+                // table, an object store's or a catalog's), so it is a conflict.
+                if p.resumed {
+                    let now = source_position(&spec, a.insecure_catalog, p.source.kind())?;
+                    if let Some(moved) = position_moved(p.table_at.as_ref(), now)? {
+                        return Err(anyhow::Error::from(ShapeError::Conflict(format!(
+                            "the table's {} position moved while this run read the source \
+                             ({moved}): nothing was written. Run it again",
+                            p.source.kind()
+                        ))));
+                    }
+                }
                 let recorded = shapeshift_core::recorded_position(pos, p.source.as_ref());
                 sink.set_source_position(p.source.kind(), &recorded)?;
             }
@@ -2295,10 +3693,82 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
         }
         None => None,
     };
+    // A topic's run that wrote no row and whose position did not move commits nothing. (A
+    // run with declared columns reaches here with its records drained; one without is
+    // decided before its schema, above.)
+    let seed_moved = seed.as_ref().is_some_and(|s| s.changed);
+    if let Some((kind, start, end, progress)) = pull.as_ref().filter(|_| feed) {
+        if rows_in == 0 && end == start && start.is_some() && !seed_moved {
+            let report: PullReport = (*kind, start.clone(), start.clone(), progress.clone());
+            let follow = pulled
+                .as_ref()
+                .and_then(|p| follow_of(p.source.as_ref(), rows_rejected + parse_errors));
+            let idle = idle_sync(&spec, seed.as_ref(), follow.as_ref())?;
+            report_nothing_new(&spec, &a, &input, &report, follow.as_ref(), idle, run_id);
+            return Ok(());
+        }
+    }
+    // What the quality rules found goes into the same commit: the table's history says which
+    // of its writes were clean.
+    let quality = shaper.quality_report();
+    if let Some(q) = &quality {
+        sink.set_summary(q.summary_properties())?;
+    }
+    // A raw copy's commit says where it is incomplete: the holes its run went past.
+    if let (true, Some((_, _, _, progress))) = (spec.is_raw_kafka(), &pull) {
+        sink.set_summary(progress.copy_summary())?;
+    }
+    // A sync step records its seed and the state it leaves the table in, which the feed's
+    // head (read once its records are drained) decides.
+    let mut sync_state = None;
+    let mut follow_before = None;
+    if let (Some(step), Some(sync)) = (&mut seed, &spec.sync) {
+        let f = pulled
+            .as_ref()
+            .and_then(|p| follow_of(p.source.as_ref(), rows_rejected + parse_errors));
+        // Refused before the commit: the sink, dropped unfinished, removes what it wrote.
+        sync::feed_tombstones_cover(&spec, f.as_ref())?;
+        if let Some(lowest) = &feed_lsn {
+            let n = lowest.load(std::sync::atomic::Ordering::Relaxed);
+            step.after.note_lsn((n != u64::MAX).then_some(n));
+        }
+        if let Some(first) = &feed_gtid {
+            step.after.note_gtid(first.get().cloned());
+        }
+        let state = sync::state_of(
+            step.after.done,
+            f.as_ref(),
+            sync.level_within_ms().map_err(anyhow::Error::from)?,
+            rows_rejected + parse_errors,
+        );
+        sink.set_summary(sync::properties(&step.after, state))?;
+        sync_state = Some(state);
+        follow_before = Some(f);
+    }
+    // A test kills a run at either side of its commit: just before, nothing lands; just after,
+    // its rows and its position both have.
+    pause_point("pre-commit");
     let summary: SinkSummary = sink.finish()?;
+    pause_point("committed");
+    // Where the feed stands: its lag and headroom. A plain run reads them now that it has
+    // committed; a sync step read them before, as the state it committed (`level` or
+    // `catching-up`) is judged from them, and reports what it judged. The feed was drained by
+    // then, so the two differ only by what arrived during the commit.
+    let follow = match follow_before {
+        Some(f) => f,
+        None => pulled
+            .as_ref()
+            .and_then(|p| follow_of(p.source.as_ref(), rows_rejected + parse_errors)),
+    };
+    // A log's segments the committed position has passed, and older than `retain`: applied
+    // first, deleted after.
+    let pruned = pull
+        .as_ref()
+        .and_then(|_| prune_log(&spec, a.insecure_catalog));
 
     // 7. Report. The full drift report goes beside the output either way.
     let filter = shaper.filter_report().cloned();
+    let explode = shaper.explode_report().cloned();
     let changes = shaper.change_report().cloned();
     let drift = shaper.into_drift_report();
     let drift_report = match &drift {
@@ -2306,6 +3776,19 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
             write_drift_report(&drift_path, &spec.dataset, report)?;
             Some(drift_path.as_path())
         }
+        _ => None,
+    };
+    // The run has committed: a report that cannot be written is said, and the run, whose
+    // counts are in its snapshot and its summary, still succeeds.
+    if let Some(q) = &quality {
+        if let Err(e) = write_quality_report(&quality_path, &spec.dataset, q) {
+            eprintln!("warning: the quality report was not written: {e:#}");
+        }
+    }
+    // A sync step's compaction, read whichever report it prints, so its warning is said at
+    // every step.
+    let compaction = match (&seed, sync_state) {
+        (Some(_), Some(_)) => compaction_read(&spec, a.insecure_catalog),
         _ => None,
     };
     if a.summary_json || a.metrics_file.is_some() {
@@ -2324,6 +3807,26 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
         let mut doc = doc;
         if let Some(p) = &pull {
             doc["source"] = pull_json(p);
+        }
+        pruned_json(&mut doc, pruned.as_ref());
+        if let Some(f) = &follow {
+            doc["sync"] = f.to_json();
+        }
+        if let (Some(step), Some(state)) = (&seed, sync_state) {
+            sync_json(&mut doc, step, state);
+            compaction_json(&mut doc, compaction);
+            slot_json(&mut doc, &spec, &access);
+        }
+        if let Some(q) = &quality {
+            doc["quality"] = quality_json(q, &quality_path);
+        }
+        if let Some(e) = &explode {
+            doc["explode"] = serde_json::json!({
+                "path": e.path,
+                "records": e.records,
+                "rows": e.rows,
+                "empty": e.empty,
+            });
         }
         report_summary(&doc);
         if a.summary_json {
@@ -2350,8 +3853,37 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
     if let Some(f) = &filter {
         print_filter(f, rows_in);
     }
+    if let Some(e) = &explode {
+        println!(
+            "explode `{}`: {} record(s) into {} row(s){}",
+            e.path,
+            e.records,
+            e.rows,
+            if e.empty > 0 {
+                format!("; {} had no element", e.empty)
+            } else {
+                String::new()
+            }
+        );
+    }
     if let Some(p) = &pull {
         print_pull(p);
+    }
+    print_pruned(pruned.as_ref());
+    if let Some(f) = &follow {
+        println!("{}", f.line());
+    }
+    if let (Some(step), Some(state)) = (&seed, sync_state) {
+        println!(
+            "  sync: {state}; seed {} row(s) this step, {} in all{}",
+            step.read,
+            step.after.rows,
+            if step.after.done {
+                ", done"
+            } else {
+                ", more to read"
+            }
+        );
     }
     if let Some(c) = &changes {
         println!(
@@ -2365,6 +3897,9 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
                 String::new()
             }
         );
+    }
+    if let Some(q) = &quality {
+        print_quality(q, &quality_path);
     }
     if parse_errors > 0 || rows_rejected > 0 {
         println!(
@@ -2400,6 +3935,17 @@ fn cmd_shape(a: ShapeArgs) -> Result<()> {
     }
     if let Some(m) = &summary.merge {
         print_merge(m);
+    }
+    if let Some(o) = &summary.overwrite {
+        println!(
+            "overwrote {} partition(s): {} data file(s) of {} row(s) removed, with {} delete \
+             file(s); {} data file(s) elsewhere kept",
+            o.partitions,
+            o.data_files_removed,
+            o.records_removed,
+            o.delete_files_removed,
+            o.data_files_kept
+        );
     }
     if let (Some(report), Some(path)) = (&drift, drift_report) {
         print_drift(report);
@@ -2485,6 +4031,13 @@ fn shape_json(
         })),
         "table": table,
         "merge": summary.merge.as_ref().map(merge_json),
+        "overwrite": summary.overwrite.as_ref().map(|o| serde_json::json!({
+            "partitions": o.partitions,
+            "data_files_removed": o.data_files_removed,
+            "records_removed": o.records_removed,
+            "delete_files_removed": o.delete_files_removed,
+            "data_files_kept": o.data_files_kept,
+        })),
         // Present whenever drift was checked (any policy but `ignore`), so a clean run
         // reads differently from an unchecked one.
         "drift": drift.map(|(r, report)| serde_json::json!({
@@ -2543,6 +4096,7 @@ fn merge_json(m: &MergeSummary) -> Value {
             "trimmed": m.tombstones_trimmed,
             "live": m.tombstones_live,
         },
+        "key_map_spilled_bytes": m.key_map_spilled_bytes,
     })
 }
 
@@ -2573,6 +4127,13 @@ fn print_merge(m: &MergeSummary) {
         println!(
             "  tombstones: {} written, {} retired, {} trimmed past the retention; {} remembered",
             m.tombstones_written, m.tombstones_retired, m.tombstones_trimmed, m.tombstones_live
+        );
+    }
+    if m.key_map_spilled_bytes > 0 {
+        println!(
+            "  the key map outgrew its memory ({}) and spilled {} byte(s) to disk",
+            shapeshift_iceberg::MERGE_MEMORY_ENV,
+            m.key_map_spilled_bytes
         );
     }
     if m.duplicates_in_input > 0 {
@@ -2678,6 +4239,70 @@ fn example_of(examples: &[Value]) -> String {
     }
 }
 
+/// `<output>.quality.json`: what each quality rule found, beside the output.
+fn write_quality_report(
+    path: &Path,
+    dataset: &str,
+    report: &shapeshift_core::QualityReport,
+) -> Result<()> {
+    let doc = serde_json::json!({ "dataset": dataset, "quality": report });
+    let text = serde_json::to_string_pretty(&doc).context("serializing the quality report")?;
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+/// `--summary-json`'s `quality`: the report, and where its file is.
+fn quality_json(report: &shapeshift_core::QualityReport, path: &Path) -> Value {
+    let mut v = serde_json::to_value(report).unwrap_or(Value::Null);
+    v["clean"] = Value::Bool(report.is_clean());
+    v["report"] = Value::String(path.display().to_string());
+    v
+}
+
+/// The quality line, and a line for each rule that a row broke.
+fn print_quality(r: &shapeshift_core::QualityReport, path: &Path) {
+    println!(
+        "quality: {} row(s) checked against {} rule(s): {}{} → {}",
+        r.rows_checked,
+        r.rules.len(),
+        if r.is_clean() {
+            "all held".to_string()
+        } else {
+            format!("{} broke a rule", r.rows_failed)
+        },
+        if r.rows_quarantined > 0 {
+            format!(", {} quarantined", r.rows_quarantined)
+        } else {
+            String::new()
+        },
+        path.display()
+    );
+    for rule in r.rules.iter().filter(|r| r.failed > 0 || r.truncated) {
+        let first = rule
+            .first_failure
+            .as_ref()
+            .map(|f| format!("; first at record {}: {}", f.record, f.value))
+            .unwrap_or_default();
+        let truncated = if rule.truncated {
+            format!(
+                "; checked the first {} key(s) only",
+                shapeshift_core::MAX_UNIQUE_KEYS
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "  {}: {} of {} failed ({}){first}{truncated}",
+            rule.name,
+            rule.failed,
+            rule.checked,
+            serde_json::to_value(rule.policy)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default()
+        );
+    }
+}
+
 /// Write the full drift report beside the output, so a run's shape story outlives its
 /// terminal scrollback.
 fn write_drift_report(path: &Path, dataset: &str, report: &DriftReport) -> Result<()> {
@@ -2712,12 +4337,45 @@ fn write_reject(
     Ok(())
 }
 
+/// A point a test may hold a run at, to order it against another (debug builds only; nothing in
+/// a release build). With `SHAPESHIFT_TEST_PAUSE=<name>:<dir>`, the run at the point `name` makes
+/// `<dir>/<name>.reached`, then waits until `<dir>/<name>.go` is there, and fails if it is not
+/// within a minute. For tests only: unsupported, and never set where a run matters.
+#[cfg(debug_assertions)]
+pub(crate) fn pause_point(name: &str) {
+    let Ok(v) = std::env::var("SHAPESHIFT_TEST_PAUSE") else {
+        return;
+    };
+    let Some((at, dir)) = v.split_once(':') else {
+        return;
+    };
+    if at != name {
+        return;
+    }
+    let dir = Path::new(dir);
+    let _ = std::fs::write(dir.join(format!("{name}.reached")), b"");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !dir.join(format!("{name}.go")).exists() {
+        // Never let go: the run fails, so a test cannot pass without the order it set up.
+        assert!(
+            std::time::Instant::now() < until,
+            "the pause point {name} was not let go within a minute"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn pause_point(_: &str) {}
+
 /// Heuristic: does `--output` name an object-store URL (`scheme://…`) rather than a
 /// local path? Feature-independent, so the default binary can still recognize a URL
 /// and give a clear "rebuild with the feature" error instead of trying to create a
 /// bogus local file. The `shapeshift-objstore` crate validates the actual scheme.
 fn looks_like_url(s: &str) -> bool {
-    s.contains("://")
+    // `file:/…` is how a catalog writes a local warehouse's locations (the Java catalog's
+    // `file:/tmp/wh/ns/t`), and a resync names its rebuild under one.
+    s.contains("://") || s.starts_with("file:/")
 }
 
 /// Build an object-store Parquet sink for a URL `--output`. Present only when built
@@ -2770,6 +4428,9 @@ fn objstore_iceberg_sink(
     if !order_by.is_empty() {
         s.order_changes_by(order_by, retention_ms)
             .map_err(anyhow::Error::from)?;
+    }
+    if merge.overwrite {
+        s.overwrite_partitions().map_err(anyhow::Error::from)?;
     }
     if let Some(id) = run_id {
         s.set_run_id(id).map_err(anyhow::Error::from)?;
@@ -2834,6 +4495,9 @@ fn objstore_catalog_sink(
         s.order_changes_by(order_by, retention_ms)
             .map_err(anyhow::Error::from)?;
     }
+    if merge.overwrite {
+        s.overwrite_partitions().map_err(anyhow::Error::from)?;
+    }
     if let Some(id) = run_id {
         s.set_run_id(id).map_err(anyhow::Error::from)?;
     }
@@ -2866,6 +4530,8 @@ struct MergeOn<'a> {
     keys: &'a [String],
     order_by: &'a [String],
     retention_ms: i64,
+    /// `output.overwrite: partitions`: replace the partitions the write holds.
+    overwrite: bool,
 }
 
 /// A REST catalog as this run reaches it: the spec's `output.catalog` (or --catalog), and
@@ -2912,7 +4578,13 @@ fn endpoint_name(url: &str) -> String {
 struct Pulled {
     source: Box<dyn shapeshift_core::Source>,
     records: Option<RecordSource>,
+    /// Where the run reads from: the table's position, or a replay's.
     start: Option<shapeshift_core::Position>,
+    /// The table's recorded position as the run began (`start`, but for a replay), checked
+    /// again just before the commit (see [`position_moved`]).
+    table_at: Option<shapeshift_core::Position>,
+    /// The run resumes from the table's position (an incremental run).
+    resumed: bool,
 }
 
 /// What a pull did: its kind, where it started, what it commits, and its counts.
@@ -2924,7 +4596,7 @@ type PullReport = (
 );
 
 fn pull_json((kind, start, end, p): &PullReport) -> Value {
-    serde_json::json!({
+    let mut doc = serde_json::json!({
         "kind": kind,
         "from": start.as_ref().map(|s| s.to_json()),
         "position": end.as_ref().map(|e| e.to_json()),
@@ -2932,7 +4604,12 @@ fn pull_json((kind, start, end, p): &PullReport) -> Value {
         "replayed": p.replayed,
         "already_read": p.skipped,
         "bounded": p.bounded,
-    })
+    });
+    // A raw copy's holes: the offsets it went past, which the table will never have.
+    if !p.holes.is_empty() {
+        doc["holes"] = serde_json::json!(p.holes);
+    }
+    doc
 }
 
 fn print_pull((kind, start, end, p): &PullReport) {
@@ -2959,11 +4636,337 @@ fn print_pull((kind, start, end, p): &PullReport) {
             ""
         }
     );
+    for h in &p.holes {
+        println!(
+            "  hole: partition {}, offsets {}..{}: retention let them go before this table read \
+             them",
+            h.partition, h.from, h.to
+        );
+    }
 }
 
-/// Whether a source is pulled (an endpoint, a database) rather than read from a file.
+/// A sync step's report: its command, the state it leaves the table in, and its seed.
+fn sync_json(doc: &mut Value, step: &sync::SeedStep, state: &str) {
+    doc["command"] = Value::from("sync");
+    if !doc["sync"].is_object() {
+        doc["sync"] = serde_json::json!({});
+    }
+    doc["sync"]["state"] = Value::from(state);
+    doc["sync"]["seed"] = serde_json::json!({
+        "rows": step.read,
+        "rows_total": step.after.rows,
+        "remaining": !step.after.done,
+        "waiting": step.waiting,
+    });
+}
+
+/// A sync step's compaction, read from its table ([`compaction_of`]), its warning said on
+/// stderr: in a text report as in a JSON one. `None` when the spec syncs nothing.
+fn compaction_read(
+    spec: &DatasetSpec,
+    insecure_catalog: bool,
+) -> Option<Result<Compaction, String>> {
+    let s = spec.sync.as_ref()?;
+    let read = match table_metadata(spec, insecure_catalog) {
+        Ok(Some(m)) => compaction_of(&m, s.compact_after()),
+        // No table yet: nothing to compact.
+        Ok(None) => Ok(Compaction::default()),
+        Err(e) => Err(format!("the table was not read back: {e:#}")),
+    };
+    if let Ok(Compaction {
+        warning: Some(w), ..
+    }) = &read
+    {
+        eprintln!("warning: {w}");
+    }
+    Some(read)
+}
+
+/// A sync step's compaction ([`compaction_read`]) in its JSON report: the deletes its table's
+/// current snapshot carries, which `shapeshift compact` rewrites away, and whether a compaction
+/// is due. Left out, with a warning, when the table cannot be read back or its snapshot does not
+/// count its position deletes.
+fn compaction_json(doc: &mut Value, read: Option<Result<Compaction, String>>) {
+    match read {
+        Some(Ok(c)) => {
+            doc["sync"]["deletes_since_compaction"] = Value::from(c.deletes);
+            doc["sync"]["compaction_due"] = Value::from(c.due);
+        }
+        Some(Err(w)) => eprintln!("warning: this report has no compaction_due: {w}"),
+        None => {}
+    }
+}
+
+/// What a sync step reports of its table's compaction ([`compaction_of`]).
+#[derive(Debug, Default, PartialEq)]
+struct Compaction {
+    /// The deletes the current snapshot carries: position deletes, and another engine's
+    /// equality deletes.
+    deletes: u64,
+    /// Whether a compaction is due.
+    due: bool,
+    /// Said on stderr: the snapshot's summary does not count its equality deletes, so the count
+    /// may leave some out.
+    warning: Option<String>,
+}
+
+/// A sync step's capture slot (`sync.slot`): where it stands on the seed's server, read after
+/// the step's commit. Left out, with a warning, when it cannot be read: the step's own work is
+/// done, and the slot is what a monitor watches, not what the step needs.
+#[cfg(feature = "postgres")]
+fn slot_json(doc: &mut Value, spec: &DatasetSpec, access: &SourceAccess) {
+    let Some(sync) = &spec.sync else {
+        return;
+    };
+    let (Some(slot), Some(pg)) = (&sync.slot, &sync.seed.postgres) else {
+        return;
+    };
+    let read = shapeshift_source_postgres::PostgresSource::new(
+        pg,
+        shapeshift_source_postgres::PostgresOptions {
+            insecure: access.insecure,
+            hosts: access.hosts.clone(),
+        },
+    )
+    .and_then(|source| source.slot(&slot.name, shapeshift_source_postgres::STEP_SLOT_TIMEOUT));
+    match read {
+        Ok(state) => doc["sync"]["slot"] = slot_state_json(&state),
+        Err(e) => eprintln!(
+            "warning: the replication slot `{}` was not read, so this report has no sync.slot: {e}",
+            slot.name
+        ),
+    }
+}
+
+/// A build without Postgres runs no sync step (its seed reads Postgres).
+#[cfg(not(feature = "postgres"))]
+fn slot_json(_doc: &mut Value, _spec: &DatasetSpec, _access: &SourceAccess) {}
+
+/// A slot as a sync step reports it (SPEC §5c): `found: false` for a server without it.
+#[cfg(feature = "postgres")]
+fn slot_state_json(s: &shapeshift_source_postgres::SlotState) -> Value {
+    let mut v = serde_json::json!({
+        "name": s.name,
+        "found": s.slot.is_some(),
+        "standby": s.standby,
+    });
+    if let Some(r) = &s.slot {
+        v["type"] = Value::from(r.kind.as_str());
+        v["active"] = Value::from(r.active);
+        v["wal_status"] = serde_json::json!(r.wal_status);
+        v["retained_bytes"] = serde_json::json!(r.retained_bytes);
+        v["unconfirmed_bytes"] = serde_json::json!(r.unconfirmed_bytes);
+        v["safe_wal_size_bytes"] = serde_json::json!(r.safe_wal_size_bytes);
+        v["confirmed_lsn"] = serde_json::json!(r.confirmed_lsn);
+    }
+    v
+}
+
+/// A table's compaction as a sync step reports it: the deletes its current snapshot carries, the
+/// position deletes its merges wrote and another engine's equality deletes, and whether a
+/// compaction is due: once they reach `compact_after`. Every merge and every reader applies both
+/// kinds until `shapeshift compact` rewrites them away. `Err` when the snapshot does not count
+/// its position deletes.
+///
+/// A summary that does not count its equality deletes, beside delete files, may hold some that
+/// the count leaves out: the step says so on stderr.
+fn compaction_of(meta: &Value, compact_after: u64) -> Result<Compaction, String> {
+    let d = current_deletes(meta).ok_or_else(|| {
+        "the table's current snapshot does not count its position deletes \
+         (`total-position-deletes`)"
+            .to_string()
+    })?;
+    let deletes = d.position.saturating_add(d.equality.unwrap_or(0));
+    let warning = match (d.equality, d.files) {
+        (None, Some(files)) if files > 0 => Some(format!(
+            "the table's summary does not count its equality deletes \
+             (`total-equality-deletes`), so the deletes a compaction is due at leave out any of \
+             its {files} delete files that are another engine's equality deletes"
+        )),
+        _ => None,
+    };
+    Ok(Compaction {
+        deletes,
+        due: deletes >= compact_after,
+        warning,
+    })
+}
+
+/// The deletes an Iceberg table's current snapshot carries, from its summary.
+#[derive(Debug, Default, PartialEq)]
+struct Deletes {
+    /// Its position deletes (`total-position-deletes`).
+    position: u64,
+    /// Its equality deletes (`total-equality-deletes`; another engine's), or `None` when the
+    /// summary does not count them.
+    equality: Option<u64>,
+    /// Its delete files of both kinds (`total-delete-files`), or `None` when not counted.
+    files: Option<u64>,
+}
+
+/// The deletes an Iceberg table's current snapshot carries ([`Deletes`]); a compaction removes
+/// both kinds. None at all for a table with no snapshot yet, and `None` for a summary that does
+/// not count its position deletes.
+fn current_deletes(meta: &Value) -> Option<Deletes> {
+    let id = match meta["current-snapshot-id"].as_i64() {
+        None | Some(-1) => return Some(Deletes::default()),
+        Some(id) => id,
+    };
+    let summary = &meta["snapshots"]
+        .as_array()?
+        .iter()
+        .find(|s| s["snapshot-id"].as_i64() == Some(id))?["summary"];
+    let n = |k: &str| {
+        let v = &summary[k];
+        v.as_str()
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| v.as_u64())
+    };
+    // Iceberg's writers keep the totals together, and shapeshift writes all three on every
+    // snapshot. A summary without the equality count is said of, with its delete files, in
+    // `compaction_of`.
+    Some(Deletes {
+        position: n("total-position-deletes")?,
+        equality: n("total-equality-deletes"),
+        files: n("total-delete-files"),
+    })
+}
+
+/// A sync step that committed nothing: its seed, and the state the table stays in.
+fn idle_sync<'s>(
+    spec: &DatasetSpec,
+    seed: Option<&'s sync::SeedStep>,
+    follow: Option<&shapeshift_core::FollowReport>,
+) -> Result<Option<(&'s sync::SeedStep, &'static str)>> {
+    let (Some(step), Some(s)) = (seed, &spec.sync) else {
+        return Ok(None);
+    };
+    sync::feed_tombstones_cover(spec, follow)?;
+    let within = s.level_within_ms().map_err(anyhow::Error::from)?;
+    Ok(Some((
+        step,
+        sync::state_of(step.after.done, follow, within, 0),
+    )))
+}
+
+/// Report a run that read nothing new and commits nothing. It also prunes a log the run read
+/// (`source.log.retain`): the table is caught up, and its passed segments age out here.
+#[allow(clippy::too_many_arguments)]
+fn report_nothing_new(
+    spec: &DatasetSpec,
+    a: &ShapeArgs,
+    input: &Path,
+    report: &PullReport,
+    follow: Option<&shapeshift_core::FollowReport>,
+    sync_step: Option<(&sync::SeedStep, &str)>,
+    run_id: Option<&str>,
+) {
+    let primary = PathBuf::from(match &spec.output.catalog {
+        Some(c) => &c.table,
+        None => &spec.output.path,
+    });
+    // Nothing new, and still a log's passed segments age out (its usual state, once caught up).
+    let pruned = report
+        .2
+        .as_ref()
+        .and_then(|_| prune_log(spec, a.insecure_catalog));
+    // The table's compaction, read whichever report the step prints, so its warning is said
+    // at every step.
+    let compaction = sync_step.and_then(|_| compaction_read(spec, a.insecure_catalog));
+    if a.summary_json || a.metrics_file.is_some() {
+        let mut doc = shape_json(
+            spec,
+            &primary,
+            [0; 5],
+            &SinkSummary::default(),
+            None,
+            None,
+            None,
+            None,
+            run_id,
+        );
+        doc["source"] = pull_json(report);
+        pruned_json(&mut doc, pruned.as_ref());
+        if let Some(f) = follow {
+            doc["sync"] = f.to_json();
+        }
+        if let Some((step, state)) = sync_step {
+            sync_json(&mut doc, step, state);
+            compaction_json(&mut doc, compaction);
+            slot_json(
+                &mut doc,
+                spec,
+                &SourceAccess {
+                    insecure: a.insecure_source,
+                    hosts: a.source_hosts.clone(),
+                },
+            );
+        }
+        report_summary(&doc);
+        if a.summary_json {
+            println!("{doc}");
+            return;
+        }
+    }
+    println!(
+        "nothing new from {}: {} is unchanged",
+        display_input(input),
+        primary.display()
+    );
+    print_pull(report);
+    print_pruned(pruned.as_ref());
+    if let Some(f) = follow {
+        println!("{}", f.line());
+    }
+    if let Some((step, state)) = sync_step {
+        println!(
+            "  sync: {state}; seed {} row(s) so far{}",
+            step.after.rows,
+            if step.after.done {
+                ", done"
+            } else {
+                ", more to read"
+            }
+        );
+    }
+}
+
+/// Where a drained source's feed stands, for the report: `None` for a source that is no feed.
+/// The run has committed by now, so a head that cannot be read is said, and only leaves the
+/// report without its lag.
+fn follow_of(
+    source: &dyn shapeshift_core::Source,
+    rejected: u64,
+) -> Option<shapeshift_core::FollowReport> {
+    match shapeshift_core::FollowReport::of(source, rejected) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("warning: the feed's head was not read, so this report has no lag: {e}");
+            None
+        }
+    }
+}
+
+/// Whether a source is pulled (an endpoint, a database, a topic, a log) rather than read from
+/// a file.
 fn is_pulled(s: &SourceSpec) -> bool {
-    s.http.is_some() || s.mysql.is_some() || s.postgres.is_some()
+    s.http.is_some()
+        || s.mysql.is_some()
+        || s.postgres.is_some()
+        || s.kafka.is_some()
+        || s.log.is_some()
+}
+
+/// Whether a pulled source reads on from a position its table records: a topic always, a
+/// database by its cursor, an endpoint by its incremental field. Each run of such a source
+/// reads only what is new since the last, so the run adds it to the table; replacing the table
+/// with it would lose every earlier run's rows, the position having moved past them.
+fn keeps_position(s: &SourceSpec) -> bool {
+    s.kafka.is_some()
+        || s.log.is_some()
+        || s.postgres.as_ref().is_some_and(|p| p.incremental())
+        || s.mysql.as_ref().is_some_and(|m| m.incremental())
+        || s.http.as_ref().is_some_and(|h| h.incremental.is_some())
 }
 
 /// What a run allows its pulled source beyond the spec: credentials over plain http or a
@@ -2973,7 +4976,13 @@ struct SourceAccess {
     insecure: bool,
     // Read by the sources, which a build without them does not have.
     #[cfg_attr(
-        not(any(feature = "http", feature = "mysql", feature = "postgres")),
+        not(any(
+            feature = "http",
+            feature = "mysql",
+            feature = "postgres",
+            feature = "kafka",
+            feature = "log"
+        )),
         allow(dead_code)
     )]
     hosts: Vec<String>,
@@ -2985,7 +4994,12 @@ fn open_pulled(
     bounds: &shapeshift_core::Bounds,
     access: &SourceAccess,
     insecure_catalog: bool,
+    replay_from: Option<i64>,
 ) -> Result<Option<Pulled>> {
+    // Only a feed is replayed (a sync step's: a topic or a log).
+    if replay_from.is_some() && spec.source.kafka.is_none() && spec.source.log.is_none() {
+        bail!("--replay-from reads a feed again: a topic (`source.kafka`) or a log (`source.log`)");
+    }
     if access.insecure {
         eprintln!(
             "warning: --insecure-source: the source's credentials may go over the network \
@@ -3001,14 +5015,943 @@ fn open_pulled(
     if let Some(p) = &spec.source.postgres {
         return open_postgres(spec, p, bounds, access, insecure_catalog).map(Some);
     }
+    if let Some(k) = &spec.source.kafka {
+        return open_kafka(spec, k, bounds, access, insecure_catalog, replay_from).map(Some);
+    }
+    if let Some(l) = &spec.source.log {
+        return open_log(spec, l, bounds, insecure_catalog, replay_from).map(Some);
+    }
     Ok(None)
 }
 
+/// Where the log at `path` ends (on this machine's disk, or in an object store), and which log it
+/// is (`log <id>`). A place with no id is no log.
+#[cfg(feature = "log")]
+pub(crate) fn log_head(path: &str) -> Result<(u64, String)> {
+    let log: std::sync::Arc<dyn shapeshift_source_log::LogStore> = match store_log(path)? {
+        Some(store) => store,
+        None => std::sync::Arc::new(shapeshift_source_log::Log::at(path)),
+    };
+    if log.id().map_err(anyhow::Error::from)?.is_none() {
+        bail!("there is no log at {path} (`source.log.path`): it holds no log id");
+    }
+    // Its id and segments read in one pinned view, as the log source reads them: on a disk, in
+    // the directory held; in a store, its id read again after the listing. Another log's
+    // segments, put at the place meanwhile, are never taken for its head.
+    let pinned = log.pin().map_err(anyhow::Error::from)?;
+    let Some(id) = pinned.id().map_err(anyhow::Error::from)? else {
+        bail!("there is no log at {path} (`source.log.path`): it holds no log id");
+    };
+    let head = shapeshift_source_log::head_of(&pinned.segments().map_err(anyhow::Error::from)?);
+    Ok((head, format!("log {id}")))
+}
+
+/// Where a rebuild over a log starts, written beside it (its directory under the table's
+/// `resync/`) by its first step before its source opens: the table's prune keeps what it reads
+/// from there until that step commits its position (`rebuild_positions`).
+pub(crate) const REBUILD_START: &str = "log-start.json";
+
+/// Whether a file beside a rebuild is its first step's start ([`REBUILD_START`]), or that
+/// start staged and not yet linked into place (a step stopped as it wrote it): its own staged
+/// copy, `log-start.json.<id>.tmp`, or an older build's, `log-start.json.tmp`.
+pub(crate) fn is_rebuild_start(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| {
+        n.strip_prefix(REBUILD_START).is_some_and(|rest| {
+            rest.is_empty()
+                || rest == ".tmp"
+                || rest
+                    .strip_prefix('.')
+                    .and_then(|r| r.strip_suffix(".tmp"))
+                    .is_some_and(|id| {
+                        !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric())
+                    })
+        })
+    })
+}
+
+/// Remove a rebuild's start ([`REBUILD_START`]) and any staged copy of it, saying (not failing)
+/// when one cannot be: what is left holds the table's prune no further back than it already is.
+pub(crate) fn remove_rebuild_start(dir: &Path) {
+    let listed = match std::fs::read_dir(dir) {
+        Ok(l) => Some(l),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!(
+                "warning: {} was not listed, so no staged start there was removed: {e}",
+                dir.display()
+            );
+            None
+        }
+    };
+    let staged = listed
+        .into_iter()
+        .flatten()
+        .filter_map(|e| match e {
+            Ok(e) => Some(e.file_name()),
+            Err(e) => {
+                eprintln!("warning: listing {}: {e}", dir.display());
+                None
+            }
+        })
+        .filter(|n| n != REBUILD_START && is_rebuild_start(n))
+        .map(|n| dir.join(n));
+    for path in std::iter::once(dir.join(REBUILD_START)).chain(staged) {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("warning: {} was not removed: {e}", path.display()),
+        }
+    }
+}
+
+/// [`remove_rebuild_start`] of a rebuild in an object store, at its URL (a put is whole, so no
+/// staged copy is ever there).
+#[cfg(feature = "object_store")]
+pub(crate) fn remove_rebuild_start_in_store(rebuild: &str) {
+    let url = format!("{}/{REBUILD_START}", rebuild.trim_end_matches('/'));
+    if let Err(e) = shapeshift_objstore::delete_file(&url) {
+        eprintln!("warning: {url} was not removed: {e}");
+    }
+}
+
+/// A rebuild's first step over a log (no position committed yet): the log's head now, at or
+/// before where its source opens, written to [`REBUILD_START`] beside it (synced) before the
+/// source opens. A later step (a position committed) removes it, its metadata saying where it is.
+/// Only where there is none: one there already (another first step's, running or stopped) is
+/// kept, never moved forward. It was written before this step's source opens, at a head read
+/// before it was written, and the head only moves on, so it holds what this step reads as well;
+/// written over, it would let go of what an earlier first step, still running, reads. One that
+/// holds nothing of this log (part-written, or another log's) is mended, moved back
+/// ([`start_mended`]). A rebuild in an object store has it written as one conditional put, whole
+/// or not at all. Only a rebuild's step (`sync --into`) calls it: a table's own steps neither
+/// write nor remove the file. A table that is no rebuild (none of its path's directories a
+/// `resync/`; in a store, not directly under one) is refused before anything is read or written,
+/// whoever calls it.
+#[cfg(feature = "log")]
+fn mark_rebuild_start(spec: &DatasetSpec, log_path: &str, insecure_catalog: bool) -> Result<()> {
+    if spec.output.catalog.is_some() {
+        return Ok(());
+    }
+    let path = spec.output.path.trim_end_matches('/');
+    let rebuild = match looks_like_url(path) {
+        true => path.rsplit('/').nth(1) == Some("resync"),
+        false => Path::new(path)
+            .ancestors()
+            .skip(1)
+            .any(|d| d.file_name().is_some_and(|n| n == "resync")),
+    };
+    if !rebuild {
+        bail!(
+            "{path} is no rebuild (a table under another's `resync/`): only a rebuild's step \
+             writes where it starts"
+        );
+    }
+    if looks_like_url(&spec.output.path) {
+        return mark_rebuild_start_in_store(spec, log_path, insecure_catalog);
+    }
+    let dir = Path::new(&spec.output.path);
+    let path = dir.join(REBUILD_START);
+    if source_position(spec, insecure_catalog, "log")?.is_some() {
+        remove_rebuild_start(dir);
+        return Ok(());
+    }
+    let (at, of) = log_head(log_path)?;
+    let body = serde_json::json!({ "at": at, "of": of }).to_string();
+    // Staged under a name of its own, then linked into place: a link is made only where no
+    // file is, and shows the file whole.
+    let tmp = dir.join(format!(
+        "{REBUILD_START}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let written = (|| -> std::io::Result<()> {
+        stage_start(&tmp, |f| {
+            f.write_all(body.as_bytes())?;
+            f.sync_all()
+        })?;
+        link_start(dir, &tmp, &path, &body, &of)?;
+        // The link on disk, where the platform lets a directory be synced (Unix only).
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    written.with_context(|| format!("writing {}", path.display()))
+}
+
+/// A first step's start staged at `tmp`, a name of its own made here, by `write` (which writes
+/// and syncs it). A copy that cannot be written whole is removed here, so a step that stops as it
+/// stages its start leaves nothing beside the rebuild; one written whole is removed by its link
+/// ([`link_start`]).
+#[cfg(feature = "log")]
+fn stage_start(
+    tmp: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)?;
+    let written = write(&mut f);
+    drop(f);
+    if written.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    written
+}
+
+/// A first step's start, staged whole at `tmp`, linked into place at `path` beside the rebuild
+/// at `dir`: a link is made only where no file is. One there already is kept or mended
+/// ([`keep_or_mend_start`]); a staged copy gone before its link stops the step; a disk without
+/// links has it created in place, only where no file is. The staged copy is removed either way.
+#[cfg(feature = "log")]
+fn link_start(dir: &Path, tmp: &Path, path: &Path, body: &str, of: &str) -> std::io::Result<()> {
+    let linked = std::fs::hard_link(tmp, path);
+    let _ = std::fs::remove_file(tmp);
+    match linked {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => keep_or_mend_start(dir, of)?,
+        // Its staged copy (or the rebuild) gone as it was linked: a step of this rebuild
+        // committed meanwhile, and the step after removed every start. This one stops
+        // before its source opens; run again, it reads on from that commit.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{} was removed before it was linked into place (a step of this \
+                     rebuild committed meanwhile, or the rebuild was deleted): run the step \
+                     again",
+                    tmp.display()
+                ),
+            ))
+        }
+        // A disk without links: created in place only where no file is. Stopped as it is
+        // written, it is left part-written, not removed (another first step may keep it
+        // already): the prune holds every record while it cannot read it, and the next first
+        // step mends it ([`keep_or_mend_start`]). A directory this step may not write to
+        // refuses the create as it refused the link.
+        Err(linking) => match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut f) => {
+                eprintln!(
+                    "note: {} was not linked into place ({linking}): written in place",
+                    path.display()
+                );
+                f.write_all(body.as_bytes())?;
+                f.sync_all()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => keep_or_mend_start(dir, of)?,
+            // Both said: the link's failure may be the one to act on (a directory this step
+            // may not write to, a full disk), not the create's.
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("linking it into place: {linking}; and creating it in place: {e}"),
+                ))
+            }
+        },
+    }
+    Ok(())
+}
+
+/// The start a first step of a rebuild over the log `of` (`log <id>`) leaves in place of `text`,
+/// the one it found there: `None` to keep it, as it holds this log from where it says; or one at
+/// the log's first record, for one that holds nothing of it. That is one part-written (a first
+/// step stopped as it wrote one in place, on a disk without links, or before it wrote any), or
+/// another log's (one made again at the same path): the prune reads neither as this log's.
+/// Replaced, it holds every record the log keeps, so it holds what the step that began the one
+/// replaced reads, and what any step that kept it reads. A start is moved back this way, never
+/// forward.
+#[cfg(feature = "log")]
+fn start_mended(text: &[u8], of: &str) -> Option<String> {
+    let holds = rebuild_start_of(text, REBUILD_START).is_ok_and(|v| v["of"].as_str() == Some(of));
+    (!holds).then(|| serde_json::json!({ "at": 0, "of": of }).to_string())
+}
+
+/// Why a first step stops whose start, there as it began to write its own, is gone as it is
+/// read: on a disk ([`keep_or_mend_start`]) as in a store.
+#[cfg(feature = "log")]
+fn start_gone(path: &str) -> String {
+    format!(
+        "{path} was removed as it was read (a step of this rebuild committed meanwhile, or the \
+         rebuild was deleted): run the step again"
+    )
+}
+
+/// [`start_mended`] of the start already beside a rebuild on a disk (`dir`): replaced, whole
+/// (staged, then renamed over it), where it holds nothing of the log `of` (one past what is
+/// read, [`START_READ_MAX`], included). Anything there that is no plain file is left as it is:
+/// the prune says so. The rename may replace a start other than the one read, as the store's put
+/// may ([`mark_rebuild_start_in_store`]): another first step's mend, the same bytes; or one
+/// linked since the one read was removed (a step of this rebuild committed), or put back where
+/// none is. Either way it only moves a start back, to the log's first record; and once a commit
+/// is there, the prune reads the rebuild's commit, not its start, and the rebuild's next step
+/// removes the start. On a disk without links, a first step may still be writing its start in
+/// place as another mends it: that write goes on into a file no longer at the path, and the
+/// mended start, at the log's first record, holds whatever the one it replaced would have.
+#[cfg(feature = "log")]
+fn keep_or_mend_start(dir: &Path, of: &str) -> std::io::Result<()> {
+    let path = dir.join(REBUILD_START);
+    let text = match std::fs::symlink_metadata(&path) {
+        // One past what is read holds nothing that is: no first step writes a start that large.
+        Ok(m) if m.is_file() => read_start_within(&path)?.unwrap_or_default(),
+        Ok(_) => return Ok(()),
+        // Removed since it was found: a step of this rebuild committed meanwhile, or the
+        // rebuild was deleted. The step stops before its source opens, as one whose staged copy
+        // is gone before its link does ([`link_start`]): gone with its rebuild, a start is not
+        // to be written again for a rebuild made anew, which would then hold none.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                start_gone(&path.display().to_string()),
+            ))
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(body) = start_mended(&text, of) else {
+        return Ok(());
+    };
+    let tmp = dir.join(format!(
+        "{REBUILD_START}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mended = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        // Over the one found, whole: a rename replaces it where a link cannot.
+        std::fs::rename(&tmp, &path)
+    })();
+    if mended.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    mended
+}
+
+/// [`mark_rebuild_start`] of a rebuild in an object store: one conditional put, whole or not at
+/// all, made only where no start is. One there is kept, or, holding nothing of this log
+/// (another log's, not a start at all, or past what is read), put over at the log's first record
+/// ([`start_mended`]). That put is whole but not conditional, so it may land over a start other
+/// than the one read: another first step's mend, the same bytes; or one written since the one
+/// read was removed (a step of this rebuild committed, and a first step begun before that
+/// commit wrote its own), or put back where none is. Either way it only moves a start back, to
+/// the log's first record; and once a commit is there, the prune reads the rebuild's commit, not
+/// its start, and the rebuild's next step removes the start. A put conditional on what was read
+/// is not portable: a `file://` rebuild takes this path, and its client refuses one
+/// (`PutMode::Update`).
+#[cfg(all(feature = "log", feature = "object_store"))]
+fn mark_rebuild_start_in_store(
+    spec: &DatasetSpec,
+    log_path: &str,
+    insecure_catalog: bool,
+) -> Result<()> {
+    let rebuild = spec.output.path.trim_end_matches('/');
+    if source_position(spec, insecure_catalog, "log")?.is_some() {
+        remove_rebuild_start_in_store(rebuild);
+        return Ok(());
+    }
+    let (at, of) = log_head(log_path)?;
+    let url = format!("{rebuild}/{REBUILD_START}");
+    let body = serde_json::json!({ "at": at, "of": of }).to_string();
+    if shapeshift_objstore::create_file(&url, body.as_bytes())? {
+        return Ok(());
+    }
+    // Read as the prune reads it (at most 64 KiB). One past that holds nothing that is read (no
+    // first step writes a start that large), and is mended. One that cannot be read stops this
+    // step before its source opens, as it stops the prune.
+    let found = match shapeshift_objstore::read_file_within(&url, START_READ_MAX)
+        .with_context(|| format!("reading {url}"))?
+    {
+        shapeshift_objstore::Within::Bytes(text) => text,
+        shapeshift_objstore::Within::Past(_) => Vec::new(),
+        // Removed since: stopped as on a disk ([`keep_or_mend_start`]).
+        shapeshift_objstore::Within::Missing => bail!(start_gone(&url)),
+    };
+    match start_mended(&found, &of) {
+        None => Ok(()),
+        // Its error names the file.
+        Some(mended) => Ok(shapeshift_objstore::put_file(&url, mended.as_bytes())?),
+    }
+}
+
+/// Built without the store client, a table at a URL is refused where it is read or written:
+/// there is no rebuild in a store to mark.
+#[cfg(all(feature = "log", not(feature = "object_store")))]
+fn mark_rebuild_start_in_store(_: &DatasetSpec, _: &str, _: bool) -> Result<()> {
+    Ok(())
+}
+
+/// A rebuild's start as its first step wrote it ([`REBUILD_START`]), if it did: a plain file of
+/// its own, never a link.
+#[cfg(feature = "log")]
+fn rebuild_start(dir: &Path) -> Result<Option<Value>> {
+    let path = dir.join(REBUILD_START);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => bail!("{} is not a plain file", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+    let text = read_start_text(&path).with_context(|| format!("reading {}", path.display()))?;
+    rebuild_start_of(&text, &path.display().to_string()).map(Some)
+}
+
+/// The most of a rebuild's start read, on a disk as in a store (`read_file`'s `max`): a start
+/// is a few dozen bytes, and one past this is refused, not read whole.
+#[cfg(feature = "log")]
+const START_READ_MAX: u64 = 1 << 16;
+
+/// A rebuild's start on a disk, read as in a store: [`START_READ_MAX`] bytes at most, `None` for
+/// a file past them (not read whole), so the first step and the prune take the same file the same
+/// way there.
+#[cfg(feature = "log")]
+fn read_start_within(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut text = Vec::new();
+    std::fs::File::open(path)?
+        .take(START_READ_MAX + 1)
+        .read_to_end(&mut text)?;
+    Ok((text.len() as u64 <= START_READ_MAX).then_some(text))
+}
+
+/// [`read_start_within`] as the prune reads it: a file past the bound is refused, and the prune
+/// holds the log back until the rebuild's next first step mends it.
+#[cfg(feature = "log")]
+fn read_start_text(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_start_within(path)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} is past the {START_READ_MAX} bytes read here: no first step writes a start \
+                 that large, and the rebuild's next one mends it",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Where the rebuild at `dir`, no commit of it seen, is held for: at its start (`start` reads
+/// it, as its first step wrote it); or, with no start there, at the position of its commit, read
+/// again. A step removes the start only once a commit names its position, so with neither seen,
+/// a commit landed (and the next step began) between the two reads.
+#[cfg(feature = "log")]
+fn start_or_commit(
+    dir: &Path,
+    start: impl FnOnce(&Path) -> Result<Option<Value>>,
+) -> Result<Option<Value>> {
+    if let Some(at) = start(dir)? {
+        return Ok(Some(at));
+    }
+    match shapeshift_iceberg::table_metadata_local(dir)? {
+        Some(m) => Ok(shapeshift_iceberg::table_source_position(&m, "log")?),
+        None => Ok(None),
+    }
+}
+
+/// A rebuild's start as written ([`REBUILD_START`], at `at`): a position, `at` and `of`.
+#[cfg(feature = "log")]
+fn rebuild_start_of(text: &[u8], at: &str) -> Result<Value> {
+    let v: Value = serde_json::from_slice(text).with_context(|| format!("reading {at}"))?;
+    if v["at"].as_u64().is_none() || v["of"].as_str().is_none() {
+        bail!("{at} says no position (`at`, `of`): {v}");
+    }
+    Ok(v)
+}
+
+/// The log `source.log.path` names in an object store (`s3://`, `gs://`, `az://`, `file://`),
+/// or `None` for a directory on this machine.
+#[cfg(feature = "log")]
+fn store_log(path: &str) -> Result<Option<std::sync::Arc<dyn shapeshift_source_log::LogStore>>> {
+    #[cfg(feature = "object_store")]
+    if shapeshift_objstore::is_object_url(path) {
+        let log = shapeshift_objstore::log::StoreLog::open(path)?;
+        return Ok(Some(std::sync::Arc::new(log)));
+    }
+    if looks_like_url(path) {
+        bail!("a log in an object store ({path}) needs a build with `--features object_store`");
+    }
+    Ok(None)
+}
+
+/// Open the log at the sequence number the table records.
+#[cfg(feature = "log")]
+fn open_log(
+    spec: &DatasetSpec,
+    log: &shapeshift_core::LogSourceSpec,
+    bounds: &shapeshift_core::Bounds,
+    insecure_catalog: bool,
+    replay_from: Option<i64>,
+) -> Result<Pulled> {
+    let source = match store_log(&log.path)? {
+        Some(store) => {
+            log.validate().map_err(anyhow::Error::from)?;
+            shapeshift_source_log::LogSource::on(store).map(|s| s.from_head(log.from_head))
+        }
+        None => shapeshift_source_log::LogSource::new(log),
+    }
+    .map_err(anyhow::Error::from)?;
+    open_replayed(
+        spec,
+        Box::new(source),
+        bounds,
+        insecure_catalog,
+        replay_from,
+    )
+}
+
+#[cfg(not(feature = "log"))]
+fn open_log(
+    _spec: &DatasetSpec,
+    log: &shapeshift_core::LogSourceSpec,
+    _bounds: &shapeshift_core::Bounds,
+    _insecure_catalog: bool,
+    _replay_from: Option<i64>,
+) -> Result<Pulled> {
+    bail!(
+        "reading a log ({}) needs a build with `--features log`",
+        log.path
+    )
+}
+
+/// What a log's prune did after a run: the segments and bytes it deleted, and the rebuild beside
+/// the table it held back for (its directory, and the record it reads next), if one did.
+#[derive(Debug, Default)]
+struct Pruned {
+    segments: u64,
+    bytes: u64,
+    held: Option<Held>,
+}
+
+/// Why a log's prune kept records the table has passed.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "log"), allow(dead_code))]
+enum Held {
+    /// The rebuild there reads next from this record.
+    By(RebuildAt, u64),
+    /// A rebuild beside the table could not be read: nothing was pruned.
+    Unknown(String),
+}
+
+/// Where a rebuild is: a directory on a disk, or a URL in an object store (a `PathBuf` would
+/// fold its `//` once joined or split).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(all(feature = "log", feature = "object_store")), allow(dead_code))]
+enum RebuildAt {
+    Dir(PathBuf),
+    Url(String),
+}
+
+impl std::fmt::Display for RebuildAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RebuildAt::Dir(dir) => write!(f, "{}", dir.display()),
+            RebuildAt::Url(url) => f.write_str(url),
+        }
+    }
+}
+
+/// What a log's prune deleted, in the summary (`source.pruned`), and the rebuild it held back
+/// for (`source.pruned.held`: `rebuild`, its directory, and `at`, the record it reads next; or
+/// `error`, why a rebuild could not be read, when nothing was pruned).
+fn pruned_json(doc: &mut Value, pruned: Option<&Pruned>) {
+    if let Some(p) = pruned {
+        doc["source"]["pruned"] = serde_json::json!({ "segments": p.segments, "bytes": p.bytes });
+        match &p.held {
+            Some(Held::By(dir, at)) => {
+                doc["source"]["pruned"]["held"] =
+                    serde_json::json!({ "rebuild": dir.to_string(), "at": at });
+            }
+            Some(Held::Unknown(why)) => {
+                doc["source"]["pruned"]["held"] = serde_json::json!({ "error": why });
+            }
+            None => {}
+        }
+    }
+}
+
+/// What a log's prune deleted, in the text summary (when it deleted any).
+fn print_pruned(pruned: Option<&Pruned>) {
+    if let Some(p) = pruned.filter(|p| p.segments > 0) {
+        println!(
+            "  log: pruned {} segment(s), {} the table has passed",
+            p.segments,
+            shapeshift_core::human_bytes(p.bytes)
+        );
+    }
+}
+
+/// Prune the log a run read (`source.log.retain`): the segments the table's committed position
+/// has passed and that are older than `retain`. The position is read from the table as it is
+/// committed, not taken from this run (a run whose commit was an earlier attempt's committed
+/// nothing of its own), and only when it is a position in the log now at the path (one made
+/// again there meanwhile numbers other records). What was deleted, counted even when a later
+/// deletion failed, or `None` (no log, no `retain`, no position of this log). A prune that
+/// fails is said, and the run, committed already, still succeeds: the next one prunes.
+#[cfg(feature = "log")]
+fn prune_log(spec: &DatasetSpec, insecure_catalog: bool) -> Option<Pruned> {
+    let log = spec.source.log.as_ref()?;
+    let retain = match log.retain_ms() {
+        Ok(r) => r?,
+        Err(e) => {
+            eprintln!("warning: the log was not pruned: `source.log.retain`: {e}");
+            return None;
+        }
+    };
+    let warn = |why: String| {
+        eprintln!("warning: the log was not pruned: {why}");
+        None
+    };
+    // A table that records no position in the log prunes nothing: said before the rebuilds
+    // beside it are looked at, so one that cannot be read says nothing then. Its value is not
+    // kept: the position is read again after the rebuilds are (below), which an adoption between
+    // the two reads needs.
+    match source_position(spec, insecure_catalog, "log") {
+        Ok(Some(_)) => {}
+        Ok(None) => return None,
+        Err(e) => return warn(format!("the table's position could not be read: {e:#}")),
+    }
+    let store: std::sync::Arc<dyn shapeshift_source_log::LogStore> = match store_log(&log.path) {
+        Ok(Some(store)) => store,
+        Ok(None) => std::sync::Arc::new(shapeshift_source_log::Log::at(&log.path)),
+        Err(e) => return warn(format!("{e:#}")),
+    };
+    // The log's head, and the time a segment's age is told at, both taken before the rebuilds
+    // are read. A rebuild begun after that read is not among them, and the table's position,
+    // read after, may be past what it reads next. But its source opened after the read, at the
+    // log's head then or further, so all it reads is past this head: the prune deletes nothing
+    // past it, whatever the segments' times say. Those are the times the store reports, not when
+    // a segment was sealed: to the second on S3, where one sealed after this time can read as
+    // before it, and by a clock that may be behind this one. A segment whose time reads at this
+    // time or after is young, `retain` 0 too; the head, not the times, keeps what a rebuild
+    // reads.
+    let head = match store.pin().and_then(|p| {
+        let id = p.id()?;
+        Ok((id, shapeshift_source_log::head_of(&p.segments()?)))
+    }) {
+        Ok(h) => h,
+        Err(e) => return warn(format!("its head could not be read: {e}")),
+    };
+    let aged_at = shapeshift_source_log::now_ms();
+    // What a rebuild beside the table (under its `resync/`) has yet to read is kept: adopted,
+    // its position becomes the table's (SPEC §5c). Read before the table's own position, so an
+    // adoption that lands between the two reads leaves this prune below the rebuild's position
+    // either way: the rebuild's still read here, or the table's read at it.
+    let rebuilds = match rebuild_positions(spec, insecure_catalog) {
+        Ok(r) => r,
+        // What it would hold back for cannot be told: nothing is pruned, and the report says
+        // why (`source.pruned.held.error`), as the log keeps every record until it can be.
+        Err(e) => {
+            let why = format!("a rebuild beside the table could not be read: {e:#}");
+            eprintln!("warning: the log was not pruned: {why}");
+            return Some(Pruned {
+                held: Some(Held::Unknown(why)),
+                ..Pruned::default()
+            });
+        }
+    };
+    pause_point("prune-rebuilds-read");
+    let recorded = match source_position(spec, insecure_catalog, "log") {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(e) => return warn(format!("the table's position could not be read: {e:#}")),
+    };
+    let Some(at) = recorded["at"].as_u64() else {
+        return warn(format!(
+            "the table's log position has no record number: {recorded}"
+        ));
+    };
+    let of = recorded["of"].as_str().unwrap_or_default();
+    let id = match store.id() {
+        Ok(Some(id)) if of == format!("log {id}") => id,
+        Ok(_) => {
+            return warn(format!(
+                "the table's position is in `{of}`, and the log at {} is another",
+                log.path
+            ))
+        }
+        Err(e) => return warn(e.to_string()),
+    };
+    // The head was read in another log (one there before this one was made again at the path):
+    // it bounds nothing here. The next step prunes.
+    if head.0.as_ref() != Some(&id) {
+        return warn(format!(
+            "the log at {} was made again while it was read: the next step prunes it",
+            log.path
+        ));
+    }
+    let (upto, held) = prune_upto(at, &format!("log {id}"), &rebuilds);
+    let upto = upto.min(head.1);
+    if let Some((r, dir)) = held {
+        eprintln!(
+            "note: the log is pruned only up to record {r}, which the rebuild at {} reads next: \
+             delete a rebuild that will not be adopted",
+            dir
+        );
+    }
+    let held = held.map(|(r, dir)| Held::By(dir.clone(), r));
+    pause_point("prune-bounded");
+    // What was deleted is reported even when a later deletion failed. The log's id is checked
+    // again before each deletion.
+    let (p, failed) = shapeshift_source_log::prune(store.as_ref(), &id, upto, retain, aged_at);
+    if let Err(e) = failed {
+        match p.segments {
+            0 => eprintln!("warning: the log was not pruned: {e}"),
+            n => eprintln!("warning: the log was pruned only in part ({n} segment(s)): {e}"),
+        }
+    }
+    Some(Pruned {
+        segments: p.segments,
+        bytes: p.bytes,
+        held,
+    })
+}
+
+#[cfg(not(feature = "log"))]
+fn prune_log(_spec: &DatasetSpec, _insecure_catalog: bool) -> Option<Pruned> {
+    None
+}
+
+/// How far a log's prune may go: below the table's position `at`, read after the rebuilds'
+/// positions (`rebuilds`, of the log `of`), and below the lowest of those behind it, with the
+/// rebuild that holds it there. An adoption makes its rebuild's position the table's: landing
+/// before both reads, the table's is the rebuild's already; between them, the rebuild's was read;
+/// after both, the rebuild's bounds it. So the prune never passes the position adopted.
+#[cfg(feature = "log")]
+fn prune_upto<'a>(
+    at: u64,
+    of: &str,
+    rebuilds: &'a [(RebuildAt, Value)],
+) -> (u64, Option<(u64, &'a RebuildAt)>) {
+    let held = rebuilds
+        .iter()
+        .filter(|(_, p)| p["of"].as_str() == Some(of))
+        .filter_map(|(dir, p)| p["at"].as_u64().map(|r| (r, dir)))
+        .min_by_key(|(r, _)| *r)
+        .filter(|(r, _)| *r < at);
+    (held.map_or(at, |(r, _)| r), held)
+}
+
+/// The log positions the rebuilds beside a table record (each directory under its `resync/`, at
+/// any depth, with a table in it: `sync --into` takes any directory under it), and their
+/// directories. For a table in an object store, or in a catalog (under the location it gives
+/// the table), see [`rebuild_positions_in_store`]. A
+/// rebuild whose first step has not committed is held for at where it starts, as that step wrote
+/// it before its source opened ([`REBUILD_START`]); an adopted one holds nothing, its clean-up
+/// finished or not. A link is not followed
+/// (a rebuild is never one). A rebuild is looked into too, past its own `data/` and `metadata/`:
+/// one put inside another by hand (`--into` refuses to make one there) is kept for as well.
+#[cfg(feature = "log")]
+fn rebuild_positions(
+    spec: &DatasetSpec,
+    insecure_catalog: bool,
+) -> Result<Vec<(RebuildAt, Value)>> {
+    if let Some(cat) = &spec.output.catalog {
+        #[cfg(feature = "object_store")]
+        {
+            let conn = CatalogTarget {
+                spec: cat,
+                insecure: insecure_catalog,
+            }
+            .connection()?;
+            let read =
+                shapeshift_objstore::rebuilds_in_catalog(&conn, &cat.table, REBUILD_START, 10_000)?;
+            return rebuild_positions_read(read);
+        }
+        // A build without the stores reaches no catalog, nor a rebuild of a table in one.
+        #[cfg(not(feature = "object_store"))]
+        {
+            let _ = (cat, insecure_catalog);
+            return Ok(Vec::new());
+        }
+    }
+    if looks_like_url(&spec.output.path) {
+        #[cfg(feature = "object_store")]
+        return rebuild_positions_in_store(spec.output.path.trim_end_matches('/'));
+        // A build without the stores never wrote to the table, nor to a rebuild of it.
+        #[cfg(not(feature = "object_store"))]
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    // Each directory to list, and whether it is a rebuild (whose `data/` and `metadata/` are its
+    // own table's, and hold none).
+    let mut pending = vec![(Path::new(&spec.output.path).join("resync"), false)];
+    // A bound on what one prune walks: past it, the prune stops and says so, as for a rebuild
+    // that cannot be read. Counted as each directory is found, before anything is read of it, so
+    // one directory with very many under it stops the walk as soon as the bound is passed.
+    let mut walked = 0usize;
+    while let Some((dir, rebuild)) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => bail!("listing {}: {e}", dir.display()),
+        };
+        for e in entries {
+            let e = e.map_err(|e| anyhow!("listing {}: {e}", dir.display()))?;
+            let kind = e
+                .file_type()
+                .map_err(|x| anyhow!("reading {}: {x}", e.path().display()))?;
+            if !kind.is_dir()
+                || rebuild && matches!(e.file_name().to_str(), Some("data" | "metadata"))
+            {
+                continue;
+            }
+            walked += 1;
+            if walked > 10_000 {
+                bail!(
+                    "{} holds more than 10,000 directories: move what is not a rebuild out of it",
+                    Path::new(&spec.output.path).join("resync").display()
+                );
+            }
+            let sub = e.path();
+            let has_metadata = sub.join("metadata").is_dir();
+            if has_metadata {
+                // Adopted already: its position is (or was) the table's, and it holds nothing.
+                // Its clean-up may have stopped short, leaving metadata that no longer reads; a
+                // run of `sync adopt` again finishes it.
+                if shapeshift_iceberg::adoption_landed(&spec.output.path, &sub)
+                    .with_context(|| format!("the rebuild at {}", sub.display()))?
+                {
+                    pending.push((sub, true));
+                    continue;
+                }
+            } else if std::fs::symlink_metadata(sub.join(shapeshift_iceberg::ADOPTED_RECORD))
+                .is_ok()
+            {
+                // Adopted, its clean-up finished (its metadata gone, its record left): a start
+                // its first step wrote that `sync adopt` did not get to remove holds nothing.
+                pending.push((sub, true));
+                continue;
+            }
+            // Named in what fails, so that the warning (and `held.error`) says which to look at.
+            let table = if has_metadata {
+                shapeshift_iceberg::table_metadata_local(&sub)
+                    .map_err(anyhow::Error::from)
+                    .with_context(|| format!("the rebuild at {}", sub.display()))?
+            } else {
+                None
+            };
+            let position = match &table {
+                Some(m) => {
+                    shapeshift_iceberg::table_source_position(m, "log").map_err(anyhow::Error::from)
+                }
+                // No commit yet (no metadata, or the first one under way): where its first step
+                // starts, as it wrote before its source opened; or its commit, read again.
+                None => start_or_commit(&sub, rebuild_start),
+            }
+            .with_context(|| format!("the rebuild at {}", sub.display()))?;
+            let rebuild = has_metadata || position.is_some();
+            if let Some(p) = position {
+                out.push((RebuildAt::Dir(sub.clone()), p));
+            }
+            pending.push((sub, rebuild));
+        }
+    }
+    Ok(out)
+}
+
+/// [`rebuild_positions`] of a table in an object store (`table`, its URL): each rebuild under
+/// its `resync/`, one name deep (the only place `sync --into` makes one in a store, and the only
+/// one `sync adopt` takes), all read through one client
+/// ([`shapeshift_objstore::rebuilds_in_store`]). As on a disk: an adopted one holds nothing, its
+/// clean-up finished or not, and one whose first step has not committed (made with no snapshot,
+/// as a catalog's table's rebuild is, or not made yet) is held for at where it starts.
+#[cfg(all(feature = "log", feature = "object_store"))]
+fn rebuild_positions_in_store(table: &str) -> Result<Vec<(RebuildAt, Value)>> {
+    rebuild_positions_read(shapeshift_objstore::rebuilds_in_store(
+        table,
+        REBUILD_START,
+        10_000,
+    )?)
+}
+
+/// The positions of the rebuilds read in a store ([`rebuild_positions_in_store`]), or under a
+/// catalog's table's location.
+#[cfg(all(feature = "log", feature = "object_store"))]
+fn rebuild_positions_read(
+    read: Vec<(String, shapeshift_objstore::RebuildInStore)>,
+) -> Result<Vec<(RebuildAt, Value)>> {
+    use shapeshift_objstore::RebuildInStore;
+    let mut out = Vec::new();
+    for (rebuild, read) in read {
+        let position = match read {
+            RebuildInStore::Adopted | RebuildInStore::NotCommitted(None) => None,
+            RebuildInStore::Table(m) => shapeshift_iceberg::table_source_position(&m, "log")
+                .with_context(|| format!("the rebuild at {rebuild}"))?,
+            // No commit yet: where its first step starts, as it wrote before its source opened.
+            RebuildInStore::NotCommitted(Some(text)) => Some(rebuild_start_of(
+                &text,
+                &format!("{rebuild}/{REBUILD_START}"),
+            )?),
+        };
+        if let Some(p) = position {
+            out.push((RebuildAt::Url(rebuild), p));
+        }
+    }
+    Ok(out)
+}
+
+/// Open the topic at the offsets the table records.
+#[cfg(feature = "kafka")]
+fn open_kafka(
+    spec: &DatasetSpec,
+    kafka: &shapeshift_core::KafkaSourceSpec,
+    bounds: &shapeshift_core::Bounds,
+    access: &SourceAccess,
+    insecure_catalog: bool,
+    replay_from: Option<i64>,
+) -> Result<Pulled> {
+    // Every broker the run connects to must be a host it may reach: the bootstrap list, and
+    // each broker and coordinator the cluster names for itself.
+    let source = shapeshift_source_kafka::KafkaSource::with_options(
+        kafka,
+        shapeshift_source_kafka::KafkaOptions {
+            hosts: access.hosts.clone(),
+            insecure: access.insecure,
+            ordered_by_offset: spec.orders_by_kafka_offset(),
+        },
+    )
+    .map_err(anyhow::Error::from)?;
+    open_replayed(
+        spec,
+        Box::new(source),
+        bounds,
+        insecure_catalog,
+        replay_from,
+    )
+}
+
+#[cfg(not(feature = "kafka"))]
+fn open_kafka(
+    _spec: &DatasetSpec,
+    kafka: &shapeshift_core::KafkaSourceSpec,
+    _bounds: &shapeshift_core::Bounds,
+    _access: &SourceAccess,
+    _insecure_catalog: bool,
+    _replay_from: Option<i64>,
+) -> Result<Pulled> {
+    bail!(
+        "draining a Kafka topic ({}) needs a build with `--features kafka` (kept out of the \
+         default binary so it links no Kafka client)",
+        kafka.topic
+    )
+}
+
 /// Read the table's position for `source`, and open it from there.
-#[cfg(any(feature = "http", feature = "mysql", feature = "postgres"))]
+#[cfg(any(
+    feature = "http",
+    feature = "mysql",
+    feature = "postgres",
+    feature = "kafka",
+    feature = "log"
+))]
 fn open_from_position(
     spec: &DatasetSpec,
-    mut source: Box<dyn shapeshift_core::Source>,
+    source: Box<dyn shapeshift_core::Source>,
     incremental: bool,
     bounds: &shapeshift_core::Bounds,
     insecure_catalog: bool,
@@ -3020,17 +5963,175 @@ fn open_from_position(
     // A position is a position in one source: another one's would skip or repeat rows.
     let start =
         shapeshift_core::resume_from(recorded, source.as_ref()).map_err(anyhow::Error::from)?;
-    let records = source
-        .open(start.clone(), bounds.clone())
-        .map_err(anyhow::Error::from)?;
-    let records: RecordSource = Box::new(
-        records.map(|r| r.map_err(|e| JsonError::Io(std::io::Error::other(e.to_string())))),
+    open_at(
+        spec,
+        source,
+        incremental,
+        bounds,
+        insecure_catalog,
+        start.clone(),
+        start,
+        None,
+    )
+}
+
+/// A feed opened at the table's position, or, with `replay_from`, at the position that
+/// snapshot of the table recorded: of the same source, on the table's history, and at or
+/// before where the table is ([`sync::replay_not_past`]).
+#[cfg(any(feature = "kafka", feature = "log"))]
+fn open_replayed(
+    spec: &DatasetSpec,
+    source: Box<dyn shapeshift_core::Source>,
+    bounds: &shapeshift_core::Bounds,
+    insecure_catalog: bool,
+    replay_from: Option<i64>,
+) -> Result<Pulled> {
+    let Some(snapshot) = replay_from else {
+        return open_from_position(spec, source, true, bounds, insecure_catalog);
+    };
+    let kind = source.kind();
+    let table_at = shapeshift_core::resume_from(
+        source_position(spec, insecure_catalog, kind)?,
+        source.as_ref(),
+    )
+    .map_err(anyhow::Error::from)?;
+    let Some(meta) = table_metadata(spec, insecure_catalog)? else {
+        bail!(
+            "--replay-from {snapshot}: there is no table at {}",
+            spec.output.path
+        );
+    };
+    let then = shapeshift_iceberg::snapshot_source_position(&meta, snapshot, kind)
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("--replay-from {snapshot}"))?;
+    let then = shapeshift_core::resume_from(then, source.as_ref())
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("--replay-from {snapshot}"))?;
+    sync::replay_not_past(snapshot, then.as_ref(), table_at.as_ref())?;
+    eprintln!(
+        "note: the feed is read again from snapshot {snapshot}'s position ({}): changes the \
+         table has applied pass as stale",
+        then.as_ref().map_or(Value::Null, |p| p.to_json())
     );
+    open_at(
+        spec,
+        source,
+        true,
+        bounds,
+        insecure_catalog,
+        then,
+        table_at,
+        Some(snapshot),
+    )
+}
+
+/// `source` opened at `start`, the table standing at `table_at` (the same, but for a replay
+/// from snapshot `replay`).
+#[allow(clippy::too_many_arguments)]
+#[cfg(any(
+    feature = "http",
+    feature = "mysql",
+    feature = "postgres",
+    feature = "kafka",
+    feature = "log"
+))]
+fn open_at(
+    spec: &DatasetSpec,
+    mut source: Box<dyn shapeshift_core::Source>,
+    incremental: bool,
+    bounds: &shapeshift_core::Bounds,
+    insecure_catalog: bool,
+    start: Option<shapeshift_core::Position>,
+    table_at: Option<shapeshift_core::Position>,
+    replay: Option<i64>,
+) -> Result<Pulled> {
+    let records = match source.open(start.clone(), bounds.clone()) {
+        Ok(r) => r,
+        Err(e) if incremental => {
+            let e = anyhow::Error::from(e);
+            let lost = matches!(
+                e.downcast_ref::<ShapeError>(),
+                Some(ShapeError::PositionLost(_))
+            );
+            let e = lost_or_moved(e, spec, insecure_catalog, source.kind(), table_at.as_ref());
+            return Err(match replay {
+                // A replay's start that is gone is no hole in the table: a later one may hold.
+                Some(n) if lost => e.context(format!(
+                    "--replay-from {n}: the feed no longer holds what snapshot {n}'s position \
+                     reads next. Replay from a later snapshot"
+                )),
+                _ => e,
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // The engine's error rides inside the reader's: [`read_failed`] takes it out again, so a
+    // run that ends on it reports its kind.
+    let records: RecordSource =
+        Box::new(records.map(|r| r.map_err(|e| JsonError::Io(std::io::Error::other(e)))));
     Ok(Pulled {
         source,
         records: Some(records),
         start,
+        table_at,
+        resumed: incremental,
     })
+}
+
+/// A feed's lost position (records gone between the run's start and the feed's end), or another
+/// writer's commit: a run of the same table (a lease taken twice, say) that committed and pruned
+/// behind where this run started makes the records this run reads look gone. The table's
+/// position is read again: moved since this run read it, it is a conflict, run again as the
+/// commit's guard would say; still where it was, the records are lost. Any other error is
+/// itself.
+fn lost_or_moved(
+    e: anyhow::Error,
+    spec: &DatasetSpec,
+    insecure_catalog: bool,
+    kind: &str,
+    start: Option<&shapeshift_core::Position>,
+) -> anyhow::Error {
+    if !matches!(
+        e.downcast_ref::<ShapeError>(),
+        Some(ShapeError::PositionLost(_))
+    ) {
+        return e;
+    }
+    let moved =
+        source_position(spec, insecure_catalog, kind).and_then(|now| position_moved(start, now));
+    lost_or_conflict(e, kind, moved)
+}
+
+/// [`lost_or_moved`]'s choice, given whether the table's position moved (`Ok(Some(..))`). One
+/// that cannot be read leaves the loss as it is.
+fn lost_or_conflict(e: anyhow::Error, kind: &str, moved: Result<Option<String>>) -> anyhow::Error {
+    match moved {
+        Ok(Some(moved)) => anyhow::Error::from(ShapeError::Conflict(format!(
+            "the table's {kind} position moved while this run read the source ({moved}), so \
+             the records it would read next are another run's to have pruned: nothing was \
+             written. Run it again: if it fails again as a lost position, the records are gone \
+             ({e:#})"
+        ))),
+        _ => e,
+    }
+}
+
+/// Whether the table's recorded position (`now`) is no longer the one a run resumed from: what
+/// it moved from and to, if so. Both are compared as read (`Position::from_json`, which takes
+/// the offsets and not `of`): a position of another source is `resume_from`'s refusal, at the
+/// start of the next run, not a move.
+fn position_moved(
+    from: Option<&shapeshift_core::Position>,
+    now: Option<Value>,
+) -> Result<Option<String>> {
+    let now = now
+        .map(|v| shapeshift_core::Position::from_json(&v))
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+    let shown = |p: Option<&shapeshift_core::Position>| {
+        p.map_or_else(|| "none".to_string(), |p| p.to_json().to_string())
+    };
+    Ok((from != now.as_ref()).then(|| format!("from {} to {}", shown(from), shown(now.as_ref()))))
 }
 
 /// Open the database at the table's position.
@@ -3161,7 +6262,13 @@ fn open_endpoint(
 
 /// The position the table records for a `kind` source, wherever the table is.
 #[cfg_attr(
-    not(any(feature = "http", feature = "mysql", feature = "postgres")),
+    not(any(
+        feature = "http",
+        feature = "mysql",
+        feature = "postgres",
+        feature = "kafka",
+        feature = "log"
+    )),
     allow(dead_code)
 )]
 fn source_position(
@@ -3189,7 +6296,13 @@ fn objstore_source_position(url: &str, kind: &str) -> Result<Option<Value>> {
 
 #[cfg(not(feature = "object_store"))]
 #[cfg_attr(
-    not(any(feature = "http", feature = "mysql", feature = "postgres")),
+    not(any(
+        feature = "http",
+        feature = "mysql",
+        feature = "postgres",
+        feature = "kafka",
+        feature = "log"
+    )),
     allow(dead_code)
 )]
 fn objstore_source_position(url: &str, _kind: &str) -> Result<Option<Value>> {
@@ -3211,13 +6324,66 @@ fn objstore_source_position_in_catalog(
 
 #[cfg(not(feature = "object_store"))]
 #[cfg_attr(
-    not(any(feature = "http", feature = "mysql", feature = "postgres")),
+    not(any(
+        feature = "http",
+        feature = "mysql",
+        feature = "postgres",
+        feature = "kafka",
+        feature = "log"
+    )),
     allow(dead_code)
 )]
 fn objstore_source_position_in_catalog(
     catalog: CatalogTarget<'_>,
     _kind: &str,
 ) -> Result<Option<Value>> {
+    bail!(
+        "a REST catalog ({}) needs a build with `--features object_store`",
+        catalog.spec.uri
+    )
+}
+
+/// The current metadata of the spec's Iceberg output, wherever it is; `None` when there is
+/// no table yet.
+#[cfg_attr(not(feature = "kafka"), allow(dead_code))]
+fn table_metadata(spec: &DatasetSpec, insecure_catalog: bool) -> Result<Option<Value>> {
+    if let Some(cat) = &spec.output.catalog {
+        let target = CatalogTarget {
+            spec: cat,
+            insecure: insecure_catalog,
+        };
+        return objstore_table_metadata_in_catalog(target);
+    }
+    if looks_like_url(&spec.output.path) {
+        return objstore_table_metadata(&spec.output.path);
+    }
+    shapeshift_iceberg::table_metadata_local(&spec.output.path).map_err(anyhow::Error::from)
+}
+
+#[cfg(feature = "object_store")]
+fn objstore_table_metadata(url: &str) -> Result<Option<Value>> {
+    shapeshift_objstore::table_metadata(url).map_err(anyhow::Error::from)
+}
+
+#[cfg(not(feature = "object_store"))]
+#[cfg_attr(not(feature = "kafka"), allow(dead_code))]
+fn objstore_table_metadata(url: &str) -> Result<Option<Value>> {
+    bail!(
+        "object-store Iceberg output ({url}) needs a build with `--features object_store` \
+         (kept out of the default musl-static binary so it never links the cloud SDKs)"
+    )
+}
+
+#[cfg(feature = "object_store")]
+fn objstore_table_metadata_in_catalog(catalog: CatalogTarget<'_>) -> Result<Option<Value>> {
+    let conn = catalog.connection()?;
+    shapeshift_objstore::table_metadata_in_catalog(&conn, &catalog.spec.table)
+        .map_err(anyhow::Error::from)
+}
+
+#[cfg(not(feature = "object_store"))]
+#[cfg_attr(not(feature = "kafka"), allow(dead_code))]
+fn objstore_table_metadata_in_catalog(catalog: CatalogTarget<'_>) -> Result<Option<Value>> {
     bail!(
         "a REST catalog ({}) needs a build with `--features object_store`",
         catalog.spec.uri
@@ -3328,6 +6494,56 @@ fn objstore_compact_iceberg(
         "compacting an object-store table ({url}) needs a build with `--features object_store` \
          (kept out of the default musl-static binary so it never links the cloud SDKs)"
     )
+}
+
+/// Add files to an Iceberg table living in an object store. Feature-gated like the sinks.
+#[cfg(feature = "object_store")]
+fn objstore_add_files_iceberg(
+    url: &str,
+    files: &[String],
+    options: &shapeshift_iceberg::AddFilesOptions,
+) -> Result<shapeshift_iceberg::AddFilesSummary> {
+    shapeshift_objstore::add_files_iceberg(url, files, options).map_err(anyhow::Error::from)
+}
+
+#[cfg(not(feature = "object_store"))]
+fn objstore_add_files_iceberg(
+    url: &str,
+    _files: &[String],
+    _options: &shapeshift_iceberg::AddFilesOptions,
+) -> Result<shapeshift_iceberg::AddFilesSummary> {
+    bail!(
+        "adding files to an object-store table ({url}) needs a build with `--features \
+         object_store` (kept out of the default musl-static binary so it never links the cloud \
+         SDKs)"
+    )
+}
+
+/// Add files through a REST catalog (`add-files --catalog`). Feature-gated like the sinks.
+#[cfg(feature = "object_store")]
+fn objstore_add_files_in_catalog(
+    uri: &str,
+    warehouse: Option<&str>,
+    insecure: bool,
+    table: &str,
+    files: &[String],
+    options: &shapeshift_iceberg::AddFilesOptions,
+) -> Result<shapeshift_iceberg::AddFilesSummary> {
+    let conn = catalog_connection(uri, warehouse, insecure)?;
+    shapeshift_objstore::add_files_in_catalog(&conn, table, files, options)
+        .map_err(anyhow::Error::from)
+}
+
+#[cfg(not(feature = "object_store"))]
+fn objstore_add_files_in_catalog(
+    _uri: &str,
+    _warehouse: Option<&str>,
+    _insecure: bool,
+    _table: &str,
+    _files: &[String],
+    _options: &shapeshift_iceberg::AddFilesOptions,
+) -> Result<shapeshift_iceberg::AddFilesSummary> {
+    bail!("adding files through a REST catalog needs a build with `--features object_store`")
 }
 
 /// Compact a table through a REST catalog (`compact --catalog`). Feature-gated like the
@@ -3469,6 +6685,13 @@ fn cmd_inspect(a: InspectArgs) -> Result<()> {
     } else if a.path.is_dir() {
         let info = shapeshift_iceberg::inspect(&a.path).map_err(anyhow::Error::from)?;
         print_iceberg_info(&a.path.display().to_string(), &info);
+    } else if !a.path.exists() {
+        // Said with the path: the reader's own error would be a bare "No such file".
+        bail!(
+            "{}: no such file or directory (inspect takes an Iceberg table's directory, a \
+             Parquet file or a table's URL)",
+            a.path.display()
+        );
     } else {
         let info = shapeshift_parquet::inspect(&a.path).map_err(anyhow::Error::from)?;
         println!("parquet file: {}", a.path.display());
@@ -3480,6 +6703,28 @@ fn cmd_inspect(a: InspectArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// TABLE named a directory that holds no Iceberg table. A name shaped like a catalog's
+/// `<namespace>.<name>` that is no directory here is most likely a catalog table given
+/// without --catalog: a command that takes the catalog flags says so.
+fn no_local_table(table: &str, takes_catalog: bool) -> anyhow::Error {
+    let dir = Path::new(table);
+    let catalog_shaped = !dir.exists()
+        && !table.contains(['/', '\\'])
+        && table.split('.').filter(|p| !p.is_empty()).count() >= 2;
+    if takes_catalog && catalog_shaped {
+        anyhow!(
+            "no Iceberg table at {table}: no such directory here. A catalog table's \
+             <namespace>.<name> needs --catalog <uri> (and --warehouse, if the catalog has more \
+             than one)"
+        )
+    } else {
+        anyhow!(
+            "no Iceberg table at {} (no metadata/version-hint.text)",
+            dir.display()
+        )
+    }
 }
 
 fn cmd_compact(a: CompactArgs) -> Result<()> {
@@ -3501,10 +6746,7 @@ fn cmd_compact(a: CompactArgs) -> Result<()> {
     } else {
         let dir = PathBuf::from(&a.table);
         if !dir.join("metadata/version-hint.text").exists() {
-            bail!(
-                "no Iceberg table at {} (no metadata/version-hint.text)",
-                dir.display()
-            );
+            return Err(no_local_table(&a.table, true));
         }
         shapeshift_iceberg::compact_table(&dir, &options).map_err(anyhow::Error::from)?
     };
@@ -3516,6 +6758,132 @@ fn cmd_compact(a: CompactArgs) -> Result<()> {
         print_compact(&a.table, &s);
     }
     Ok(())
+}
+
+fn cmd_add_files(a: AddFilesArgs) -> Result<()> {
+    let mut files = a.files.clone();
+    if let Some(list) = &a.from_list {
+        let text = if list == "-" {
+            let mut t = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut t)
+                .context("reading the list of files from stdin")?;
+            t
+        } else {
+            std::fs::read_to_string(list).with_context(|| format!("reading {list}"))?
+        };
+        // Each line as written (a path may begin or end with a space), less a Windows line end.
+        files.extend(
+            text.lines()
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                .map(str::to_string),
+        );
+    }
+    if files.is_empty() {
+        bail!("add-files was given no file to add: name them, or list them with --from-list");
+    }
+    let options = shapeshift_iceberg::AddFilesOptions {
+        dry_run: a.dry_run,
+        run_id: a.run_id.clone(),
+    };
+    let s = if let Some(uri) = &a.catalog {
+        objstore_add_files_in_catalog(
+            uri,
+            a.warehouse.as_deref(),
+            a.insecure_catalog,
+            &a.table,
+            &files,
+            &options,
+        )?
+    } else if looks_like_url(&a.table) {
+        objstore_add_files_iceberg(&a.table, &files, &options)?
+    } else {
+        let dir = PathBuf::from(&a.table);
+        if !dir.join("metadata/version-hint.text").exists() {
+            return Err(no_local_table(&a.table, true));
+        }
+        let paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        shapeshift_iceberg::add_files_local(&dir, &paths, &options).map_err(anyhow::Error::from)?
+    };
+    let doc = add_files_json(&a, &s);
+    report_summary(&doc);
+    if a.summary_json {
+        println!("{doc}");
+    } else {
+        print_add_files(&a, &s);
+    }
+    Ok(())
+}
+
+fn add_files_json(a: &AddFilesArgs, s: &shapeshift_iceberg::AddFilesSummary) -> Value {
+    serde_json::json!({
+        "summary_version": SUMMARY_VERSION,
+        "command": "add-files",
+        "ok": true,
+        "table": a.table,
+        "catalog": a.catalog,
+        "warehouse": a.warehouse,
+        "run_id": a.run_id,
+        "dry_run": s.dry_run,
+        "committed": s.committed,
+        "earlier_attempt": s.earlier_attempt,
+        "version": s.version,
+        "snapshot_id": s.snapshot_id.map(|id| id.to_string()),
+        "files": {
+            "added": s.files_added,
+            "outside_table": s.files_outside_table,
+        },
+        "rows_added": s.rows,
+        "bytes_added": s.bytes,
+        "partitions": s.partitions,
+        "name_mapping": s.name_mapping.as_str(),
+    })
+}
+
+fn print_add_files(a: &AddFilesArgs, s: &shapeshift_iceberg::AddFilesSummary) {
+    let table = &a.table;
+    if s.earlier_attempt {
+        println!(
+            "an earlier attempt of run {} already added its files to {table} (snapshot {}); \
+             nothing added again",
+            a.run_id.as_deref().unwrap_or_default(),
+            s.snapshot_id.unwrap_or_default()
+        );
+        return;
+    }
+    if s.dry_run {
+        println!(
+            "checked {} file(s) for {table}: every one can be added; nothing committed (--dry-run)",
+            s.files_added
+        );
+    } else {
+        println!(
+            "added {} file(s) to {table} → snapshot {} (append)",
+            s.files_added,
+            s.snapshot_id.unwrap_or_default()
+        );
+    }
+    println!(
+        "  {} row(s), {}, in {} partition(s)",
+        s.rows,
+        human_bytes(s.bytes),
+        s.partitions
+    );
+    if s.files_outside_table > 0 {
+        println!(
+            "  {} file(s) outside the table: it reads them where they are, and shapeshift never \
+             deletes them",
+            s.files_outside_table
+        );
+    }
+    match s.name_mapping {
+        shapeshift_iceberg::NameMappingChange::Kept => {}
+        change => println!(
+            "  name mapping {}{}: a file with no field ids is read by its columns' names",
+            if s.dry_run { "would be " } else { "" },
+            change.as_str()
+        ),
+    }
 }
 
 fn compact_json(a: &CompactArgs, s: &shapeshift_iceberg::CompactSummary) -> Value {
@@ -3536,6 +6904,8 @@ fn compact_json(a: &CompactArgs, s: &shapeshift_iceberg::CompactSummary) -> Valu
         },
         "delete_files_removed": s.delete_files_removed,
         "position_deletes_applied": s.position_deletes_applied,
+        "equality_delete_files_removed": s.equality_delete_files_removed,
+        "equality_deletes_applied": s.equality_deletes_applied,
         "rows_rewritten": s.rows_rewritten,
         "bytes": { "rewritten": s.bytes_rewritten, "written": s.bytes_written },
         "partitions_compacted": s.partitions_compacted,
@@ -3564,29 +6934,26 @@ fn print_compact(table: &str, s: &shapeshift_iceberg::CompactSummary) {
         human_bytes(s.bytes_written),
         s.data_files_kept
     );
-    println!(
-        "  applied {} position delete(s) from {} delete file(s) — the table has none left",
-        s.position_deletes_applied, s.delete_files_removed
-    );
+    if s.equality_delete_files_removed == 0 {
+        println!(
+            "  applied {} position delete(s) from {} delete file(s) — the table has none left",
+            s.position_deletes_applied, s.delete_files_removed
+        );
+    } else {
+        println!(
+            "  applied {} position delete(s), and equality deletes (another engine's) that \
+             removed {} row(s): {} delete file(s) removed, {} of them of equality deletes — the \
+             table has none left",
+            s.position_deletes_applied,
+            s.equality_deletes_applied,
+            s.delete_files_removed,
+            s.equality_delete_files_removed
+        );
+    }
     println!(
         "  {} live row(s) rewritten across {} partition(s); earlier snapshots still read their own files",
         s.rows_rewritten, s.partitions_compacted
     );
-}
-
-fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-    let mut v = n as f64;
-    let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
-        v /= 1024.0;
-        u += 1;
-    }
-    if u == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", UNITS[u])
-    }
 }
 
 fn cmd_expire(a: ExpireArgs) -> Result<()> {
@@ -3608,10 +6975,7 @@ fn cmd_expire(a: ExpireArgs) -> Result<()> {
     } else {
         let dir = PathBuf::from(&a.table);
         if !dir.join("metadata/version-hint.text").exists() {
-            bail!(
-                "no Iceberg table at {} (no metadata/version-hint.text)",
-                dir.display()
-            );
+            return Err(no_local_table(&a.table, true));
         }
         shapeshift_iceberg::expire_table(&dir, &options).map_err(anyhow::Error::from)?
     };
@@ -3970,9 +7334,9 @@ fn cmd_convert(a: ConvertArgs) -> Result<()> {
     let unit = match source.format {
         SourceFormat::Jsonl | SourceFormat::Csv | SourceFormat::Tsv => "line",
         SourceFormat::JsonArray => "element",
-        SourceFormat::Xml => "record",
+        SourceFormat::Xml | SourceFormat::Avro | SourceFormat::Parquet => "record",
     };
-    let records = open_source(&a.input, &source)
+    let records = open_records(&a.input, &source)
         .map_err(|e| anyhow!("opening {}: {e}", display_input(&a.input)))?;
     let dest = a.output.as_ref().filter(|p| p.as_os_str() != "-");
     let (mut out, tmp): (Box<dyn Write>, Option<PathBuf>) = match dest {
@@ -4060,7 +7424,7 @@ fn cmd_cost(a: CostArgs) -> Result<()> {
         (Some(r), _) => r,
         (None, Some(input)) => {
             let source = a.source.spec(a.format.into(), None)?;
-            let reader = open_source(input, &source).map_err(|e| anyhow!("{e}"))?;
+            let reader = open_records(input, &source).map_err(|e| anyhow!("{e}"))?;
             let mut n = 0u64;
             // Skip malformed lines, but never price from a truncated/failed read.
             for item in reader {
@@ -4127,6 +7491,20 @@ mod endpoint_name_tests {
 }
 
 #[cfg(test)]
+mod looks_like_url_tests {
+    #[test]
+    fn a_file_url_with_one_slash_is_a_url_and_a_path_is_not() {
+        let u = super::looks_like_url;
+        assert!(u("s3://bucket/t"));
+        assert!(u("file:///tmp/wh/t"));
+        assert!(u("file:/tmp/wh/t"));
+        assert!(!u("/tmp/wh/t"));
+        assert!(!u("wh/t"));
+        assert!(!u("file:t"));
+    }
+}
+
+#[cfg(test)]
 mod cents_tests {
     use super::cents;
 
@@ -4138,5 +7516,652 @@ mod cents_tests {
         assert_eq!(cents(-2.0), "-2.00");
         assert_eq!(cents(29998.0), "29998.00");
         assert_eq!(cents(-0.005001), "-0.01");
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::{compaction_of, current_deletes, Compaction, Deletes};
+    use serde_json::json;
+
+    #[test]
+    fn a_tables_deletes_are_its_current_snapshots_deletes_of_both_kinds() {
+        let meta = |current: i64| {
+            json!({ "current-snapshot-id": current, "snapshots": [
+                { "snapshot-id": 1, "summary": { "total-position-deletes": "900",
+                                                 "total-equality-deletes": "0",
+                                                 "total-delete-files": "3" } },
+                { "snapshot-id": 2, "summary": { "total-position-deletes": "1200",
+                                                 "total-equality-deletes": "30",
+                                                 "total-delete-files": "5" } },
+                // A compaction rewrote them away.
+                { "snapshot-id": 3, "summary": { "total-position-deletes": "0",
+                                                 "total-equality-deletes": "0",
+                                                 "total-delete-files": "0" } },
+            ] })
+        };
+        let d = |position, equality, files| Deletes {
+            position,
+            equality,
+            files,
+        };
+        assert_eq!(current_deletes(&meta(1)), Some(d(900, Some(0), Some(3))));
+        assert_eq!(current_deletes(&meta(2)), Some(d(1200, Some(30), Some(5))));
+        assert_eq!(current_deletes(&meta(3)), Some(d(0, Some(0), Some(0))));
+        assert_eq!(current_deletes(&meta(4)), None, "no such snapshot");
+        assert_eq!(
+            current_deletes(&json!({})),
+            Some(Deletes::default()),
+            "no snapshot yet"
+        );
+        assert_eq!(
+            current_deletes(&meta(-1)),
+            Some(Deletes::default()),
+            "no snapshot yet"
+        );
+        let bare = json!({ "current-snapshot-id": 1, "snapshots": [
+            { "snapshot-id": 1, "summary": { "operation": "append",
+                                             "total-equality-deletes": "5" } } ] });
+        assert_eq!(
+            current_deletes(&bare),
+            None,
+            "a summary that does not count them"
+        );
+        // Counts as JSON numbers read as strings do.
+        let numbers = json!({ "current-snapshot-id": 1, "snapshots": [
+            { "snapshot-id": 1, "summary": { "total-position-deletes": 40,
+                                             "total-equality-deletes": 2 } } ] });
+        assert_eq!(current_deletes(&numbers), Some(d(40, Some(2), None)));
+
+        let c = |deletes, due| Compaction {
+            deletes,
+            due,
+            warning: None,
+        };
+        // Due once the deletes reach compact_after.
+        assert_eq!(compaction_of(&meta(1), 1000), Ok(c(900, false)));
+        assert_eq!(compaction_of(&meta(1), 900), Ok(c(900, true)));
+        assert_eq!(compaction_of(&meta(3), 1), Ok(c(0, false)));
+        // Equality deletes (another engine's) count with the position deletes: a merge and
+        // every reader applies both, and a compaction removes both.
+        assert_eq!(compaction_of(&meta(2), 1231), Ok(c(1230, false)));
+        assert_eq!(compaction_of(&meta(2), 1230), Ok(c(1230, true)));
+        assert_eq!(compaction_of(&numbers, 42), Ok(c(42, true)));
+        assert!(compaction_of(&bare, 1).is_err());
+    }
+
+    #[test]
+    fn a_summary_without_the_equality_count_is_said_of_with_its_delete_files() {
+        let meta = |summary: serde_json::Value| {
+            json!({ "current-snapshot-id": 1,
+                    "snapshots": [ { "snapshot-id": 1, "summary": summary } ] })
+        };
+        // Delete files and no equality count: some may be equality deletes the count leaves
+        // out, and the step says so; the count it has decides.
+        for (position, after, due) in [("0", 1000, false), ("500", 1000, false), ("500", 100, true)]
+        {
+            let read = compaction_of(
+                &meta(json!({ "total-position-deletes": position, "total-delete-files": "4" })),
+                after,
+            )
+            .unwrap();
+            assert_eq!((read.deletes, read.due), (position.parse().unwrap(), due));
+            let warning = read.warning.unwrap();
+            assert!(warning.contains("any of its 4 delete files"), "{warning}");
+        }
+        // No delete files, or none counted: nothing to say.
+        let none = |summary| compaction_of(&meta(summary), 1000).unwrap();
+        let quiet = Compaction {
+            deletes: 0,
+            due: false,
+            warning: None,
+        };
+        assert_eq!(
+            none(json!({ "total-position-deletes": "0", "total-delete-files": "0" })),
+            quiet
+        );
+        assert_eq!(none(json!({ "total-position-deletes": "0" })), quiet);
+    }
+}
+
+#[cfg(all(test, feature = "log"))]
+mod prune_upto_tests {
+    use super::{prune_upto, RebuildAt};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    /// Wherever an adoption of the rebuild at record 40 lands among a prune's two reads (the
+    /// rebuilds' positions, then the table's), and after the adoption's own check, the prune
+    /// stops at or below 40: what the adopted table reads next is kept.
+    #[test]
+    fn a_prune_never_passes_the_position_an_adoption_makes_the_tables() {
+        let log = "log a1";
+        let rebuild = |at: u64| {
+            vec![(
+                RebuildAt::Dir(PathBuf::from("/t/resync/r1")),
+                json!({ "at": at, "of": log }),
+            )]
+        };
+        // Before both reads: the rebuild's metadata is gone, the table is at 40.
+        assert_eq!(prune_upto(40, log, &[]).0, 40);
+        // Between them: the rebuild was read at 40, the table read at 40 since.
+        assert_eq!(prune_upto(40, log, &rebuild(40)).0, 40);
+        // After both, or after the adoption's check and before its commit: the table at 90,
+        // the rebuild at 40 still.
+        let at_40 = rebuild(40);
+        let (upto, held) = prune_upto(90, log, &at_40);
+        assert_eq!(upto, 40);
+        assert_eq!(
+            held.map(|(r, d)| (r, d.clone())),
+            Some((40, RebuildAt::Dir(PathBuf::from("/t/resync/r1"))))
+        );
+        // A rebuild of another log, or ahead of the table, holds nothing back.
+        let other = vec![(
+            RebuildAt::Dir(PathBuf::from("/t/resync/r2")),
+            json!({ "at": 10, "of": "log b2" }),
+        )];
+        assert_eq!(prune_upto(90, log, &other), (90, None));
+        assert_eq!(prune_upto(30, log, &rebuild(40)), (30, None));
+        // The lowest of several.
+        let two = vec![
+            (
+                RebuildAt::Dir(PathBuf::from("/t/resync/r1")),
+                json!({ "at": 60, "of": log }),
+            ),
+            (
+                RebuildAt::Dir(PathBuf::from("/t/resync/b/r2")),
+                json!({ "at": 45, "of": log }),
+            ),
+        ];
+        assert_eq!(prune_upto(90, log, &two).0, 45);
+    }
+}
+
+#[cfg(test)]
+mod read_failed_tests {
+    use super::{error_json, lost_or_conflict, read_failed, ShapeError};
+
+    /// A lost position is a conflict where the table's position moved while the run read (another
+    /// run of it committed and pruned behind this one's start), and stays a loss where it did
+    /// not, or could not be read. Another error is itself.
+    #[test]
+    fn a_lost_position_is_a_conflict_where_the_table_moved_meanwhile() {
+        let lost = || anyhow::Error::from(ShapeError::PositionLost("records 4 to 5".into()));
+        let kind = |e: &anyhow::Error| error_json("sync", e)["error"]["kind"].clone();
+        let moved = lost_or_conflict(lost(), "log", Ok(Some("from 4 to 9".into())));
+        assert_eq!(kind(&moved), "conflict");
+        assert!(moved.to_string().contains("from 4 to 9"), "{moved}");
+        assert_eq!(
+            kind(&lost_or_conflict(lost(), "log", Ok(None))),
+            "position_lost"
+        );
+        assert_eq!(
+            kind(&lost_or_conflict(
+                lost(),
+                "log",
+                Err(anyhow::anyhow!("unreadable"))
+            )),
+            "position_lost"
+        );
+    }
+
+    #[test]
+    fn a_pulled_sources_error_keeps_its_kind_through_the_reader() {
+        // As a pulled record's error rides in the reader: the engine's, kept whole.
+        let lost = ShapeError::PositionLost("orders/0: the records are gone".into());
+        let e = read_failed(std::io::Error::other(lost), "read error".into());
+        let j = error_json("sync", &e);
+        assert_eq!(j["error"]["kind"], "position_lost", "{j}");
+        assert_eq!(
+            j["error"]["message"],
+            "feed position lost: orders/0: the records are gone"
+        );
+        // Any other I/O error: its text, after what was being read.
+        let e = read_failed(
+            std::io::Error::other("connection reset"),
+            "read error".into(),
+        );
+        let j = error_json("shape", &e);
+        assert_eq!(
+            (j["error"]["kind"].as_str(), j["error"]["message"].as_str()),
+            (Some("other"), Some("read error: connection reset"))
+        );
+    }
+}
+
+#[cfg(all(test, feature = "log"))]
+mod rebuild_start_tests {
+    use super::{
+        is_rebuild_start, keep_or_mend_start, link_start, mark_rebuild_start, rebuild_positions,
+        rebuild_start, remove_rebuild_start, stage_start, start_or_commit, DatasetSpec, RebuildAt,
+        REBUILD_START,
+    };
+    use serde_json::json;
+
+    /// Where a step starts is written for a rebuild only: a table that is no rebuild is refused
+    /// before its log is read, and nothing is written beside it.
+    #[test]
+    fn only_a_rebuild_has_its_start_written() {
+        let d = std::env::temp_dir().join(format!("ss-rebuild-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let table = d.join("t");
+        std::fs::create_dir_all(&table).unwrap();
+        for output in [
+            table.display().to_string(),
+            format!("file://{}", table.display()),
+        ] {
+            let spec = DatasetSpec::parse(&format!(
+                "dataset: t\nsource: {{ log: {{ path: {} }} }}\ncolumns:\n  - {{ name: id, type: int64 }}\n\
+                 output: {{ format: iceberg, path: '{output}' }}\n",
+                d.join("log").display(),
+            ))
+            .unwrap();
+            let e = format!(
+                "{:#}",
+                mark_rebuild_start(&spec, "/no/such/log", false).unwrap_err()
+            );
+            assert!(e.contains("is no rebuild"), "{output}: {e}");
+            assert!(!table.join(REBUILD_START).exists(), "{output}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A rebuild read as its start goes: no commit seen, then no start (its first commit
+    /// landed, and its next step removed the start). Its commit is read again, and the rebuild
+    /// held for at the position it names. With a start there, it is held there, as before.
+    #[test]
+    fn a_rebuild_whose_start_goes_as_it_is_read_is_held_at_its_commit() {
+        let d = std::env::temp_dir().join(format!("ss-rebuild-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("metadata")).unwrap();
+        let at = json!({ "at": 9, "of": "log x" });
+        let meta = json!({
+            "current-snapshot-id": 1,
+            "snapshots": [{ "snapshot-id": 1, "summary": { "shapeshift.source.log": at.to_string() } }],
+        });
+        let held = start_or_commit(&d, |dir| {
+            std::fs::write(dir.join("metadata/v1.metadata.json"), meta.to_string()).unwrap();
+            std::fs::write(dir.join("metadata/version-hint.text"), "1").unwrap();
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(held, Some(at));
+        let start = json!({ "at": 7, "of": "log x" });
+        assert_eq!(
+            start_or_commit(&d, |_| Ok(Some(start.clone()))).unwrap(),
+            Some(start.clone())
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(start_or_commit(&d, |_| Ok(None)).unwrap(), None);
+    }
+
+    /// A rebuild with no commit yet (no metadata, or its first commit under way) is held for at
+    /// where its first step wrote it starts. An adopted one holds nothing, a start left beside it
+    /// or not. A start that is not a plain file saying `at` and `of` stops the prune, the
+    /// rebuild named; one only staged (its step stopped as it wrote it) holds nothing.
+    #[test]
+    fn a_rebuild_with_no_commit_is_held_at_its_start() {
+        let d = std::env::temp_dir().join(format!("ss-rebuild-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let table = d.join("t");
+        let resync = table.join("resync");
+        let spec = DatasetSpec::parse(&format!(
+            "dataset: t\nsource: {{ log: {{ path: {} }} }}\ncolumns:\n  - {{ name: id, type: int64 }}\n\
+             output: {{ format: iceberg, path: {} }}\n",
+            d.join("log").display(),
+            table.display()
+        ))
+        .unwrap();
+        let start = json!({ "at": 7, "of": "log x" });
+        assert!(rebuild_positions(&spec, false).unwrap().is_empty());
+        let r1 = resync.join("r1");
+        std::fs::create_dir_all(&r1).unwrap();
+        std::fs::write(r1.join(REBUILD_START), start.to_string()).unwrap();
+        let held = vec![(RebuildAt::Dir(r1.clone()), start.clone())];
+        assert_eq!(rebuild_positions(&spec, false).unwrap(), held);
+        // Its first commit under way: `metadata/` made, no table in it yet.
+        std::fs::create_dir_all(r1.join("metadata")).unwrap();
+        assert_eq!(rebuild_positions(&spec, false).unwrap(), held);
+        // Adopted, its clean-up finished (its metadata gone, its record left).
+        std::fs::remove_dir(r1.join("metadata")).unwrap();
+        std::fs::write(r1.join(shapeshift_iceberg::ADOPTED_RECORD), b"{}").unwrap();
+        assert!(rebuild_positions(&spec, false).unwrap().is_empty());
+
+        let r2 = resync.join("r2");
+        std::fs::create_dir_all(&r2).unwrap();
+        std::fs::write(r2.join(REBUILD_START), br#"{"at":"soon","of":"log x"}"#).unwrap();
+        let e = format!("{:#}", rebuild_positions(&spec, false).unwrap_err());
+        assert!(e.contains("r2") && e.contains("says no position"), "{e}");
+        std::fs::write(r2.join(REBUILD_START), b"not json").unwrap();
+        let e = format!("{:#}", rebuild_positions(&spec, false).unwrap_err());
+        assert!(e.contains("r2"), "{e}");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(r2.join(REBUILD_START)).unwrap();
+            let elsewhere = d.join("elsewhere.json");
+            std::fs::write(&elsewhere, start.to_string()).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, r2.join(REBUILD_START)).unwrap();
+            let e = format!("{:#}", rebuild_positions(&spec, false).unwrap_err());
+            assert!(e.contains("not a plain file"), "{e}");
+        }
+        std::fs::remove_file(r2.join(REBUILD_START)).unwrap();
+        std::fs::write(r2.join(format!("{REBUILD_START}.tmp")), b"{").unwrap();
+        assert!(rebuild_positions(&spec, false).unwrap().is_empty());
+
+        assert!(is_rebuild_start(REBUILD_START.as_ref()));
+        assert!(is_rebuild_start(format!("{REBUILD_START}.tmp").as_ref()));
+        assert!(is_rebuild_start(
+            format!("{REBUILD_START}.0f3a9c.tmp").as_ref()
+        ));
+        assert!(!is_rebuild_start(format!("{REBUILD_START}..tmp").as_ref()));
+        assert!(!is_rebuild_start(
+            format!("{REBUILD_START}.a-b.tmp").as_ref()
+        ));
+        assert!(!is_rebuild_start("log-start.json.bak".as_ref()));
+        assert!(!is_rebuild_start("log-start.jsonx".as_ref()));
+        assert!(!is_rebuild_start("data".as_ref()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A first step writes where it starts only where no start is: one there already (another
+    /// first step's, which may be reading from it) is kept as it is, not moved on, and nothing
+    /// staged is left beside it. Removed, the start goes with every staged copy of it.
+    #[test]
+    fn a_first_step_keeps_a_start_already_written() {
+        let d = std::env::temp_dir().join(format!("ss-rebuild-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let log = d.join("log");
+        shapeshift_source_log::Log::create(&log).unwrap();
+        let log = log.display().to_string();
+        let mut outputs = vec![false];
+        if cfg!(feature = "object_store") {
+            outputs.push(true);
+        }
+        for in_store in outputs {
+            let rebuild = d.join(format!("t/resync/r{}", in_store as u8));
+            std::fs::create_dir_all(&rebuild).unwrap();
+            let output = match in_store {
+                true => format!("file://{}", rebuild.display()),
+                false => rebuild.display().to_string(),
+            };
+            let spec = DatasetSpec::parse(&format!(
+                "dataset: t\nsource: {{ log: {{ path: {log} }} }}\ncolumns:\n  - {{ name: id, type: int64 }}\n\
+                 output: {{ format: iceberg, path: '{output}' }}\n",
+            ))
+            .unwrap();
+            mark_rebuild_start(&spec, &log, false).unwrap();
+            let start = rebuild.join(REBUILD_START);
+            let first: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&start).unwrap()).unwrap();
+            assert_eq!(first["at"], json!(0), "{output}: {first}");
+            assert!(first["of"].as_str().unwrap().starts_with("log "), "{first}");
+
+            let earlier = json!({ "at": 0, "of": first["of"], "by": "another first step" });
+            std::fs::write(&start, earlier.to_string()).unwrap();
+            mark_rebuild_start(&spec, &log, false).unwrap();
+            assert_eq!(
+                std::fs::read(&start).unwrap(),
+                earlier.to_string().into_bytes(),
+                "{output}: the start there is kept"
+            );
+            let beside: Vec<_> = std::fs::read_dir(&rebuild)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                beside,
+                vec![std::ffi::OsString::from(REBUILD_START)],
+                "{output}"
+            );
+        }
+
+        let r = d.join("t/resync/r0");
+        for staged in [
+            format!("{REBUILD_START}.tmp"),
+            format!("{REBUILD_START}.0f3a9c.tmp"),
+        ] {
+            std::fs::write(r.join(staged), b"{").unwrap();
+        }
+        std::fs::write(r.join("data"), b"kept").unwrap();
+        remove_rebuild_start(&r);
+        let left: Vec<_> = std::fs::read_dir(&r)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("data")]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A start that holds nothing of the log (part-written, as a first step stopped as it wrote
+    /// one in place on a disk without links leaves it; or another log's, one made again at the
+    /// same path) is mended by the next first step: replaced, whole, by one at the log's first
+    /// record, not at the head that step reads (which could let go of what a step that kept it
+    /// reads). Mended, it reads as a start where the prune reads it, and is kept. On a disk and
+    /// in a store alike.
+    #[test]
+    fn a_first_step_mends_a_start_that_holds_nothing_of_its_log() {
+        let d = std::env::temp_dir().join(format!("ss-rebuild-mend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let log_dir = d.join("log");
+        let log = shapeshift_source_log::Log::create(&log_dir).unwrap();
+        let spool = d.join("spool.jsonl");
+        std::fs::write(&spool, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n").unwrap();
+        log.seal(&spool).unwrap().unwrap();
+        let log_path = log_dir.display().to_string();
+        let mut outputs = vec![false];
+        if cfg!(feature = "object_store") {
+            outputs.push(true);
+        }
+        for in_store in outputs {
+            let rebuild = d.join(format!("t/resync/r{}", in_store as u8));
+            std::fs::create_dir_all(&rebuild).unwrap();
+            let output = match in_store {
+                true => format!("file://{}", rebuild.display()),
+                false => rebuild.display().to_string(),
+            };
+            let spec = DatasetSpec::parse(&format!(
+                "dataset: t\nsource: {{ log: {{ path: {log_path} }} }}\ncolumns:\n  - {{ name: id, type: int64 }}\n\
+                 output: {{ format: iceberg, path: '{output}' }}\n",
+            ))
+            .unwrap();
+            let start = rebuild.join(REBUILD_START);
+            mark_rebuild_start(&spec, &log_path, false).unwrap();
+            let fresh: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&start).unwrap()).unwrap();
+            assert_eq!(fresh["at"], json!(3), "{output}: at the head: {fresh}");
+
+            let first = json!({ "at": 0, "of": fresh["of"] });
+            let another = json!({ "at": 2, "of": "log another" }).to_string();
+            for found in [
+                &b""[..],
+                b"{\"at\":",
+                b"{\"at\":3,\"of\"",
+                another.as_bytes(),
+            ] {
+                std::fs::write(&start, found).unwrap();
+                mark_rebuild_start(&spec, &log_path, false).unwrap();
+                let mended: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&start).unwrap()).unwrap();
+                assert_eq!(
+                    mended,
+                    first,
+                    "{output}: {:?} mended at the first record",
+                    String::from_utf8_lossy(found)
+                );
+                assert_eq!(rebuild_start(&rebuild).unwrap(), Some(first.clone()));
+                let beside: Vec<_> = std::fs::read_dir(&rebuild)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                assert_eq!(
+                    beside,
+                    vec![std::ffi::OsString::from(REBUILD_START)],
+                    "{output}"
+                );
+            }
+            // Mended, it is a start like any other: kept, not moved on to the head.
+            mark_rebuild_start(&spec, &log_path, false).unwrap();
+            assert_eq!(
+                std::fs::read(&start).unwrap(),
+                first.to_string().into_bytes(),
+                "{output}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A first step whose staged start is gone before it is linked into place (a step of the
+    /// rebuild committed meanwhile, and the step after removed every start) stops before its
+    /// source opens, nothing written: run again, it reads on from that commit. So does one whose
+    /// start, there as it linked, is gone as it is read.
+    #[test]
+    fn a_first_step_whose_staged_start_is_gone_stops() {
+        let d = std::env::temp_dir().join(format!("ss-rebuild-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let tmp = d.join(format!("{REBUILD_START}.gone.tmp"));
+        let path = d.join(REBUILD_START);
+        let e = link_start(&d, &tmp, &path, r#"{"at":0,"of":"log x"}"#, "log x").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        assert!(
+            e.to_string()
+                .contains("was removed before it was linked into place"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing written");
+
+        // One whose start, found there as it linked its own, is gone as it is read (a commit
+        // meanwhile, or the rebuild deleted) stops alike, writing nothing.
+        let e = keep_or_mend_start(&d, "log x").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        assert!(e.to_string().contains("was removed as it was read"), "{e}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing written");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A first step that stops as it stages its start (the disk full, say) leaves no staged copy
+    /// beside the rebuild: one part-written is removed, and the error is the write's. One written
+    /// whole is left for its link, which removes it.
+    #[test]
+    fn a_start_that_cannot_be_staged_leaves_no_copy() {
+        use std::io::Write;
+        let d = std::env::temp_dir().join(format!("ss-rebuild-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let tmp = d.join(format!("{REBUILD_START}.stage.tmp"));
+        let e = stage_start(&tmp, |f| {
+            f.write_all(b"{\"at\":")?;
+            Err(std::io::Error::other("no space left on the disk"))
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("no space left"), "{e}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "no staged copy");
+
+        stage_start(&tmp, |f| f.write_all(br#"{"at":0,"of":"log x"}"#)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&tmp).unwrap(),
+            r#"{"at":0,"of":"log x"}"#
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A start is read as the prune reads it, on a disk as in a store: 64 KiB at most. One at the
+    /// bound is read, and kept; one past it, which no first step writes, holds the prune back
+    /// until the next first step, which mends it at the log's first record.
+    #[test]
+    fn a_start_past_64_kib_holds_the_prune_back_until_a_first_step_mends_it() {
+        let d = std::env::temp_dir().join(format!("ss-rebuild-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let log_dir = d.join("log");
+        let log = shapeshift_source_log::Log::create(&log_dir).unwrap();
+        let spool = d.join("spool.jsonl");
+        std::fs::write(&spool, "{\"n\":1}\n").unwrap();
+        log.seal(&spool).unwrap().unwrap();
+        let log_path = log_dir.display().to_string();
+        let mut outputs = vec![false];
+        if cfg!(feature = "object_store") {
+            outputs.push(true);
+        }
+        for in_store in outputs {
+            let table = d.join(format!("t{}", in_store as u8));
+            let rebuild = table.join("resync").join("r");
+            std::fs::create_dir_all(&rebuild).unwrap();
+            let spec_at = |at: &std::path::Path| {
+                let output = match in_store {
+                    true => format!("file://{}", at.display()),
+                    false => at.display().to_string(),
+                };
+                DatasetSpec::parse(&format!(
+                    "dataset: t\nsource: {{ log: {{ path: {log_path} }} }}\ncolumns:\n  - {{ name: id, type: int64 }}\n\
+                     output: {{ format: iceberg, path: '{output}' }}\n",
+                ))
+                .unwrap()
+            };
+            let (spec, table_spec) = (spec_at(&rebuild), spec_at(&table));
+            let start = rebuild.join(REBUILD_START);
+            mark_rebuild_start(&spec, &log_path, false).unwrap();
+            let fresh: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&start).unwrap()).unwrap();
+            let body = fresh.to_string();
+            let padded = |n: usize| format!("{body}{}", " ".repeat(n - body.len())).into_bytes();
+            std::fs::write(&start, padded(1 << 16)).unwrap();
+            mark_rebuild_start(&spec, &log_path, false).unwrap();
+            assert_eq!(
+                std::fs::read(&start).unwrap(),
+                padded(1 << 16),
+                "{in_store}"
+            );
+            let held = rebuild_positions(&table_spec, false).unwrap();
+            assert_eq!(held.len(), 1, "{in_store}: {held:?}");
+            assert_eq!(held[0].1, fresh, "{in_store}");
+            std::fs::write(&start, padded((1 << 16) + 1)).unwrap();
+            let e = format!("{:#}", rebuild_positions(&table_spec, false).unwrap_err());
+            assert!(
+                e.contains("past the 65536") || e.contains("past the 64 KiB"),
+                "{in_store}: {e}"
+            );
+            mark_rebuild_start(&spec, &log_path, false).unwrap();
+            let first = json!({ "at": 0, "of": fresh["of"] });
+            assert_ne!(
+                fresh["at"], first["at"],
+                "the head is past the first record"
+            );
+            assert_eq!(
+                std::fs::read(&start).unwrap(),
+                first.to_string().into_bytes(),
+                "{in_store}: mended at the log's first record"
+            );
+            let held = rebuild_positions(&table_spec, false).unwrap();
+            assert_eq!(held.len(), 1, "{in_store}: {held:?}");
+            assert_eq!(held[0].1, first, "{in_store}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Past 10,000 directories under `resync/`, the walk stops, said: one not read may hold a
+    /// rebuild. At the bound, it reads them all.
+    #[test]
+    fn a_prune_stops_past_ten_thousand_directories_under_resync() {
+        let d = std::env::temp_dir().join(format!("ss-rebuild-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let table = d.join("t");
+        let spec = DatasetSpec::parse(&format!(
+            "dataset: t\nsource: {{ log: {{ path: {} }} }}\ncolumns:\n  - {{ name: id, type: int64 }}\n\
+             output: {{ format: iceberg, path: {} }}\n",
+            d.join("log").display(),
+            table.display()
+        ))
+        .unwrap();
+        let many = table.join("resync").join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        // `many` itself, and 9,999 under it.
+        for i in 0..9_999 {
+            std::fs::create_dir(many.join(i.to_string())).unwrap();
+        }
+        assert!(rebuild_positions(&spec, false).unwrap().is_empty());
+        std::fs::create_dir(many.join("one-more")).unwrap();
+        let e = format!("{:#}", rebuild_positions(&spec, false).unwrap_err());
+        assert!(e.contains("holds more than 10,000 directories"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

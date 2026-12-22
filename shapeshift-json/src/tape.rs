@@ -142,13 +142,21 @@ where
             .into_iter()
             .flat_map(|o| o.iter().map(|(k, v)| (k, TapeRecord(v))))
     }
+
+    // An index walks the tape from the array's start: elements in turn are one pass.
+    fn items(self) -> impl Iterator<Item = Self> {
+        self.0
+            .as_array()
+            .into_iter()
+            .flat_map(|a| a.iter().map(TapeRecord))
+    }
 }
 
 /// Materialize a tape value as a `serde_json::Value`.
 ///
 /// Only the paths that *report* a value need this — a coercion failure and an uncovered
 /// path during drift detection — so it is off the hot loop by construction.
-fn tape_to_serde(v: simd_json::tape::Value<'_, '_>) -> Value {
+pub(crate) fn tape_to_serde(v: simd_json::tape::Value<'_, '_>) -> Value {
     use simd_json::ValueType;
     match v.value_type() {
         ValueType::Null => Value::Null,

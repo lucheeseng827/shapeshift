@@ -310,8 +310,9 @@ pub fn plan_expiry<F: TableFiles>(
     // that keeps the file even when another engine replaced the snapshot's statistics entry
     // (an `ANALYZE` writes its own).
     let location = meta["location"].as_str().unwrap_or(base_location);
+    // An empty key names no file: it says the table has none from that snapshot on.
     for s in &retained {
-        if let Some(key) = s["summary"][metadata::TOMBSTONES_KEY].as_str() {
+        if let Some(key) = metadata::tombstone_key(&s["summary"]) {
             needed.insert(metadata::join_location(location, key));
         }
     }
@@ -376,7 +377,7 @@ pub fn plan_expiry<F: TableFiles>(
     // A tombstone file an expired snapshot names only in its summary (another engine replaced
     // its statistics entry) goes too, unless something retained still names it.
     for s in &expired_sorted {
-        if let Some(key) = s["summary"][metadata::TOMBSTONES_KEY].as_str() {
+        if let Some(key) = metadata::tombstone_key(&s["summary"]) {
             consider(
                 DeleteTarget {
                     path: metadata::join_location(location, key),

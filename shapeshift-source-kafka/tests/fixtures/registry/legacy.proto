@@ -1,0 +1,21 @@
+// A proto2 event: every singular field has presence, and its enum is closed.
+syntax = "proto2";
+
+package legacy;
+
+message Event {
+  required string name = 1;
+  optional int32 count = 2 [default = 5];
+  repeated int32 ids = 3 [packed = true];
+  repeated sint32 deltas = 4;
+  optional Kind kind = 5;
+  optional bytes raw = 6;
+  repeated Kind kinds = 7;
+
+  enum Kind {
+    A = 1;
+    B = 2;
+  }
+
+  extensions 100 to 199;
+}

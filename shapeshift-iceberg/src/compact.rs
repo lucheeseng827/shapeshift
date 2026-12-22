@@ -27,25 +27,38 @@
 //! overlap while the files written stay exactly what one reader would write. The positions
 //! to drop come from the delete files, as a merge reads them.
 //!
+//! **Equality deletes**, as another engine writes them (Flink in upsert mode), are applied as
+//! `check` applies them ([`crate::equality`]): every data file one can delete from is
+//! rewritten without the rows it deletes, and the snapshot removes every equality-delete file.
+//! A file a delete reaches is rewritten even when it loses no row, so no delete is left that
+//! could still apply. The files written take the snapshot's sequence number, above every
+//! delete's, so the deletes removed could not reach them either. A merge, which refuses a
+//! table with equality deletes, works on the table afterwards.
+//!
 //! **Concurrent writers.** A compaction runs longest of any commit, so it is the likeliest
 //! to lose a race: if another writer commits while it runs, the commit guard refuses it and
-//! the files it wrote are removed.
+//! the files it wrote are removed. A Flink job that commits every checkpoint makes that
+//! likely: stop it, or compact between its commits.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use arrow_array::{new_null_array, ArrayRef, BooleanArray, RecordBatch};
-use arrow_schema::SchemaRef;
+use arrow_array::{
+    new_null_array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array,
+    Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
+use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use arrow_select::concat::concat_batches;
 use arrow_select::filter::filter_record_batch;
-use parquet::arrow::ProjectionMask;
 use uuid::Uuid;
 
 use shapeshift_core::{Compression, Result, ShapeError};
 
 use crate::avro::{self, DataFileMeta, EntryOut, EntryStatus, ManifestContent, ManifestEntry};
-use crate::files::{batch_err, read_ahead, AheadFile, TableFiles, READ_AHEAD_BYTES};
-use crate::merge::live_files;
+use crate::columns::{has_field_ids, identity_partitions, FileNames};
+use crate::equality::{locate, unpartitioned_specs, EqualityDeletes, ForFile, Placed, Placement};
+use crate::files::{all_columns, batch_err, read_ahead, AheadFile, TableFiles, READ_AHEAD_BYTES};
+use crate::merge::live_files_with_equality_of;
 use crate::metadata::{self, AppendInput, SnapshotCounts};
 use crate::partition::{partition_dir, PartVal, PartitionDataFile, PartitionField};
 use crate::{
@@ -100,10 +113,16 @@ pub struct CompactSummary {
     pub data_files_written: u64,
     /// Data files left as they were.
     pub data_files_kept: u64,
-    /// Delete files removed. After a compaction the table has none.
+    /// Delete files removed, position and equality ones. After a compaction the table has
+    /// none.
     pub delete_files_removed: u64,
-    /// Rows the removed delete files had deleted, now gone from the data files too.
+    /// Rows the removed position-delete files had deleted, now gone from the data files too.
     pub position_deletes_applied: u64,
+    /// Of the delete files removed, the equality-delete files (another engine's).
+    pub equality_delete_files_removed: u64,
+    /// Rows the equality deletes deleted (and no position delete had), now gone from the
+    /// data files.
+    pub equality_deletes_applied: u64,
     /// Rows copied into the new files.
     pub rows_rewritten: u64,
     /// Bytes of the data files rewritten, and of the files written.
@@ -134,13 +153,19 @@ pub struct CompactOutcome {
     pub summary: CompactSummary,
 }
 
-/// One live data file and the positions deleted out of it.
-struct Candidate {
+/// One live data file, the positions deleted out of it, and the equality deletes that reach it.
+struct Candidate<'e> {
     entry: ManifestEntry,
     deleted: Vec<u64>,
+    eq: ForFile<'e>,
 }
 
-impl Candidate {
+impl Candidate<'_> {
+    /// Whether a delete applies to the file: it is rewritten without the rows deleted.
+    fn has_deletes(&self) -> bool {
+        !self.deleted.is_empty() || !self.eq.is_empty()
+    }
+
     fn live_rows(&self) -> u64 {
         (self.entry.record_count.max(0) as u64).saturating_sub(self.deleted.len() as u64)
     }
@@ -156,6 +181,21 @@ impl Candidate {
     }
 }
 
+/// End a bin: one file with no delete is kept as it is (it has nothing to pack with), any
+/// other bin is rewritten.
+fn close_bin<'e>(
+    bin: &mut Vec<Candidate<'e>>,
+    kept: &mut Vec<ManifestEntry>,
+    bins: &mut Vec<Vec<Candidate<'e>>>,
+) {
+    let one_clean = bin.len() == 1 && !bin[0].has_deletes();
+    match std::mem::take(bin) {
+        b if one_clean => kept.extend(b.into_iter().map(|c| c.entry)),
+        b if !b.is_empty() => bins.push(b),
+        _ => {}
+    }
+}
+
 /// Plan and run a compaction of the table's current snapshot: read it through `files`,
 /// write the new data files under `cx.staging_dir`, and build the `replace` snapshot's
 /// metadata. The caller persists the files and then the metadata (version hint last).
@@ -163,21 +203,59 @@ pub fn compact<F: TableFiles>(cx: &CompactContext, files: &F) -> Result<CompactO
     let meta = &cx.table.metadata;
     let ice_fields = table_fields(meta)?;
     let partition_fields = table_partition_fields(meta, &ice_fields)?;
-    let live = live_files(files, cx.table)?;
+    let live = live_files_with_equality_of(files, &cx.table.manifests)?;
     let target = cx.options.target_file_size;
+
+    // The equality deletes that can reach a live data file, read as `check` reads them: a
+    // column by field id, or in a file written with no ids by the names the name mapping
+    // gives it, or with no mapping by its current name. A file with no data sequence number is
+    // 0, as Iceberg reads a format version 1 file.
+    let names = FileNames::of(meta, &ice_fields)?;
+    let names_by_id = |id: i32| names.of_id(id);
+    let reads: Vec<(i32, &[PartVal], i64)> = live
+        .data
+        .iter()
+        .map(|e| {
+            let seq = e.sequence_number.unwrap_or_default();
+            (e.spec_id, e.partition.as_slice(), seq)
+        })
+        .collect();
+    let equality = EqualityDeletes::load(
+        files,
+        &live.equality,
+        &reads,
+        &unpartitioned_specs(meta),
+        names_by_id,
+    )?;
+    drop(reads);
 
     // Group the live data files by partition, in manifest order.
     let mut deletes = live.deletes;
     let mut order: Vec<Vec<PartVal>> = Vec::new();
     let mut groups: HashMap<Vec<PartVal>, Vec<Candidate>> = HashMap::new();
+    let mut reached = false;
     for entry in live.data {
         let deleted = deletes.remove(&entry.file_path).unwrap_or_default();
+        let seq = entry.sequence_number.unwrap_or_default();
+        let eq = equality.for_file(entry.spec_id, &entry.partition, seq);
+        reached |= !eq.is_empty();
         let group = groups.entry(entry.partition.clone()).or_insert_with(|| {
             order.push(entry.partition.clone());
             Vec::new()
         });
-        group.push(Candidate { entry, deleted });
+        group.push(Candidate { entry, deleted, eq });
     }
+    // Where a file's rows take the columns the equality deletes match on.
+    let placement = Placement::new(
+        if reached {
+            equality.ids()
+        } else {
+            HashSet::new()
+        },
+        &ice_fields,
+        names_by_id,
+        meta,
+    );
     // What is left in `deletes` names files that are not live: dropping those delete
     // rows changes nothing a reader sees.
 
@@ -190,20 +268,12 @@ pub fn compact<F: TableFiles>(cx: &CompactContext, files: &F) -> Result<CompactO
         // small ones.
         let rewritable = group
             .iter()
-            .filter(|c| !c.deleted.is_empty() || (c.entry.file_size.max(0) as u64) < target)
+            .filter(|c| c.has_deletes() || (c.entry.file_size.max(0) as u64) < target)
             .count();
         let mut bin: Vec<Candidate> = Vec::new();
         let mut bin_bytes = 0u64;
-        let mut close = |bin: &mut Vec<Candidate>, kept: &mut Vec<ManifestEntry>| {
-            let one_clean = bin.len() == 1 && bin[0].deleted.is_empty();
-            match std::mem::take(bin) {
-                b if one_clean => kept.extend(b.into_iter().map(|c| c.entry)),
-                b if !b.is_empty() => bins.push(b),
-                _ => {}
-            }
-        };
         for c in group {
-            let has_deletes = !c.deleted.is_empty();
+            let has_deletes = c.has_deletes();
             // A clean small file is worth rewriting only if there is another file to pack
             // it with. A file carrying deletes is always rewritten.
             let is_small = (c.entry.file_size.max(0) as u64) < target && rewritable >= 2;
@@ -213,16 +283,24 @@ pub fn compact<F: TableFiles>(cx: &CompactContext, files: &F) -> Result<CompactO
             }
             let bytes = c.live_bytes();
             if !bin.is_empty() && bin_bytes + bytes > target {
-                close(&mut bin, &mut kept);
+                close_bin(&mut bin, &mut kept, &mut bins);
                 bin_bytes = 0;
             }
             bin_bytes += bytes;
             bin.push(c);
         }
-        close(&mut bin, &mut kept);
+        close_bin(&mut bin, &mut kept, &mut bins);
     }
 
-    if bins.is_empty() && live.delete_files.is_empty() {
+    // Every delete file goes: a position delete's rows are gone from the files rewritten, and
+    // an equality delete reaches none of the files kept, nor any file written.
+    let removed_deletes: Vec<ManifestEntry> = live
+        .delete_files
+        .iter()
+        .chain(&live.equality)
+        .cloned()
+        .collect();
+    if bins.is_empty() && removed_deletes.is_empty() {
         return Ok(CompactOutcome {
             data_files: Vec::new(),
             artifacts: None,
@@ -238,6 +316,9 @@ pub fn compact<F: TableFiles>(cx: &CompactContext, files: &F) -> Result<CompactO
         ice_fields: &ice_fields,
         partition_fields: &partition_fields,
         schema: &schema,
+        identity: identity_partitions(meta),
+        names: &names,
+        placement: &placement,
     };
     let mut written: Vec<PartitionDataFile> = Vec::new();
     let mut removed: Vec<ManifestEntry> = Vec::new();
@@ -260,23 +341,17 @@ pub fn compact<F: TableFiles>(cx: &CompactContext, files: &F) -> Result<CompactO
             .flat_map(|(b, bin)| (0..bin.len()).map(move |k| (b, k)))
             .collect();
         let mut bin_writer: Option<BinWriter> = None;
-        read_ahead(
-            files,
-            &inputs,
-            &ProjectionMask::all(),
-            READ_AHEAD_BYTES,
-            |i, file| {
-                let (b, k) = at[i];
-                let bin = &bins[b];
-                let w = bin_writer.get_or_insert_with(|| BinWriter::new(cx, &layout, bin));
-                w.copy(&bin[k], file, &mut staged)?;
-                if k + 1 == bin.len() {
-                    let w = bin_writer.take().expect("a bin being written");
-                    summary.rows_rewritten += w.finish(&mut written, &mut staged)?;
-                }
-                Ok(())
-            },
-        )?;
+        read_ahead(files, &inputs, &all_columns, READ_AHEAD_BYTES, |i, file| {
+            let (b, k) = at[i];
+            let bin = &bins[b];
+            let w = bin_writer.get_or_insert_with(|| BinWriter::new(cx, &layout, bin));
+            summary.equality_deletes_applied += w.copy(&bin[k], file, &mut staged)?;
+            if k + 1 == bin.len() {
+                let w = bin_writer.take().expect("a bin being written");
+                summary.rows_rewritten += w.finish(&mut written, &mut staged)?;
+            }
+            Ok(())
+        })?;
         let mut partitions: HashSet<Vec<PartVal>> = HashSet::new();
         for bin in bins {
             partitions.insert(bin[0].entry.partition.clone());
@@ -294,7 +369,7 @@ pub fn compact<F: TableFiles>(cx: &CompactContext, files: &F) -> Result<CompactO
             added: &written,
             kept: &kept,
             removed: &removed,
-            removed_deletes: &live.delete_files,
+            removed_deletes: &removed_deletes,
             timestamp_ms: crate::snapshot_timestamp_ms(),
         })
     })();
@@ -313,12 +388,13 @@ pub fn compact<F: TableFiles>(cx: &CompactContext, files: &F) -> Result<CompactO
     summary.data_files_written = written.len() as u64;
     summary.data_files_kept = kept.len() as u64;
     summary.bytes_written = written.iter().map(|f| f.size.max(0) as u64).sum();
-    summary.delete_files_removed = live.delete_files.len() as u64;
+    summary.delete_files_removed = removed_deletes.len() as u64;
     summary.position_deletes_applied = live
         .delete_files
         .iter()
         .map(|d| d.record_count.max(0) as u64)
         .sum();
+    summary.equality_delete_files_removed = live.equality.len() as u64;
     summary.snapshot_id = Some(artifacts.snapshot_id);
     summary.version = Some(artifacts.version);
     Ok(CompactOutcome {
@@ -328,11 +404,18 @@ pub fn compact<F: TableFiles>(cx: &CompactContext, files: &F) -> Result<CompactO
     })
 }
 
-/// The table's current layout: what a rewritten file is written as.
+/// The table's current layout: what a rewritten file is written as, and where a file's rows
+/// take a column from.
 struct Layout<'a> {
     ice_fields: &'a [IceField],
     partition_fields: &'a [PartitionField],
     schema: &'a SchemaRef,
+    /// Each spec's identity partition fields ([`identity_partitions`]).
+    identity: HashMap<(i32, i32), usize>,
+    /// The names a file with no field ids holds each column by.
+    names: &'a FileNames,
+    /// The columns the equality deletes match on.
+    placement: &'a Placement<'a>,
 }
 
 /// Copies the live rows of one bin's files, in order, into a new file of the table's
@@ -347,7 +430,7 @@ struct BinWriter<'c> {
 }
 
 impl<'c> BinWriter<'c> {
-    fn new(cx: &'c CompactContext<'c>, layout: &'c Layout<'c>, bin: &[Candidate]) -> Self {
+    fn new(cx: &'c CompactContext<'c>, layout: &'c Layout<'c>, bin: &[Candidate<'_>]) -> Self {
         BinWriter {
             cx,
             layout,
@@ -359,23 +442,42 @@ impl<'c> BinWriter<'c> {
     }
 
     /// Copy the live rows of `c`, read from `file`. The key of a file is pushed to `staged`
-    /// before the file is created, so a failure at any point can remove it.
+    /// before the file is created, so a failure at any point can remove it. Returns the rows
+    /// an equality delete removed that no position delete had.
     fn copy<F: TableFiles>(
         &mut self,
-        c: &Candidate,
+        c: &Candidate<'_>,
         file: &mut AheadFile<'_, '_, F>,
         staged: &mut Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let path = c.entry.file_path.as_str();
         let schema = self.layout.schema;
-        let columns = column_map(file.schema(), self.layout.ice_fields, path)?;
+        let columns = column_map(
+            file.schema(),
+            self.layout.ice_fields,
+            self.layout.names,
+            Some((&self.layout.identity, &c.entry)),
+            path,
+        )?;
+        // Every column is read, so a column's place in a batch is its place in the file.
+        let placed = match c.eq.is_empty() {
+            true => Placed::default(),
+            false => self
+                .layout
+                .placement
+                .place(&c.eq, &c.entry, file.schema(), |r| r, path)?,
+        };
         let mut pos: u64 = 0;
         let mut next_deleted = 0usize;
+        let mut equality_deleted = 0u64;
         while let Some(group) = file.next_group()? {
             for batch in group {
                 let batch = batch.map_err(|e| batch_err(path, e))?;
                 let n = batch.num_rows();
-                let batch = drop_deleted(&batch, pos, &c.deleted, &mut next_deleted)?;
+                let eq_rows = c.eq.deleted_rows(n, |id| placed.column(&batch, id), path)?;
+                let (batch, by_equality) =
+                    drop_deleted(&batch, pos, &c.deleted, &mut next_deleted, &eq_rows)?;
+                equality_deleted += by_equality;
                 pos += n as u64;
                 if batch.num_rows() == 0 {
                     continue;
@@ -395,7 +497,7 @@ impl<'c> BinWriter<'c> {
                 c.entry.record_count
             )));
         }
-        Ok(())
+        Ok(equality_deleted)
     }
 
     fn flush(&mut self, staged: &mut Vec<String>) -> Result<()> {
@@ -406,6 +508,7 @@ impl<'c> BinWriter<'c> {
             ice_fields,
             partition_fields,
             schema,
+            ..
         } = *self.layout;
         let batch = concat_batches(schema, self.pending.iter()).map_err(err)?;
         self.pending.clear();
@@ -453,92 +556,283 @@ impl<'c> BinWriter<'c> {
     }
 }
 
-/// For each table field, the column of a data file that holds it: matched by Iceberg
-/// field-id, or by name in a file written without ids. `None` for a column the file
-/// predates (added by a later, additive schema change), which reads as null.
+/// Where a table field's values come from in one data file.
+enum Source {
+    /// The file's column, at this place.
+    Column(usize),
+    /// Its identity partition's value, which the file's manifest entry records, for every row.
+    Value(PartVal),
+    /// Null for every row: a column the file predates (added by a later, additive schema
+    /// change).
+    Null,
+}
+
+/// The table's identity partition fields ([`identity_partitions`]) and a data file's manifest
+/// entry: where its partition values are.
+type PartitionOf<'a> = (&'a HashMap<(i32, i32), usize>, &'a ManifestEntry);
+
+/// For each table field, where a data file's rows take it from, in the order `check` places a
+/// column an equality delete matches on ([`crate::columns`]): the column of that Iceberg
+/// field-id; or, for a file that holds none, its identity partition's value (a migrated file
+/// often leaves the column out), when `partition` gives the table's identity fields and the
+/// file's entry; or, in a file written with no ids at all, the column `names` finds (the
+/// table's name mapping's, or the current name); or nulls.
 fn column_map(
     file_schema: &SchemaRef,
     ice_fields: &[IceField],
+    names: &FileNames,
+    partition: Option<PartitionOf<'_>>,
     path: &str,
-) -> Result<Vec<Option<usize>>> {
+) -> Result<Vec<Source>> {
+    let by_ids = has_field_ids(file_schema);
     ice_fields
         .iter()
         .map(|f| {
-            let by_id = file_schema.fields().iter().position(|c| {
-                c.metadata()
-                    .get("PARQUET:field_id")
-                    .and_then(|v| v.parse::<i32>().ok())
-                    == Some(f.id)
-            });
-            let found = by_id.or_else(|| {
-                file_schema
-                    .fields()
-                    .iter()
-                    .position(|c| c.name() == &f.name)
-            });
-            if found.is_none() && f.required {
-                return Err(err(format!(
-                    "{path}: has no column for the required field `{}`",
-                    f.name
-                )));
+            let found = locate(file_schema, f.id, &names.of_id(f.id));
+            if let (true, Some(i)) = (by_ids, found) {
+                return Ok(Source::Column(i));
             }
-            Ok(found)
+            let value = partition.and_then(|(identity, entry)| {
+                identity
+                    .get(&(entry.spec_id, f.id))
+                    .and_then(|&k| entry.partition.get(k))
+            });
+            let source = match (value, found) {
+                (Some(PartVal::Null), _) => Source::Null,
+                (Some(v), _) => Source::Value(v.clone()),
+                (None, Some(i)) => Source::Column(i),
+                (None, None) => Source::Null,
+            };
+            if f.required && matches!(source, Source::Null) {
+                return Err(err(match (value, found) {
+                    (Some(_), None) => format!(
+                        "{path}: its manifest entry records a null partition value for the \
+                         required field `{}`, and the file has no column of it",
+                        f.name
+                    ),
+                    // A file with no ids: the value its partition records is read over the
+                    // column of the field's name, as Iceberg's readers read it.
+                    (Some(_), Some(_)) => format!(
+                        "{path}: its manifest entry records a null partition value for the \
+                         required field `{}`, which is read over the file's column of its name",
+                        f.name
+                    ),
+                    (None, _) => {
+                        format!("{path}: has no column for the required field `{}`", f.name)
+                    }
+                }));
+            }
+            Ok(source)
         })
         .collect()
 }
 
-/// Drop the rows of `batch` (which starts at file position `start`) that `deleted` names.
-/// `deleted` is sorted; `next` is a cursor into it, advanced across a file's batches.
+/// Drop the rows of `batch` (which starts at file position `start`) that `deleted` names, and
+/// those at the offsets `also` names (an equality delete's, ascending). `deleted` is sorted;
+/// `next` is a cursor into it, advanced across a file's batches. Returns the batch, and how
+/// many rows `also` dropped that `deleted` did not.
 fn drop_deleted(
     batch: &RecordBatch,
     start: u64,
     deleted: &[u64],
     next: &mut usize,
-) -> Result<RecordBatch> {
+    also: &[usize],
+) -> Result<(RecordBatch, u64)> {
     let end = start + batch.num_rows() as u64;
     while *next < deleted.len() && deleted[*next] < start {
         *next += 1;
     }
-    if *next >= deleted.len() || deleted[*next] >= end {
-        return Ok(batch.clone());
-    }
-    let mut keep = vec![true; batch.num_rows()];
+    let first = *next;
     while *next < deleted.len() && deleted[*next] < end {
-        keep[(deleted[*next] - start) as usize] = false;
         *next += 1;
     }
-    filter_record_batch(batch, &BooleanArray::from(keep)).map_err(err)
+    let positions = &deleted[first..*next];
+    if positions.is_empty() && also.is_empty() {
+        return Ok((batch.clone(), 0));
+    }
+    let mut keep = vec![true; batch.num_rows()];
+    for &p in positions {
+        keep[(p - start) as usize] = false;
+    }
+    let mut by_also = 0u64;
+    for &r in also {
+        let Some(k) = keep.get_mut(r) else {
+            return Err(err(format!(
+                "an equality delete named row {r} of a batch of {} rows",
+                batch.num_rows()
+            )));
+        };
+        if std::mem::replace(k, false) {
+            by_also += 1;
+        }
+    }
+    let kept = filter_record_batch(batch, &BooleanArray::from(keep)).map_err(err)?;
+    Ok((kept, by_also))
+}
+
+/// Whether a file's column of type `from` reads as the table's `to`: a type promotion Iceberg
+/// allows (`int` to `long`, `float` to `double`), or a timestamp in UTC the file's reader
+/// labels another way. A `timestamptz` holds instants, so its zone is only a label: the file
+/// written labels it UTC, as the table's type says, and no value changes.
+pub(crate) fn promotable(from: &DataType, to: &DataType) -> bool {
+    matches!(
+        (from, to),
+        (DataType::Int32, DataType::Int64)
+            | (DataType::Float32, DataType::Float64)
+            | (
+                DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+                DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+            )
+    )
+}
+
+/// A partition value as a column of `rows` rows, of the table's type `dt`. `None` for a value
+/// that is not of that type.
+fn repeated(v: &PartVal, dt: &DataType, rows: usize) -> Option<ArrayRef> {
+    use std::sync::Arc;
+    Some(match (dt, v) {
+        (DataType::Boolean, PartVal::Bool(b)) => Arc::new(BooleanArray::from(vec![*b; rows])),
+        (DataType::Int32, PartVal::Int(n)) => Arc::new(Int32Array::from(vec![*n; rows])),
+        (DataType::Int64, PartVal::Long(n)) => Arc::new(Int64Array::from(vec![*n; rows])),
+        // A partition on a column since promoted from `int`, or from `float`.
+        (DataType::Int64, PartVal::Int(n)) => Arc::new(Int64Array::from(vec![*n as i64; rows])),
+        (DataType::Float32, PartVal::Float(f)) => Arc::new(Float32Array::from(vec![*f; rows])),
+        (DataType::Float64, PartVal::Double(d)) => Arc::new(Float64Array::from(vec![*d; rows])),
+        (DataType::Float64, PartVal::Float(f)) => {
+            Arc::new(Float64Array::from(vec![*f as f64; rows]))
+        }
+        (DataType::Utf8, PartVal::Str(s)) => Arc::new(StringArray::from(vec![s.as_str(); rows])),
+        (DataType::Date32, PartVal::Int(d)) => Arc::new(Date32Array::from(vec![*d; rows])),
+        (DataType::Timestamp(TimeUnit::Microsecond, tz), PartVal::Long(us)) => {
+            Arc::new(TimestampMicrosecondArray::from(vec![*us; rows]).with_timezone_opt(tz.clone()))
+        }
+        _ => return None,
+    })
 }
 
 /// A file's batch, laid out as the table's current schema: columns in schema order, a
-/// column the file predates filled with nulls.
+/// column the file holds no id of filled with its partition's value or with nulls, and a
+/// column of a type since promoted read as the type it was promoted to.
 fn conform(
     batch: &RecordBatch,
     schema: &SchemaRef,
-    columns: &[Option<usize>],
+    columns: &[Source],
     path: &str,
 ) -> Result<RecordBatch> {
     let arrays: Vec<ArrayRef> = schema
         .fields()
         .iter()
         .zip(columns)
-        .map(|(field, col)| match col {
-            Some(i) => {
-                let a = batch.column(*i).clone();
-                if a.data_type() != field.data_type() {
-                    return Err(err(format!(
-                        "{path}: column `{}` is stored as {:?}, but the table says {:?}",
-                        field.name(),
-                        a.data_type(),
-                        field.data_type()
-                    )));
+        .map(|(field, from)| match from {
+            Source::Column(i) => {
+                let a = batch.column(*i);
+                if a.data_type() == field.data_type() {
+                    return Ok(a.clone());
                 }
-                Ok(a)
+                if promotable(a.data_type(), field.data_type()) {
+                    return arrow_cast::cast(a, field.data_type()).map_err(err);
+                }
+                Err(err(format!(
+                    "{path}: column `{}` is stored as {:?}, but the table says {:?}",
+                    field.name(),
+                    a.data_type(),
+                    field.data_type()
+                )))
             }
-            None => Ok(new_null_array(field.data_type(), batch.num_rows())),
+            Source::Value(v) => repeated(v, field.data_type(), batch.num_rows()).ok_or_else(|| {
+                err(format!(
+                    "{path}: the partition value {v:?} its manifest records for column `{}` \
+                     is not a {:?}",
+                    field.name(),
+                    field.data_type()
+                ))
+            }),
+            Source::Null => Ok(new_null_array(field.data_type(), batch.num_rows())),
         })
         .collect::<Result<_>>()?;
     RecordBatch::try_new(schema.clone(), arrays).map_err(err)
+}
+
+/// The live rows of the snapshot `manifests` list (a table's current one), a batch at a time,
+/// each laid out as the table's current schema: position deletes applied, a column a file
+/// predates read as nulls. For a reader that compares the rows, as `sync verify` does; read
+/// through `files` (local, or an object store), with compaction's read-ahead. Returns the
+/// schema the batches have.
+pub fn for_each_live_batch<F: TableFiles>(
+    files: &F,
+    metadata: &serde_json::Value,
+    manifests: &[ManifestFileEntry],
+    each: impl FnMut(RecordBatch) -> Result<()>,
+) -> Result<SchemaRef> {
+    for_each_live_batch_where(files, metadata, manifests, |_| true, each)
+}
+
+/// [`for_each_live_batch`] of only the data files `keep` takes, by their manifest entries: a
+/// reader that wants some partitions, or rows past some bound, skips the files whose
+/// partition values or column bounds (`lower_bounds`, `upper_bounds`) rule them out, without
+/// opening them. A file it keeps is read whole: `keep` prunes files, not rows.
+pub fn for_each_live_batch_where<F: TableFiles>(
+    files: &F,
+    metadata: &serde_json::Value,
+    manifests: &[ManifestFileEntry],
+    keep: impl Fn(&ManifestEntry) -> bool,
+    mut each: impl FnMut(RecordBatch) -> Result<()>,
+) -> Result<SchemaRef> {
+    let ice_fields = table_fields(metadata)?;
+    let schema = arrow_schema_for(&ice_fields)?;
+    let identity = identity_partitions(metadata);
+    let names = FileNames::of(metadata, &ice_fields)?;
+    let live = crate::merge::live_files_of(files, manifests)?;
+    let mut deletes = live.deletes;
+    let entries: Vec<(ManifestEntry, Vec<u64>)> = live
+        .data
+        .into_iter()
+        .filter(|e| keep(e))
+        .map(|e| {
+            let deleted = deletes.remove(&e.file_path).unwrap_or_default();
+            (e, deleted)
+        })
+        .collect();
+    let inputs: Vec<(&str, Option<u64>)> = entries
+        .iter()
+        .map(|(e, _)| (e.file_path.as_str(), u64::try_from(e.file_size).ok()))
+        .collect();
+    read_ahead(files, &inputs, &all_columns, READ_AHEAD_BYTES, |i, file| {
+        let (entry, deleted) = &entries[i];
+        let path = entry.file_path.as_str();
+        let columns = column_map(
+            file.schema(),
+            &ice_fields,
+            &names,
+            Some((&identity, entry)),
+            path,
+        )?;
+        let (mut pos, mut next) = (0u64, 0usize);
+        while let Some(group) = file.next_group()? {
+            for batch in group {
+                let batch = batch.map_err(|e| batch_err(path, e))?;
+                let n = batch.num_rows();
+                let (batch, _) = drop_deleted(&batch, pos, deleted, &mut next, &[])?;
+                pos += n as u64;
+                if batch.num_rows() > 0 {
+                    each(conform(&batch, &schema, &columns, path)?)?;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(schema)
+}
+
+/// [`for_each_live_batch`] of a local table's current snapshot.
+pub fn for_each_live_batch_local(
+    table_dir: impl AsRef<Path>,
+    each: impl FnMut(RecordBatch) -> Result<()>,
+) -> Result<SchemaRef> {
+    let dir = table_dir.as_ref();
+    let current = crate::load_current_local(dir)?;
+    let files = crate::LocalTableFiles::new(dir, crate::Anchors::of(&current.metadata));
+    for_each_live_batch(&files, &current.metadata, &current.manifests, each)
 }
 
 /// Inputs for the `replace` snapshot's metadata.
@@ -579,22 +873,12 @@ fn build_replace_artifacts(b: &ReplaceBuild) -> Result<MetadataArtifacts> {
         .collect();
     let kept: Vec<DataFileMeta> = b.kept.iter().map(ManifestEntry::file_meta).collect();
     let removed: Vec<DataFileMeta> = b.removed.iter().map(ManifestEntry::file_meta).collect();
-    let carried = |status, e: &ManifestEntry, file| EntryOut {
-        status,
-        snapshot_id: match status {
-            EntryStatus::Existing => e.snapshot_id.unwrap_or(snapshot_id),
-            _ => snapshot_id,
-        },
-        sequence_number: e.sequence_number,
-        file_sequence_number: e.file_sequence_number,
-        file,
-    };
     let mut entries: Vec<EntryOut> = Vec::new();
     entries.extend(
         b.kept
             .iter()
             .zip(&kept)
-            .map(|(e, f)| carried(EntryStatus::Existing, e, f)),
+            .map(|(e, f)| e.carried(EntryStatus::Existing, f, snapshot_id)),
     );
     entries.extend(added.iter().map(|file| EntryOut {
         status: EntryStatus::Added,
@@ -602,12 +886,15 @@ fn build_replace_artifacts(b: &ReplaceBuild) -> Result<MetadataArtifacts> {
         sequence_number: None,
         file_sequence_number: None,
         file,
+        format: "PARQUET",
+        content: 0,
+        equality_ids: &[],
     }));
     entries.extend(
         b.removed
             .iter()
             .zip(&removed)
-            .map(|(e, f)| carried(EntryStatus::Deleted, e, f)),
+            .map(|(e, f)| e.carried(EntryStatus::Deleted, f, snapshot_id)),
     );
     let manifest_bytes = avro::write_manifest_entries(
         &entries,
@@ -615,7 +902,7 @@ fn build_replace_artifacts(b: &ReplaceBuild) -> Result<MetadataArtifacts> {
         &schema_json,
         ManifestContent::Data,
         *Uuid::new_v4().as_bytes(),
-    );
+    )?;
     let manifest_key = format!("metadata/{}-m0.avro", Uuid::new_v4());
 
     let rows = |es: &[ManifestEntry]| -> i64 { es.iter().map(|e| e.record_count).sum() };
@@ -657,7 +944,7 @@ fn build_replace_artifacts(b: &ReplaceBuild) -> Result<MetadataArtifacts> {
             .removed_deletes
             .iter()
             .zip(&metas)
-            .map(|(e, f)| carried(EntryStatus::Deleted, e, f))
+            .map(|(e, f)| e.carried(EntryStatus::Deleted, f, snapshot_id))
             .collect();
         let bytes = avro::write_manifest_entries(
             &entries,
@@ -665,7 +952,7 @@ fn build_replace_artifacts(b: &ReplaceBuild) -> Result<MetadataArtifacts> {
             &schema_json,
             ManifestContent::PositionDeletes,
             *Uuid::new_v4().as_bytes(),
-        );
+        )?;
         let key = format!("metadata/{}-m1.avro", Uuid::new_v4());
         manifests.push(ManifestFileEntry {
             path: join_location(b.base_location, &key),
@@ -690,13 +977,23 @@ fn build_replace_artifacts(b: &ReplaceBuild) -> Result<MetadataArtifacts> {
     let manifest_list_key = format!("metadata/snap-{snapshot_id}-1-{}.avro", Uuid::new_v4());
     let manifest_list_uri = join_location(b.base_location, &manifest_list_key);
 
+    // The delete files removed: position deletes (content 1), and another engine's equality
+    // deletes (content 2).
+    let removed_of = |content: i32| -> (i64, i64) {
+        let of = b.removed_deletes.iter().filter(|e| e.content == content);
+        (of.clone().count() as i64, of.map(|e| e.record_count).sum())
+    };
+    let (removed_position_files, removed_positions) = removed_of(1);
+    let (removed_equality_files, removed_equality_rows) = removed_of(2);
     let counts = SnapshotCounts {
         added_data_files: b.added.len() as i64,
         added_records: added_rows,
         removed_data_files: b.removed.len() as i64,
         removed_records: rows(b.removed),
-        removed_delete_files: b.removed_deletes.len() as i64,
-        removed_position_deletes: rows(b.removed_deletes),
+        removed_delete_files: removed_position_files,
+        removed_position_deletes: removed_positions,
+        removed_equality_delete_files: removed_equality_files,
+        removed_equality_deletes: removed_equality_rows,
         total_data_files: (b.kept.len() + b.added.len()) as i64,
         total_records: rows(b.kept) + added_rows,
         total_delete_files: 0,
@@ -748,8 +1045,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use arrow_array::Int64Array;
+    use arrow_array::{Array, Int64Array};
     use arrow_schema::{DataType, Field, Schema};
+
+    use crate::merge::live_files;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use shapeshift_core::Sink;
 
@@ -917,5 +1216,288 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A data file's manifest entry, of spec 0, in `partition`.
+    fn entry_in(partition: Vec<PartVal>) -> ManifestEntry {
+        ManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            content: 0,
+            file_path: "/t/data/f.parquet".into(),
+            file_format: "PARQUET".into(),
+            partition,
+            spec_id: 0,
+            record_count: 2,
+            file_size: 10,
+            value_counts: vec![],
+            null_counts: vec![],
+            lower_bounds: vec![],
+            upper_bounds: vec![],
+            equality_ids: vec![],
+        }
+    }
+
+    fn with_id(name: &str, ty: DataType, id: i32) -> Field {
+        Field::new(name, ty, true).with_metadata(
+            [("PARQUET:field_id".to_string(), id.to_string())]
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_file_that_left_out_its_partition_column_is_rewritten_with_the_partition_value() {
+        // Partitioned by identity(region): a migrated file holds `sku` and `qty` only (an
+        // int column of the table, and of the file), and its entry records region = EU.
+        let ice = |id, name: &str, ty: &str, required| IceField {
+            id,
+            name: name.into(),
+            iceberg_type: ty.into(),
+            required,
+        };
+        let fields = vec![
+            ice(1, "sku", "string", true),
+            ice(2, "region", "string", true),
+            ice(3, "qty", "int", false),
+        ];
+        let names = FileNames::new(None, &fields);
+        let file = Arc::new(Schema::new(vec![
+            with_id("sku", DataType::Utf8, 1),
+            with_id("qty", DataType::Int32, 3),
+        ]));
+        let identity: HashMap<(i32, i32), usize> = [((0, 2), 0)].into_iter().collect();
+        let entry = entry_in(vec![PartVal::Str("EU".into())]);
+        let columns = column_map(&file, &fields, &names, Some((&identity, &entry)), "f").unwrap();
+        assert!(matches!(
+            columns.as_slice(),
+            [Source::Column(0), Source::Value(PartVal::Str(r)), Source::Column(1)] if r == "EU"
+        ));
+        let batch = RecordBatch::try_new(
+            file.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "f"])),
+                Arc::new(Int32Array::from(vec![1, 3])),
+            ],
+        )
+        .unwrap();
+        let schema = arrow_schema_for(&fields).unwrap();
+        let out = conform(&batch, &schema, &columns, "f").unwrap();
+        let region = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!((region.value(0), region.value(1)), ("EU", "EU"));
+        assert_eq!(out.column(2).data_type(), &DataType::Int32);
+
+        // Without the partition (as before), the required column has nothing to come from.
+        let err = column_map(&file, &fields, &names, None, "f").err().unwrap();
+        assert!(err.to_string().contains("`region`"), "{err}");
+        // A null partition value is a null column.
+        let entry = entry_in(vec![PartVal::Null]);
+        let optional: Vec<IceField> = fields
+            .iter()
+            .map(|f| IceField {
+                required: false,
+                ..f.clone()
+            })
+            .collect();
+        let columns = column_map(&file, &optional, &names, Some((&identity, &entry)), "f").unwrap();
+        assert!(matches!(columns[1], Source::Null));
+        // Of a required field, it is refused as what it is.
+        let err = column_map(&file, &fields, &names, Some((&identity, &entry)), "f")
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("records a null partition value for the required field `region`"),
+            "{err}"
+        );
+        // A file that holds the column by its id keeps its own values.
+        let whole = Arc::new(Schema::new(vec![
+            with_id("sku", DataType::Utf8, 1),
+            with_id("region", DataType::Utf8, 2),
+            with_id("qty", DataType::Int32, 3),
+        ]));
+        let columns = column_map(&whole, &fields, &names, Some((&identity, &entry)), "f").unwrap();
+        assert!(matches!(columns[1], Source::Column(1)));
+        // A file with no ids that holds a column of the field's name: the value its partition
+        // records is read over it, as Iceberg's readers read it, a null one included.
+        let bare = Arc::new(Schema::new(vec![
+            Field::new("sku", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("qty", DataType::Int32, true),
+        ]));
+        let eu = entry_in(vec![PartVal::Str("EU".into())]);
+        let columns = column_map(&bare, &fields, &names, Some((&identity, &eu)), "f").unwrap();
+        assert!(matches!(
+            columns.as_slice(),
+            [Source::Column(0), Source::Value(PartVal::Str(r)), Source::Column(2)] if r == "EU"
+        ));
+        let columns = column_map(&bare, &optional, &names, Some((&identity, &entry)), "f").unwrap();
+        assert!(matches!(columns[1], Source::Null));
+        let err = column_map(&bare, &fields, &names, Some((&identity, &entry)), "f")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("null partition value for the required field `region`")
+                && err.contains("read over the file's column of its name"),
+            "{err}"
+        );
+        // A column of the same name and another id is another column (one dropped, and
+        // added again): not the field's.
+        let other = Arc::new(Schema::new(vec![
+            with_id("sku", DataType::Utf8, 1),
+            with_id("region", DataType::Utf8, 9),
+            with_id("qty", DataType::Int32, 3),
+        ]));
+        let columns = column_map(&other, &optional, &names, None, "f").unwrap();
+        assert!(matches!(columns[1], Source::Null));
+    }
+
+    #[test]
+    fn a_file_with_no_ids_is_read_by_the_name_mapping_after_its_partition_values() {
+        // A file imported from Hive, with no field ids: `quantity` was renamed `qty` after the
+        // import, which the name mapping records; `region` is the partition's, though the
+        // file holds a column of that name too.
+        let ice = |id, name: &str, ty: &str| IceField {
+            id,
+            name: name.into(),
+            iceberg_type: ty.into(),
+            required: false,
+        };
+        let fields = vec![
+            ice(1, "sku", "string"),
+            ice(2, "region", "string"),
+            ice(3, "qty", "int"),
+        ];
+        let mapping: HashMap<i32, Vec<String>> = [
+            (1, vec!["sku".to_string()]),
+            (2, vec!["region".to_string()]),
+            (3, vec!["quantity".to_string(), "qty".to_string()]),
+        ]
+        .into_iter()
+        .collect();
+        let names = FileNames::new(Some(mapping), &fields);
+        let file = Arc::new(Schema::new(vec![
+            Field::new("region", DataType::Utf8, true),
+            Field::new("sku", DataType::Utf8, true),
+            Field::new("quantity", DataType::Int32, true),
+        ]));
+        let identity: HashMap<(i32, i32), usize> = [((0, 2), 0)].into_iter().collect();
+        let entry = entry_in(vec![PartVal::Str("EU".into())]);
+        let columns = column_map(&file, &fields, &names, Some((&identity, &entry)), "f").unwrap();
+        assert!(matches!(
+            columns.as_slice(),
+            [Source::Column(1), Source::Value(PartVal::Str(r)), Source::Column(2)] if r == "EU"
+        ));
+        // With no mapping, a file with no ids is read by the current names: `qty` is not
+        // there.
+        let names = FileNames::new(None, &fields);
+        let columns = column_map(&file, &fields, &names, None, "f").unwrap();
+        assert!(matches!(
+            columns.as_slice(),
+            [Source::Column(1), Source::Column(0), Source::Null]
+        ));
+    }
+
+    #[test]
+    fn a_column_of_a_promoted_type_is_read_as_the_type_it_was_promoted_to() {
+        // `n` was an int and is a long now; `w` a float and a double now; `at` a timestamp in
+        // UTC its reader labels "+00:00".
+        let ice = |id, name: &str, ty: &str| IceField {
+            id,
+            name: name.into(),
+            iceberg_type: ty.into(),
+            required: false,
+        };
+        let fields = vec![
+            ice(1, "n", "long"),
+            ice(2, "w", "double"),
+            ice(3, "at", "timestamptz"),
+        ];
+        let names = FileNames::new(None, &fields);
+        let file = Arc::new(Schema::new(vec![
+            with_id("n", DataType::Int32, 1),
+            with_id("w", DataType::Float32, 2),
+            with_id(
+                "at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                3,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            file.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(7), None])),
+                Arc::new(Float32Array::from(vec![1.5, 2.0])),
+                Arc::new(TimestampMicrosecondArray::from(vec![5, 6]).with_timezone("+00:00")),
+            ],
+        )
+        .unwrap();
+        let schema = arrow_schema_for(&fields).unwrap();
+        let columns = column_map(&file, &fields, &names, None, "f").unwrap();
+        let out = conform(&batch, &schema, &columns, "f").unwrap();
+        let n = out.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!((n.value(0), n.is_null(1)), (7, true));
+        let w = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!((w.value(0), w.value(1)), (1.5, 2.0));
+        assert_eq!(out.schema(), schema);
+
+        // A change Iceberg does not allow is refused by name.
+        let fields = vec![ice(1, "n", "string")];
+        let names = FileNames::new(None, &fields);
+        let file = Arc::new(Schema::new(vec![with_id("n", DataType::Int32, 1)]));
+        let batch =
+            RecordBatch::try_new(file.clone(), vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
+        let columns = column_map(&file, &fields, &names, None, "f").unwrap();
+        let err = conform(&batch, &arrow_schema_for(&fields).unwrap(), &columns, "f")
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("column `n` is stored as Int32"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn equality_deleted_rows_drop_with_the_position_deleted_ones_and_are_counted_apart() {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batch = |from: i64| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(
+                    (from..from + 4).collect::<Vec<_>>(),
+                ))],
+            )
+            .unwrap()
+        };
+        let values = |b: &RecordBatch| -> Vec<i64> {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        };
+        // Positions 1 and 5 deleted; the equality deletes take offsets 1 and 3 of the first
+        // batch (1 already gone) and 0 of the second.
+        let deleted = [1u64, 5];
+        let mut next = 0;
+        let (out, by_eq) = drop_deleted(&batch(0), 0, &deleted, &mut next, &[1, 3]).unwrap();
+        assert_eq!((values(&out), by_eq), (vec![0, 2], 1));
+        let (out, by_eq) = drop_deleted(&batch(4), 4, &deleted, &mut next, &[0]).unwrap();
+        assert_eq!((values(&out), by_eq), (vec![6, 7], 1));
+        // Neither: the batch as it was.
+        let (out, by_eq) = drop_deleted(&batch(8), 8, &deleted, &mut next, &[]).unwrap();
+        assert_eq!((values(&out), by_eq), (vec![8, 9, 10, 11], 0));
     }
 }

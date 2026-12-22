@@ -1,0 +1,27 @@
+{
+  "type": "record",
+  "name": "Order",
+  "namespace": "shop",
+  "fields": [
+    {"name": "id", "type": "long"},
+    {"name": "customer", "type": "string"},
+    {"name": "amount", "type": "double"},
+    {"name": "placed_at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+    {"name": "ship_date", "type": ["null", {"type": "int", "logicalType": "date"}], "default": null},
+    {"name": "status", "type": {"type": "enum", "name": "Status", "symbols": ["NEW", "PAID"]}},
+    {"name": "note", "type": ["null", "string"], "default": null},
+    {"name": "payload", "type": "bytes"},
+    {"name": "price", "type": {"type": "bytes", "logicalType": "decimal", "precision": 9, "scale": 2}},
+    {"name": "big", "type": {"type": "fixed", "name": "Big", "size": 12, "logicalType": "decimal", "precision": 24, "scale": 2}},
+    {"name": "tags", "type": {"type": "array", "items": "string"}},
+    {"name": "attrs", "type": {"type": "map", "values": "long"}},
+    {"name": "address", "type": ["null", {"type": "record", "name": "Address", "fields": [
+      {"name": "city", "type": "string"},
+      {"name": "zip", "type": ["null", "string"], "default": null}
+    ]}], "default": null},
+    {"name": "local_at", "type": {"type": "long", "logicalType": "local-timestamp-micros"}},
+    {"name": "qty", "type": "int"},
+    {"name": "ratio", "type": "float"},
+    {"name": "either", "type": ["null", "string", "long"], "default": null}
+  ]
+}

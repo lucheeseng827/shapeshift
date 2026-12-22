@@ -438,9 +438,77 @@ pub fn unix_seconds(instant: &str) -> Option<f64> {
         .map(|t| t.timestamp_micros() as f64 / 1e6)
 }
 
+/// This process's own use of the machine so far, as the operating system counts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ProcessUsage {
+    /// CPU time, user and system, of every thread, in seconds.
+    pub cpu_seconds: f64,
+    /// The most resident memory the process has held, in bytes.
+    pub peak_resident_bytes: f64,
+    /// The resident memory it holds now, in bytes: Linux only (`/proc/self/statm`).
+    pub resident_bytes: Option<f64>,
+}
+
+/// [`ProcessUsage`] from `getrusage(RUSAGE_SELF)`, or `None` where there is none (not Unix, or
+/// the call failed). A run's `--metrics-file` and the console's `/metrics` report it.
+pub fn process_usage() -> Option<ProcessUsage> {
+    #[cfg(unix)]
+    {
+        // The memory now, read first: the peak getrusage reports next is then at least it.
+        let resident = resident_now();
+        // SAFETY: getrusage fills the struct it is given and reads nothing else.
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) } != 0 {
+            return None;
+        }
+        let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        // ru_maxrss is in bytes on macOS and iOS, in KiB elsewhere.
+        let peak = if cfg!(any(target_os = "macos", target_os = "ios")) {
+            u.ru_maxrss as f64
+        } else {
+            u.ru_maxrss as f64 * 1024.0
+        };
+        Some(ProcessUsage {
+            cpu_seconds: secs(u.ru_utime) + secs(u.ru_stime),
+            peak_resident_bytes: peak,
+            resident_bytes: resident,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// The resident memory now, from `/proc/self/statm` (its second field, in pages): Linux only.
+#[cfg(unix)]
+fn resident_now() -> Option<f64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: f64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf reads a constant of the system.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    (page > 0).then_some(pages * page as f64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_process_reports_its_cpu_and_its_peak_memory() {
+        // Some work, so the CPU time is not zero on a coarse clock.
+        let v: Vec<u64> = (0..2_000_000u64).map(|i| i.wrapping_mul(i)).collect();
+        assert!(v.iter().sum::<u64>() > 0);
+        let u = process_usage().expect("getrusage");
+        assert!(u.cpu_seconds > 0.0, "{u:?}");
+        // The vector alone held 16 MB.
+        assert!(u.peak_resident_bytes > 16e6, "{u:?}");
+        if cfg!(target_os = "linux") {
+            let now = u.resident_bytes.expect("/proc/self/statm");
+            assert!(now > 0.0 && now <= u.peak_resident_bytes * 1.01, "{u:?}");
+        }
+    }
 
     #[test]
     fn gauges_and_counters_are_written_in_the_text_format() {

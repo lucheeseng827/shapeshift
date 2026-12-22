@@ -1,0 +1,9 @@
+# The kit's Prometheus, as Grafana's default data source (track 04.3).
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: kit-prometheus
+    url: http://prometheus:9090
+    access: proxy
+    isDefault: true

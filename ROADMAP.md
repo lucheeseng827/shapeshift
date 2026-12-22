@@ -37,7 +37,7 @@ presented as a promise for another; run the harness yourself to compare.
 | **3 — Reach & format coverage** | Object-store output, optional zstd fat build, streaming json-array, a real benchmark suite | ✅ **shipped** — object-store output (Parquet _and_ Iceberg), the zstd fat build (`--features zstd`), streaming json-array, and the measured benchmark suite ([`benchmarks/`](./benchmarks/)) |
 | **4 — Trustworthy against a moving source** | Schema drift detection and mitigation: what the schema silently dropped, and five policies for what to do about it | ✅ **shipped** — `drift.policy` (`ignore`/`warn`/`rescue`/`quarantine`/`error`), a per-path report with the columns to add, measured at ~6% on a clean run |
 | **5 — Row-level writes** | Upsert on a key, then the hygiene and reach that make it production-grade: compaction, object-store merge, change-feed deletes | ✅ **shipped** — `--merge-on` upsert into local **and object-store** tables (0.3), **`compact`**, **`expire`** and the **commit guard** (0.4.0), commits through a REST catalog with run ids (0.5), DuckDB-verified (over S3 too); change-feed deletes (0.6) |
-| **6 — Sources, change feeds and streams** | Pull from endpoints and databases with the position in the table, apply CDC change feeds (Debezium, Flink CDC), then land Kafka topics and check batches against declared quality rules | 🟡 **0.6 shipped** sources (CSV, TSV, XML; REST, SOAP, MySQL, Postgres) and change feeds; **0.7 planned**: Kafka, quality rules, `plan`, `check` (0.8 is held as leeway) — see [Phase 6](#phase-6--sources-change-feeds-and-streams-06-shipped-07-planned) |
+| **6 — Sources, change feeds and streams** | Pull from endpoints and databases with the position in the table, apply CDC change feeds (Debezium, Flink CDC), then land Kafka topics and check batches against declared quality rules | ✅ **0.6 shipped** sources (CSV, TSV, XML; REST, SOAP, MySQL, Postgres) and change feeds; **0.7 shipped** Kafka, quality rules, `plan`, `check` and `sync` (0.8 is held as leeway) — see [Phase 6](#phase-6--sources-change-feeds-and-streams-06-and-07-shipped) |
 
 Phases 2, 3, and 4 are independent of each other and can interleave — each only depends on the v0.1
 core. Phase 5 builds on Phase 2's multi-snapshot write path. Phase 6 builds on Phase 5's
@@ -84,7 +84,9 @@ it back with an independent engine.
       and RFC3339 → timestamp; int + float in one field widen to float64; mixed scalar shapes widen
       to string; nested / array → json. `infer --no-flatten` / `--sample N` (0 = all) supported.
 - [x] The named **transform library** (value → value, applied before coercion): `lowercase`,
-      `uppercase`, `trim`, `json_encode`, `to_string`, `dollars_to_cents`, `abs`, `empty_to_null`.
+      `uppercase`, `trim`, `json_encode`, `to_string`, `dollars_to_cents`, `abs`, `empty_to_null`
+      (from 0.7 also `epoch_s`, `epoch_ms`, `epoch_us` and `epoch_ns`; see
+      [0.7](#07--kafka-quality-rules-and-checks-on-spark-and-flink-tables)).
 - [x] **Path selection**: dotted (`user.name`), optional leading `$`/`$.`, numeric segment = array
       index (`tags.0`), `$` = whole record; an unresolved path = null.
 - [x] Logical **types → Arrow → Iceberg**: bool→Boolean→boolean, int64→Int64→long,
@@ -293,7 +295,9 @@ between runs (each merge reads what it needs from the table itself).
       between partitions; additive schema evolution composes. Finding superseded rows reads only the
       key columns of existing files, and files whose manifest key bounds rule out every incoming key
       are never opened. A row an earlier merge deleted is not deleted twice, so
-      `total-position-deletes` and `inspect`'s `live-records` stay exact.
+      `total-position-deletes` and `inspect`'s `live-records` stay exact. Applies the equality
+      deletes Flink's upsert mode writes (0.7): checked against a table Iceberg's own Java writers
+      made, read back by its own reader (by hand; a copy in the tests).
 - [x] **Verified against DuckDB 2.0** by a randomized model-check
       ([`examples/merge/verify_duckdb.py`](./examples/merge/verify_duckdb.py)): six scenarios, every
       merge compared with a plain-Python model of the semantics, every snapshot time-travelled, and a
@@ -317,6 +321,9 @@ between runs (each merge reads what it needs from the table itself).
       single data manifest; kept files keep their sequence numbers, and earlier snapshots still
       time-travel. Local and object-store tables. In the DuckDB model-check after every second
       merge; after 30 merges into a 1M-row table it took a DuckDB scan from 71 ms back to 9 ms.
+      Applies the equality deletes Flink's upsert mode writes, and removes them (0.7): checked
+      against tables Iceberg's own Java writers made, read back by its own reader (by hand; a
+      copy in the tests).
 - [x] **Snapshot expiry** — `shapeshift expire`: drops snapshots older than `--older-than`
       (default 5 days) outside the newest `--retain-last`, publishes the shorter history, then
       deletes every file only they read — never a file a retained snapshot reads live, never one
@@ -365,17 +372,20 @@ between runs (each merge reads what it needs from the table itself).
       cross-kind comparisons are reported. CI holds it to DuckDB's answer for the same text.
 - [x] **Change-feed deletes** (0.6) — a `changes:` block says which field marks an insert, an
       update or a delete, so one merge applies all three; see
-      [Phase 6](#phase-6--sources-change-feeds-and-streams-06-shipped-07-planned).
+      [Phase 6](#phase-6--sources-change-feeds-and-streams-06-and-07-shipped).
 - [x] **Writing into tables other engines created** (0.5) — `deflate` and `snappy`
       manifests and a schema-driven manifest-list reader that keeps other engines' partition
       summaries, so `--append`, `--merge-on`, `compact` and `expire` work on a table PyIceberg or
       Spark made (zstd data files need `--features zstd` to be merged into or compacted).
       Checked with PyIceberg writing to the same table in between, DuckDB and PyIceberg reading
-      every step.
+      every step. From 0.7 a spec writes another engine's `int`, `float` and `timestamptz`
+      columns (types `int32`, `float32`, `timestamptz`), and a merge matches a row in a file
+      migrated without its partition columns: checked against tables Iceberg's own Java writers
+      made, read back by its own reader (by hand; a copy in the tests).
 
 ---
 
-## Phase 6 — Sources, change feeds and streams *(0.6 shipped; 0.7 planned)*
+## Phase 6 — Sources, change feeds and streams *(0.6 and 0.7 shipped)*
 
 Data that needs shaping rarely sits in a file already: it is behind an API, in a database, or on
 a change feed that Debezium or Flink CDC captured. 0.6 reads the first two itself and applies the
@@ -417,43 +427,76 @@ or orchestrator that runs these commands and reads their `--summary-json` and `-
       ([`examples/changes/debezium`](./examples/changes/debezium/README.md)).
 - [x] **Sources and pushes in the console** — a dataset's input may be a source, and Run now
       pulls; `serve --ingest-addr` takes records pushed to a connector and lands them in batches.
+- [x] **`shapeshift transition`, a referee for a topic copied to a new cluster** (a basic
+      version, behind its own `transition` feature; not in the lean release or image) — `check`
+      reads both sides (two clusters, over TLS and SASL, or two directories of topic dumps),
+      compares a sample of their records (preserved or translated offsets), their consumer
+      groups' positions, topic settings, and schemas (each side's registry, read over HTTP),
+      and rules `copying`, `level`, `fenced`,
+      `proven` or `diverged`. Read-only, one thread, its only state a hash-chained journal that
+      makes a long check safe to interrupt (`journal verify`). The reference is
+      [`shapeshift-transition/README.md`](./shapeshift-transition/README.md).
 
-### 0.7 — Kafka, quality rules, and checks on Spark and Flink tables
+### 0.7 — Kafka, quality rules, and checks on Spark and Flink tables *(shipped)*
 
-- [ ] **Quality rules in the spec** — a `quality:` block, evaluated on every row as it streams
-      (bounded RAM, like drift): `not_null`, `unique` on the merge key within a batch, `range`,
+- [x] **Quality rules in the spec** — a `quality:` block, evaluated on every row as it streams
+      (bounded RAM, like drift): `not_null`, `unique` on the merge key within a run (its first
+      million keys), `range`,
       `accepted_values`, `matches` (a regex), and **event-time lateness** (`max_lateness:` on a
       timestamp column). Each rule takes the same policies as drift: `warn`, `quarantine` (the
       row goes to the rejects sidecar with the rule it broke), or `error`.
-- [ ] **A quality report** — per rule: rows checked, rows failing, the first failing record and
-      example values, written to `<output>.quality.json`, returned in `--summary-json`, shown by
+- [x] **A quality report** — per rule: rows checked, rows failing, the first failing record's
+      place and value, and example values, written to `<output>.quality.json`, returned in
+      `--summary-json`, shown by
       `serve`, and recorded as a summary in the snapshot (`shapeshift.quality.*`) so the table's
       history says which batches were clean.
-- [ ] **`shapeshift plan --spec <file> --table <location>`** — what applying a changed spec to a
+- [x] **`shapeshift plan --spec <file> --table <location>`** — what applying a changed spec to a
       live table would do, before it runs: the schema after the change, partitioning, whether
       an append or merge would be accepted, and if not, why and what would work instead (a new
       table, a backfill). Stateless and read-only, so any CI can run it on a pull request that
       edits a spec.
-- [ ] **Measured** — the cost of a typical rule set on a clean 1M-row run, stated in
+- [x] **Measured** — the cost of a typical rule set on a clean 1M-row run, stated in
       [BENCHMARKS.md](./BENCHMARKS.md) the way drift's ~6% is.
-- [ ] **A Kafka source** — `shape --from kafka://<brokers>/<topic>`, a pure-Rust client in its own
+- [x] **A Kafka source** — `shape --from kafka://<brokers>/<topic>`, a pure-Rust client in its own
       crate behind a `kafka` feature (the lean binary stays as it is). A **bounded drain**: read
       from the offsets the table last committed up to `--max-records` / `--max-wait`, shape, and
       commit the rows and the new offsets (`shapeshift.source.kafka.*` in the snapshot summary) as
       one snapshot. No consumer-group state outside the table; run it in a loop or on a schedule
-      for a continuous feed. Debezium and Flink CDC topics combine with the 0.6 presets.
-- [ ] **Stream position in the report** — each run reports the offsets it read, the topic's
+      for a continuous feed. Debezium and Flink CDC topics combine with the 0.6 presets. Avro,
+      JSON Schema and Protobuf records framed with a schema registry's id are decoded, and their
+      schemas type the columns (`format: avro`, `json-schema`, `protobuf`; a schema's
+      `references` read with it: a Protobuf file's imports, the types an Avro schema names, the
+      documents a JSON Schema's `$ref`s name). **Built:** checked against Apache Kafka 3.9.2 and
+      4.4.0 by hand, TLS and SASL included; no broker runs in CI.
+- [x] **Stream position in the report** — each run reports the offsets it read, the topic's
       high-watermark when it stopped, and the lag left behind, in `--summary-json` and `serve`. A
       control plane turns those numbers into lag over time.
-- [ ] **`shapeshift check`** — the quality rules, run against an Iceberg table that *another
+      **Built:** each partition's end, the records waiting and the oldest one's age, and the
+      headroom before retention, in a `feed:` line, `--summary-json`'s `sync`, `--metrics-file`
+      and the console's `/metrics`.
+- [x] **`shapeshift check`** — the quality rules, run against an Iceberg table that *another
       engine* wrote (Spark Structured Streaming, Flink, PyIceberg): read only the data files added
       since a given snapshot, evaluate the rules, report as `shape` does, and exit non-zero on a
       breach. It reads the table and never writes it. Needs Phase 5's reading of foreign tables
-      (compressed manifests, schema-driven manifest lists); checked against tables written by Spark
-      and by Flink.
-- [ ] **Freshness and volume per check** — `check` also reports the newest event time and the rows
+      (compressed manifests, schema-driven manifest lists). **Built:** checked against tables
+      PyIceberg wrote (copy-on-write deletes and overwrites, an added column; in CI) and tables
+      Spark wrote (merge-on-read deletes and updates, compactions; by hand). The equality deletes
+      Flink's upsert mode writes are applied, checked against tables Iceberg's own Java writers
+      made, held to the rows its own reader reads (by hand; a copy in the tests).
+- [x] **Freshness and volume per check** — `check` also reports the newest event time and the rows
       added per snapshot since the last check, so a stalled or collapsing stream shows up even
       when every row passes.
+- [x] **Adding existing Parquet (`shapeshift add-files`)** — Parquet another engine wrote,
+      committed into a table in place: each file checked against the table's schema and
+      partitioning, described from its footer, and read through the table's name mapping, which
+      the run writes. Locally, in an object store, and through a REST catalog. Checked against
+      Iceberg's own reader and its own `add_files`, by hand (`examples/add_files/verify_spark.py`).
+- [x] **Epoch-unit transforms and a column `default:`** — `epoch_s`, `epoch_ms`, `epoch_us` and
+      `epoch_ns` read a count since the Unix epoch in that unit, a number or a numeric string, as
+      the instant it is, for a `timestamp`, `timestamptz` or `date` column (an integer alone is
+      still read as milliseconds). A column's `default:` fills a value that is missing or null,
+      coerced to its type and checked when the spec is read, so a record without a merge key's
+      value is replaced on the next run rather than written again.
 
 ### 0.8 — leeway
 
@@ -474,7 +517,7 @@ and the `--summary-json` document it prints ([ARCHITECTURE §14](./ARCHITECTURE.
   orchestrator (such as **dagron**) rather than growing a scheduler inside the engine.
 - **CDC log capture** — reading a database's log (WAL, binlog) to decide *which* rows changed is
   Debezium's or Flink CDC's job, not the engine's. What the engine does is apply the change feed
-  they produce, deletes included ([Phase 6](#phase-6--sources-change-feeds-and-streams-06-shipped-07-planned)),
+  they produce, deletes included ([Phase 6](#phase-6--sources-change-feeds-and-streams-06-and-07-shipped)),
   and, from 0.6, query a table by a watermark column (`source.mysql`, `source.postgres`), which
   sees what a query sees: a hard `DELETE` needs the change feed. The
   [catalog demos](./examples/catalog-demos/README.md) show watermark and CDC patterns built around it.

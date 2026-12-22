@@ -32,6 +32,24 @@ pub trait Source: Send {
     /// text. It is recorded beside the position, and a run whose source says otherwise is
     /// refused, so a table never resumes another source's position.
     fn identity(&self) -> String;
+
+    /// Once the records are drained: where the source's feed stands now, against the position
+    /// the run reached, for the report's lag and headroom ([`crate::follow`]). `None` for a
+    /// source that is not a feed (an endpoint, a database table), and the default.
+    fn head(&self) -> Result<Option<crate::follow::Head>> {
+        Ok(None)
+    }
+
+    /// The schemas the sampled records were decoded with, each once, in the order first
+    /// sampled: a schema registry's, for a Kafka record framed with its schema's id. `sampled`
+    /// says, for each record the source has handed on since it opened, in order, whether
+    /// inference sampled it (read it, and the spec's filter kept it). An inferred schema takes
+    /// its columns' types from them ([`crate::declared_columns`]). Asked once, after inference:
+    /// the source stops noting what it hands on. None for a source whose records carry no
+    /// schema of their own, and the default.
+    fn declared(&self, _sampled: &[bool]) -> Vec<crate::Declared> {
+        Vec::new()
+    }
 }
 
 /// The position to resume `source` from, out of what the table recorded for its kind: refused
@@ -354,6 +372,44 @@ impl Incremental {
     }
 }
 
+/// `source.log`: a log of sealed segments on a disk, each a file of records in order (a
+/// connector's, `serve`), read from the sequence number the table records.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LogSourceSpec {
+    /// The log's directory (`<data>/spool/<connector>/log` for a console's connector).
+    pub path: String,
+    /// Once a run has committed, the segments its position has passed and that are older than
+    /// this (`7d`, `12h`) are deleted. Absent: none is, and the log keeps every segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain: Option<String>,
+    /// Set for a rebuild's step (`shapeshift sync --into`), never in a spec: a table with no
+    /// position starts at the log's head, as a topic's rebuild starts at its end, not at its
+    /// first record. Not encoded (`serde(skip)`): a spec written out and read again has it
+    /// unset, so it is set on the spec a step runs, after the spec is read.
+    #[serde(skip)]
+    pub from_head: bool,
+}
+
+impl LogSourceSpec {
+    pub fn validate(&self) -> Result<()> {
+        if self.path.trim().is_empty() {
+            return Err(ShapeError::Spec(
+                "`source.log.path` names the log's directory".into(),
+            ));
+        }
+        if let Some(r) = &self.retain {
+            duration_ms(r).map_err(|e| ShapeError::Spec(format!("`source.log.retain`: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// How long a passed segment is kept, in milliseconds: `None` for ever.
+    pub fn retain_ms(&self) -> Result<Option<i64>> {
+        self.retain.as_deref().map(duration_ms).transpose()
+    }
+}
+
 /// A duration (`30s`, `5m`), in milliseconds.
 pub fn duration_ms(s: &str) -> Result<i64> {
     crate::changes::parse_duration_ms(s).map_err(ShapeError::Spec)
@@ -426,9 +482,8 @@ pub fn check_source_host(allowed: &[String], host: &str, port: u16) -> Result<()
         Ok(())
     } else {
         Err(ShapeError::Source(format!(
-            "the source would connect to {host}:{port}, which this run may not reach: its runner \
-             allows {} (--source-hosts)",
-            allowed.join(", ")
+            "the source would connect to {host}:{port}, which this run may not reach: it is not \
+             among the hosts its runner allows (--source-hosts)"
         )))
     }
 }
@@ -484,6 +539,15 @@ pub struct DbSourceSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict: bool,
 
+    /// Postgres (13 or later): a table of changes read up to its settled horizon. `cursor` is
+    /// the column holding each row's transaction id (`xid8`, `default pg_current_xact_id()`),
+    /// and the table's one-column primary key (its `seq`) orders the rows within one. A run
+    /// reads only rows whose transaction is below the oldest still running
+    /// (`pg_snapshot_xmin(pg_current_snapshot())`): every one of those has ended, so no row
+    /// can appear behind the position later, as a late commit does under a plain cursor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub horizon: bool,
+
     /// The largest group sharing one value a bounded run without a tiebreak reads to its end.
     /// Default 100,000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -519,7 +583,9 @@ impl DbSourceSpec {
     /// primary key is.
     pub fn rules(&self, tiebreak: bool) -> Result<crate::position::Rules> {
         Ok(crate::position::Rules {
-            strict: self.strict,
+            // Below the settled horizon a transaction's rows are final: once read whole, its id
+            // is passed for good (a bounded run stopped inside one goes on by the key).
+            strict: self.strict || self.horizon,
             ordered: true,
             tiebreak,
             lookback_ms: self.lookback.as_deref().map(duration_ms).transpose()?,
@@ -637,6 +703,34 @@ impl DbSourceSpec {
         }
         if self.max_tie == Some(0) {
             return bad(format!("`source.{k}.max_tie` must be at least 1"));
+        }
+        if self.horizon {
+            if kind != DbKind::Postgres {
+                return bad(format!(
+                    "`source.{k}.horizon` is Postgres's: MySQL has no settled horizon a query \
+                     can read"
+                ));
+            }
+            if self.table.is_none() || self.cursor.is_none() {
+                return bad(format!(
+                    "`source.{k}.horizon` reads a table of changes: name its `table`, and its \
+                     transaction id column as `cursor` (an `xid8`, `default \
+                     pg_current_xact_id()`)"
+                ));
+            }
+            if let Some((name, _)) = [
+                ("strict", self.strict),
+                ("lookback", self.lookback.is_some()),
+                ("max_tie", self.max_tie.is_some()),
+            ]
+            .iter()
+            .find(|(_, set)| *set)
+            {
+                return bad(format!(
+                    "`source.{k}.horizon` reads only what has settled, in the order of its \
+                     transaction id and then its primary key: no `{name}`"
+                ));
+            }
         }
         if let Some(l) = &self.lookback {
             duration_ms(l)?;
@@ -1034,6 +1128,26 @@ impl HttpSourceSpec {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_log_source_names_its_directory_and_keeps_segments_a_duration() {
+        use super::LogSourceSpec;
+        let spec = |retain: Option<&str>| LogSourceSpec {
+            path: "/var/lib/shapeshift/spool/c/log".into(),
+            retain: retain.map(str::to_string),
+            ..Default::default()
+        };
+        spec(None).validate().unwrap();
+        assert_eq!(spec(None).retain_ms().unwrap(), None);
+        for (r, ms) in [("7d", 7 * 86_400_000), ("12h", 12 * 3_600_000), ("0s", 0)] {
+            spec(Some(r)).validate().unwrap();
+            assert_eq!(spec(Some(r)).retain_ms().unwrap(), Some(ms), "{r}");
+        }
+        assert!(spec(Some("5x")).validate().is_err());
+        let mut no_path = spec(None);
+        no_path.path = " ".into();
+        assert!(no_path.validate().is_err());
+    }
+
+    #[test]
     fn a_source_host_is_checked_against_the_runners_list() {
         use super::check_source_host as check;
         let list: Vec<String> = ["db.internal:5432", "API.example.com", "[::1]:8443"]
@@ -1057,6 +1171,62 @@ mod tests {
             assert!(
                 e.contains("may not reach") && e.contains("--source-hosts"),
                 "{host}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_settled_horizon_is_postgres_reading_a_table_of_changes_in_its_own_order() {
+        use super::{DbKind, DbSourceSpec};
+        let spec = |url: &str| DbSourceSpec {
+            url: url.into(),
+            table: Some("orders_changes".into()),
+            cursor: Some("txid".into()),
+            horizon: true,
+            ..Default::default()
+        };
+        spec("postgres://reader@db.internal/shop")
+            .validate_as(DbKind::Postgres)
+            .unwrap();
+        let e = |s: DbSourceSpec, k: DbKind| s.validate_as(k).unwrap_err().to_string();
+        assert!(
+            e(spec("mysql://reader@db.internal/shop"), DbKind::Mysql).contains("Postgres's"),
+            "mysql"
+        );
+        // Under `horizon` a transaction read whole is passed for good: the position is strict
+        // whatever `strict` says, and only then.
+        assert!(
+            spec("postgres://reader@db.internal/shop")
+                .rules(true)
+                .unwrap()
+                .strict
+        );
+        let mut plain = spec("postgres://reader@db.internal/shop");
+        plain.horizon = false;
+        assert!(!plain.rules(true).unwrap().strict);
+        let mut no_cursor = spec("postgres://reader@db.internal/shop");
+        no_cursor.cursor = None;
+        assert!(e(no_cursor, DbKind::Postgres).contains("table of changes"));
+        let mut a_query = spec("postgres://reader@db.internal/shop");
+        a_query.table = None;
+        a_query.query = Some("select * from c where txid >= :cursor order by txid".into());
+        assert!(e(a_query, DbKind::Postgres).contains("table of changes"));
+        for (name, set) in [
+            (
+                "strict",
+                (|s: &mut DbSourceSpec| s.strict = true) as fn(&mut DbSourceSpec),
+            ),
+            ("lookback", |s: &mut DbSourceSpec| {
+                s.lookback = Some("5m".into())
+            }),
+            ("max_tie", |s: &mut DbSourceSpec| s.max_tie = Some(10)),
+        ] {
+            let mut s = spec("postgres://reader@db.internal/shop");
+            set(&mut s);
+            let m = e(s, DbKind::Postgres);
+            assert!(
+                m.contains("horizon") && m.contains(&format!("no `{name}`")),
+                "{name}: {m}"
             );
         }
     }
@@ -1194,5 +1364,596 @@ mod tests {
         ] {
             assert!(!looks_secret(n), "{n}");
         }
+    }
+}
+
+/// `source.kafka`: a topic, drained on each run from the offsets the table recorded, up to
+/// where the topic stood when the run began. The offsets are committed in the snapshot with
+/// the rows; no consumer group holds them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaSourceSpec {
+    /// Bootstrap brokers, `host:port`. One that answers is enough.
+    pub brokers: Vec<String>,
+    /// The topic. Each record's value is a JSON object, the row (`format: json`); a record the
+    /// schema registry's id frames, decoded to the row (`avro`, `json-schema`, `protobuf`); or
+    /// each record is a row as it is (`format: raw`).
+    pub topic: String,
+    /// What a record is: `json` (the default), its value a JSON object that is the row; `avro`,
+    /// `json-schema` or `protobuf`, its value framed with a schema id that `registry` resolves
+    /// (the wire format Confluent's serializers write); or `raw`, the record itself, its key,
+    /// value and headers as bytes, in a fixed schema.
+    #[serde(default, skip_serializing_if = "KafkaFormat::is_json")]
+    pub format: KafkaFormat,
+    /// The schema registry a framed record's id is looked up in: needed by `format: avro`,
+    /// `json-schema` and `protobuf`, and by no other format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<KafkaRegistry>,
+    /// Where a table with no position yet starts: `earliest` (the default) or `latest`.
+    #[serde(default, skip_serializing_if = "KafkaStart::is_earliest")]
+    pub start: KafkaStart,
+    /// TLS on every connection to the cluster. Absent: plaintext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<KafkaTls>,
+    /// Who to authenticate as, and how. Absent: no SASL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sasl: Option<KafkaSasl>,
+    /// Fields the source adds to each record, for columns to read: where it was in the topic,
+    /// its key and its timestamp. Absent: the value alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<KafkaMetadata>,
+}
+
+/// What [`KafkaSourceSpec::metadata`] adds to each record: each a field, under the name given,
+/// at the top of the record (the envelope, where a column reads it with `from: $.<name>`).
+/// A record that has a field of that name already fails the run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaMetadata {
+    /// The record's partition (an integer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
+    /// The record's offset in its partition (an integer). Within a partition, the order the
+    /// records arrived in: a version for a feed that carries none of its own, while each key
+    /// stays in one partition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<String>,
+    /// The record's key: a JSON object or array as itself, any other key as its text, a null
+    /// key as null. A key that is not UTF-8 fails the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The record's timestamp, in milliseconds since the epoch (the producer's `CreateTime`,
+    /// or the broker's under `LogAppendTime`); `-1` for a record written with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+impl KafkaMetadata {
+    /// Each field named, with what it holds.
+    pub fn fields(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("partition", &self.partition),
+            ("offset", &self.offset),
+            ("key", &self.key),
+            ("timestamp", &self.timestamp),
+        ]
+        .into_iter()
+        .filter_map(|(what, name)| name.as_deref().map(|n| (what, n)))
+        .collect()
+    }
+
+    fn validate(&self) -> Result<()> {
+        let fields = self.fields();
+        if fields.is_empty() {
+            return Err(ShapeError::Spec(
+                "`source.kafka.metadata` names no field: name one of `partition`, `offset`, \
+                 `key` and `timestamp`, or leave it out"
+                    .into(),
+            ));
+        }
+        for (i, (what, name)) in fields.iter().enumerate() {
+            // One field at the top of the record, that a `from: $.<name>` path reaches as it
+            // is: a dot would be read as a path, a `$` as the envelope.
+            let mut chars = name.chars();
+            let plain = chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !plain {
+                return Err(ShapeError::Spec(format!(
+                    "`source.kafka.metadata.{what}` is `{name}`: a field's name is letters, \
+                     digits and `_`, not starting with a digit"
+                )));
+            }
+            if let Some((other, _)) = fields[..i].iter().find(|(_, n)| n == name) {
+                return Err(ShapeError::Spec(format!(
+                    "`source.kafka.metadata.{other}` and `.{what}` both name `{name}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// TLS on a Kafka connection: the server's certificate is checked against the bundled public
+/// roots, and the CA certificates in `ca_file` when it is given (a private CA, MSK's, a
+/// test's).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaTls {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
+}
+
+/// SASL on a Kafka connection. The password is read from the environment variable
+/// `password_env` names, never written in a spec; the username is `username`, or read from
+/// `username_env` (an API key, say).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaSasl {
+    pub mechanism: KafkaMechanism,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_env: Option<String>,
+    pub password_env: String,
+}
+
+/// A SASL mechanism a Kafka broker offers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum KafkaMechanism {
+    /// The password sent as it is: only under TLS.
+    #[serde(rename = "plain")]
+    Plain,
+    #[serde(rename = "scram-sha-256")]
+    ScramSha256,
+    #[serde(rename = "scram-sha-512")]
+    ScramSha512,
+}
+
+impl KafkaSasl {
+    fn validate(&self, at: &str) -> Result<()> {
+        match (&self.username, &self.username_env) {
+            (Some(_), Some(_)) => Err(ShapeError::Spec(format!(
+                "`{at}` names a `username` and a `username_env`: one or the other"
+            ))),
+            (None, None) => Err(ShapeError::Spec(format!(
+                "`{at}` needs a `username`, or a `username_env` that holds one"
+            ))),
+            _ if self.password_env.is_empty() => Err(ShapeError::Spec(format!(
+                "`{at}.password_env` names no variable"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What a Kafka source reads a record as ([`KafkaSourceSpec::format`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum KafkaFormat {
+    /// The value is a JSON object, and it is the row. A record with no value (a tombstone)
+    /// is skipped.
+    #[default]
+    Json,
+    /// The record is the row, in the columns [`KafkaFormat::RAW_COLUMNS`] names: where it was,
+    /// its timestamp, its key and value as bytes, and its headers. A tombstone is kept, its
+    /// value null. Offsets that retention let go before the run read them are recorded as a
+    /// hole, and the run goes on from what the topic still holds.
+    Raw,
+    /// The value is an Avro datum framed with its writer schema's id (a zero byte, then the id
+    /// in four bytes, big-endian), the schema [`KafkaSourceSpec::registry`] gives for that id;
+    /// the datum, a record, is the row. A tombstone is skipped.
+    Avro,
+    /// The value is a JSON object framed as `avro`'s is, with a JSON Schema's id: the object
+    /// is the row, and the schema gives its columns' types. A tombstone is skipped.
+    #[serde(rename = "json-schema")]
+    JsonSchema,
+    /// The value is a Protobuf message framed as `avro`'s is, then the message indexes that say
+    /// which message of the schema's `.proto` file it is: the message is the row, and its
+    /// declaration gives its columns' types. A tombstone is skipped.
+    Protobuf,
+}
+
+impl KafkaFormat {
+    /// The columns of a `raw` record: name, type, and whether every record has a value.
+    pub const RAW_COLUMNS: [(&'static str, crate::ColumnType, bool); 6] = [
+        ("partition", crate::ColumnType::Int64, true),
+        ("offset", crate::ColumnType::Int64, true),
+        ("timestamp_ms", crate::ColumnType::Int64, true),
+        ("key", crate::ColumnType::Binary, false),
+        ("value", crate::ColumnType::Binary, false),
+        ("headers", crate::ColumnType::Json, true),
+    ];
+
+    pub fn is_json(&self) -> bool {
+        *self == KafkaFormat::Json
+    }
+
+    /// Whether a record is framed with a schema id the registry resolves.
+    pub fn is_registered(&self) -> bool {
+        matches!(
+            self,
+            KafkaFormat::Avro | KafkaFormat::JsonSchema | KafkaFormat::Protobuf
+        )
+    }
+
+    /// The name a spec gives it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            KafkaFormat::Json => "json",
+            KafkaFormat::Raw => "raw",
+            KafkaFormat::Avro => "avro",
+            KafkaFormat::JsonSchema => "json-schema",
+            KafkaFormat::Protobuf => "protobuf",
+        }
+    }
+}
+
+/// A schema registry, as `source.kafka.registry` names it: the API Confluent's Schema Registry
+/// serves (which Karapace, Redpanda and Apicurio's compatibility API mean to serve too; only
+/// that API's answers are tested). Only read: a schema by its id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaRegistry {
+    /// `https://host[:port][/path]`. With a credential, `http://` fails the run as it opens,
+    /// unless `--insecure-source` (the run's flag, which `validate` does not know).
+    pub url: String,
+    /// Basic auth (an API key and secret on a hosted registry): the user named or read from
+    /// `username_env`, the password from `password_env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_env: Option<String>,
+    /// A bearer token, from the variable this names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_env: Option<String>,
+    /// The CA certificates (PEM) its certificate must chain to, instead of the bundled public
+    /// roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
+    /// The topic's keys are framed with this registry's schema ids too (a registry-aware key
+    /// serializer): the key `metadata.key` adds is decoded with its schema, and a key that is
+    /// not framed fails the run. Off, a key is read as with `json`, whatever its first bytes:
+    /// a `LongSerializer`'s key starts with a zero byte too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keys: bool,
+    /// How much an Avro or Protobuf record may decode to: this many values for each byte of
+    /// it, and 16 times as many bytes of text; however short it is, 1,024 times as much.
+    /// Absent, [`KafkaRegistry::VALUES_PER_BYTE`]. A value can take no bytes (a default, an
+    /// empty message), so a few bytes could otherwise ask for millions; but a run of messages
+    /// of a wide type, each with a field or two written, is more than 64 a byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values_per_byte: Option<u32>,
+}
+
+impl KafkaRegistry {
+    /// [`KafkaRegistry::values_per_byte`] when absent: 64 values and 1,024 bytes of text for
+    /// each byte of a record, and 65,536 values and 1 MiB whatever its length.
+    pub const VALUES_PER_BYTE: u32 = 64;
+
+    /// The most [`KafkaRegistry::values_per_byte`] may be: at it, any record may decode to the
+    /// 4,194,304 values no record may pass.
+    pub const MOST_VALUES_PER_BYTE: u32 = 4096;
+
+    /// [`KafkaRegistry::values_per_byte`], or its default.
+    pub fn values_per_byte(&self) -> u32 {
+        self.values_per_byte.unwrap_or(Self::VALUES_PER_BYTE)
+    }
+
+    /// Whether it sends a credential.
+    pub fn authenticates(&self) -> bool {
+        self.password_env.is_some() || self.bearer_env.is_some()
+    }
+
+    /// The host and port its URL names (the scheme's port when it names none).
+    pub fn host_port(&self) -> Option<(String, u16)> {
+        let (scheme, rest) = self.url.split_once("://")?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let default = if scheme.eq_ignore_ascii_case("https") {
+            443
+        } else {
+            80
+        };
+        match authority.strip_prefix('[') {
+            // An IPv6 literal: `[::1]:8081`.
+            Some(v6) => {
+                let (host, after) = v6.split_once(']')?;
+                let port = match after.strip_prefix(':') {
+                    Some(p) => p.parse().ok()?,
+                    None if after.is_empty() => default,
+                    None => return None,
+                };
+                Some((host.to_string(), port))
+            }
+            None => match authority.rsplit_once(':') {
+                Some((host, p)) => Some((host.to_string(), p.parse().ok()?)),
+                None => Some((authority.to_string(), default)),
+            },
+        }
+        // `https://:8081` names a port and no host.
+        .filter(|(host, _)| !host.is_empty())
+    }
+
+    fn validate(&self) -> Result<()> {
+        let at = "`source.kafka.registry`";
+        let rest = match self.url.split_once("://") {
+            Some((scheme, rest))
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+            {
+                rest
+            }
+            _ => {
+                return Err(ShapeError::Spec(format!(
+                    "{at}.url is `{}`: an `https://` (or `http://`) URL",
+                    self.url
+                )))
+            }
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return Err(ShapeError::Spec(format!("{at}.url names no host")));
+        }
+        if authority.contains('@') {
+            return Err(ShapeError::Spec(format!(
+                "{at}.url carries a user: give it as `username` and `password_env`"
+            )));
+        }
+        // A host every reader of the URL reads the same: no `\` (which a URL parser reads as
+        // `/`), no space, no percent-encoding. The hosts a run may reach are judged by it.
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':');
+        // A `:` only before the port: `a:b:8081` is no host.
+        let one_port = |s: &str| s.matches(':').count() <= 1;
+        let host_ok = match authority.strip_prefix('[') {
+            Some(v6) => match v6.split_once(']') {
+                Some((ip, after)) => {
+                    // Empty: it has no host, below.
+                    if !ip.is_empty() && ip.parse::<std::net::Ipv6Addr>().is_err() {
+                        return Err(ShapeError::Spec(format!(
+                            "{at}.url's host `[{ip}]` is in brackets but is no IPv6 address"
+                        )));
+                    }
+                    after.chars().all(plain) && one_port(after)
+                }
+                // Not closed: it has no host and port, below.
+                None => true,
+            },
+            None => authority.chars().all(plain) && one_port(authority),
+        };
+        if !host_ok {
+            return Err(ShapeError::Spec(format!(
+                "{at}.url's host and port `{authority}` hold a character a host does not: \
+                 letters, digits, `-`, `.` and `_`, or an IPv6 literal in brackets"
+            )));
+        }
+        if rest.contains(['?', '#']) {
+            return Err(ShapeError::Spec(format!(
+                "{at}.url has a query or a fragment: the registry's base URL has neither"
+            )));
+        }
+        let Some((host, _)) = self.host_port() else {
+            return Err(ShapeError::Spec(format!(
+                "{at}.url `{}` has no host and port to reach",
+                self.url
+            )));
+        };
+        // A host whose last label is a number is an IPv4 address to a URL parser, which reads
+        // `0x7f.1` and `2130706433` as 127.0.0.1 where the hosts a run may reach would be judged
+        // on the text: only four decimal numbers say it plainly.
+        let last = host.strip_suffix('.').unwrap_or(&host).rsplit('.').next();
+        let numeric = last.is_some_and(|l| {
+            (!l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+                || l.get(..2).is_some_and(|x| x.eq_ignore_ascii_case("0x"))
+                    && l[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        if numeric && !authority.starts_with('[') && host.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(ShapeError::Spec(format!(
+                "{at}.url's host `{host}` reads as a number, which URL parsers take for an IPv4 \
+                 address in forms that differ (`0x7f.1`, `2130706433`): write the address as four \
+                 decimal numbers (`127.0.0.1`), or a name"
+            )));
+        }
+        let user = self.username.is_some() || self.username_env.is_some();
+        if self.username.is_some() && self.username_env.is_some() {
+            return Err(ShapeError::Spec(format!(
+                "{at} names a `username` and a `username_env`: one or the other"
+            )));
+        }
+        if user && self.password_env.is_none() {
+            return Err(ShapeError::Spec(format!(
+                "{at} names a user and no `password_env` to read the password from"
+            )));
+        }
+        if self.password_env.is_some() && !user {
+            return Err(ShapeError::Spec(format!(
+                "{at}.password_env needs a `username` (or a `username_env`) to go with it"
+            )));
+        }
+        if self.bearer_env.is_some() && (user || self.password_env.is_some()) {
+            return Err(ShapeError::Spec(format!(
+                "{at} names a bearer token and basic auth: one or the other"
+            )));
+        }
+        for (field, name) in [
+            ("username_env", &self.username_env),
+            ("password_env", &self.password_env),
+            ("bearer_env", &self.bearer_env),
+        ] {
+            if name.as_deref().is_some_and(str::is_empty) {
+                return Err(ShapeError::Spec(format!("{at}.{field} names no variable")));
+            }
+        }
+        if let Some(n) = self.values_per_byte {
+            if n == 0 || n > Self::MOST_VALUES_PER_BYTE {
+                return Err(ShapeError::Spec(format!(
+                    "{at}.values_per_byte is {n}: from 1 to {} (at {0}, any record may decode \
+                     to the 4194304 values no record may pass)",
+                    Self::MOST_VALUES_PER_BYTE
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where a Kafka source with no position starts.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum KafkaStart {
+    /// Every record the topic still holds.
+    #[default]
+    Earliest,
+    /// Only what arrives after the first run.
+    Latest,
+}
+
+impl KafkaStart {
+    fn is_earliest(&self) -> bool {
+        *self == KafkaStart::Earliest
+    }
+}
+
+impl KafkaSourceSpec {
+    /// Whether `url` names a Kafka topic (`kafka://…`).
+    pub fn is_url(url: &str) -> bool {
+        url.starts_with("kafka://")
+    }
+
+    /// Read `kafka://host:port[,host:port…]/topic`.
+    pub fn from_url(url: &str) -> Result<KafkaSourceSpec> {
+        let bad = |why: &str| {
+            ShapeError::Spec(format!(
+                "`{url}`: {why}; a Kafka source is `kafka://host:port[,host:port]/topic`"
+            ))
+        };
+        let rest = url
+            .strip_prefix("kafka://")
+            .ok_or_else(|| bad("not a kafka:// URL"))?;
+        let (brokers, topic) = rest
+            .split_once('/')
+            .ok_or_else(|| bad("it names no topic"))?;
+        let spec = KafkaSourceSpec {
+            brokers: brokers
+                .split(',')
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(str::to_string)
+                .collect(),
+            topic: topic.to_string(),
+            start: KafkaStart::Earliest,
+            format: KafkaFormat::Json,
+            registry: None,
+            tls: None,
+            sasl: None,
+            metadata: None,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.brokers.is_empty() {
+            return Err(ShapeError::Spec(
+                "`source.kafka.brokers` names no broker".into(),
+            ));
+        }
+        for b in &self.brokers {
+            let port = b
+                .rsplit_once(':')
+                .and_then(|(h, p)| (!h.is_empty()).then_some(p));
+            if port.and_then(|p| p.parse::<u16>().ok()).is_none() {
+                return Err(ShapeError::Spec(format!(
+                    "`source.kafka.brokers`: `{b}` is not `host:port`"
+                )));
+            }
+        }
+        // Kafka's own rule for a topic's name.
+        let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+        if self.topic.is_empty() || self.topic.len() > 249 || !self.topic.chars().all(ok) {
+            return Err(ShapeError::Spec(format!(
+                "`source.kafka.topic`: `{}` is not a topic name (letters, digits, `.`, `_` and \
+                 `-`, at most 249)",
+                self.topic
+            )));
+        }
+        if let Some(sasl) = &self.sasl {
+            sasl.validate("source.kafka.sasl")?;
+        }
+        match (&self.registry, self.format.is_registered()) {
+            (Some(r), true) => {
+                r.validate()?;
+                if r.keys && !self.metadata.as_ref().is_some_and(|m| m.key.is_some()) {
+                    return Err(ShapeError::Spec(
+                        "`source.kafka.registry.keys` decodes the key `metadata.key` adds: name \
+                         its field (`metadata: { key: kafka_key }`), or leave `keys` out"
+                            .into(),
+                    ));
+                }
+                if r.values_per_byte.is_some() && self.format == KafkaFormat::JsonSchema {
+                    return Err(ShapeError::Spec(
+                        "`source.kafka.registry.values_per_byte` bounds what an Avro or \
+                         Protobuf record decodes to; a `json-schema` record is the JSON it is: \
+                         leave it out"
+                            .into(),
+                    ));
+                }
+            }
+            (None, true) => {
+                return Err(ShapeError::Spec(format!(
+                    "`source.kafka.format: {}` reads each record against the schema its id \
+                     names: add `source.kafka.registry: {{ url: … }}`",
+                    self.format.as_str()
+                )))
+            }
+            (Some(_), false) => {
+                return Err(ShapeError::Spec(format!(
+                    "`source.kafka.registry` resolves the schema ids of `format: avro`, \
+                     `json-schema` or `protobuf` records; a `format: {}` record carries none: \
+                     leave it out, or set the format",
+                    self.format.as_str()
+                )))
+            }
+            (None, false) => {}
+        }
+        if let Some(m) = &self.metadata {
+            if self.format == KafkaFormat::Raw {
+                return Err(ShapeError::Spec(
+                    "`source.kafka.metadata` adds fields to a JSON record; a `format: raw` \
+                     record has its partition, offset, key and timestamp as columns already: \
+                     leave `metadata` out"
+                        .into(),
+                ));
+            }
+            m.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod kafka_spec_tests {
+    use super::*;
+
+    #[test]
+    fn a_kafka_url_names_its_brokers_and_its_topic() {
+        let s = KafkaSourceSpec::from_url("kafka://a:9092, b.example.com:9093/pg.public.orders")
+            .unwrap();
+        assert_eq!(s.brokers, vec!["a:9092", "b.example.com:9093"]);
+        assert_eq!(s.topic, "pg.public.orders");
+        assert_eq!(s.start, KafkaStart::Earliest);
+        for (url, says) in [
+            ("kafka://a:9092", "no topic"),
+            ("kafka:///orders", "no broker"),
+            ("kafka://a/orders", "host:port"),
+            ("kafka://a:9092/or ders", "not a topic name"),
+        ] {
+            let err = KafkaSourceSpec::from_url(url).unwrap_err().to_string();
+            assert!(err.contains(says), "{url}: {err}");
+        }
+        let spec: KafkaSourceSpec =
+            serde_yaml::from_str("brokers: [a:9092]\ntopic: t\nstart: latest\n").unwrap();
+        assert_eq!(spec.start, KafkaStart::Latest);
     }
 }

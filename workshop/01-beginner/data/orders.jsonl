@@ -1,0 +1,8 @@
+{"id": 1001, "customer": {"name": "Ada", "country": "GB"}, "amount": 12.50, "currency": "GBP", "ordered_at": "2026-07-13T09:15:00Z", "day": "2026-07-13", "items": ["tea", "scones"], "paid": true}
+{"id": 1002, "customer": {"name": "Grace", "country": "US"}, "amount": 3, "currency": "USD", "ordered_at": "2026-07-13T10:00:00Z", "day": "2026-07-13", "items": [], "paid": false}
+{"id": 1003, "customer": {"name": "Linus", "country": "FI"}, "amount": 99.99, "currency": "EUR", "ordered_at": "2026-07-13T11:30:00Z", "day": "2026-07-13", "items": ["keyboard"], "paid": true}
+{"id": 1004, "customer": {"name": "Margaret", "country": "US"}, "amount": 45.00, "currency": "USD", "ordered_at": "2026-07-13T12:05:00Z", "day": "2026-07-13", "items": ["manual", "pencils"], "paid": true}
+this line is not JSON: a truncated export left it here
+{"id": 1005, "customer": {"name": "Anonymous", "country": "GB"}, "amount": 7.25, "currency": "GBP", "ordered_at": "2026-07-13T13:40:00Z", "day": "2026-07-13", "items": ["cake"], "paid": true}
+{"id": 1006, "customer": {"name": "Barbara", "country": "US"}, "amount": 19.99, "currency": "USD", "ordered_at": "2026-07-13T14:10:00Z", "day": "2026-07-13", "items": ["book"], "paid": false}
+{"id": 1007, "customer": {"name": "Dennis", "country": "US"}, "amount": 18.00, "currency": "USD", "ordered_at": "2026-07-13T15:45:00Z", "day": "2026-07-13", "items": ["c", "unix"], "paid": true}

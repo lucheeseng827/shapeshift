@@ -1,0 +1,3 @@
+{"id": 1, "user": {"name": "Ada"}, "amount": 12.5}
+{"id": 2, "user": {"name": "Grace"}, "amount": "n/a"}
+{"id": 3, "user": {"name": "Linus"}, "amount": 7}

@@ -94,6 +94,27 @@ fn metrics_count_runs_and_requests_and_read_the_datasets() {
         );
     }
     assert!(text.contains("shapeshift_build_info{version=\""), "{text}");
+    // The console process, under the names every Prometheus client uses.
+    if cfg!(unix) {
+        assert!(
+            sample(&text, "process_cpu_seconds_total").unwrap() >= 0.0,
+            "{text}"
+        );
+        assert!(
+            sample(&text, "shapeshift_process_peak_memory_bytes").unwrap() > 1e6,
+            "{text}"
+        );
+        assert!(
+            sample(&text, "process_start_time_seconds").unwrap() > 1.7e9,
+            "{text}"
+        );
+    }
+    if cfg!(target_os = "linux") {
+        assert!(
+            sample(&text, "process_resident_memory_bytes").unwrap() > 1e6,
+            "{text}"
+        );
+    }
 
     // A run through the console, then a dataset with a freshness window.
     let shape = serde_json::json!({

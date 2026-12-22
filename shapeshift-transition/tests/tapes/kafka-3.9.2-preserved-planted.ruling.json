@@ -1,0 +1,95 @@
+{
+  "state": "diverged",
+  "offsets": "preserved",
+  "seed": 7,
+  "fenced": true,
+  "behind_records": 0,
+  "ranges": 4,
+  "equal_records": 119,
+  "complete": true,
+  "fewer_than_one_in": null,
+  "unverified_records": 0,
+  "findings_by_kind": {
+    "differs": 1,
+    "group_ahead": 5
+  },
+  "findings": [
+    {
+      "kind": "group_ahead",
+      "topic": "orders-435-1795919563915187324",
+      "partition": 0,
+      "old_offset": 40,
+      "new_offset": 45,
+      "records": 5,
+      "detail": "the group `billing` would skip records"
+    },
+    {
+      "kind": "differs",
+      "topic": "orders-435-1795919563915187324",
+      "partition": 0,
+      "old_offset": 30,
+      "new_offset": 30,
+      "records": 1,
+      "detail": "the value differs"
+    }
+  ],
+  "drift_unexplained_records": 0,
+  "groups": {
+    "checked": 2,
+    "reading_again_records": 0,
+    "unjudged": 0,
+    "findings": [
+      {
+        "kind": "group_ahead",
+        "topic": "orders-435-1795919563915187324",
+        "partition": 0,
+        "old_offset": 40,
+        "new_offset": 45,
+        "records": 5,
+        "detail": "the group `billing` would skip records"
+      }
+    ]
+  },
+  "schemas": {
+    "seen": 0,
+    "checked": 0,
+    "unresolved": 0,
+    "subjects": 0,
+    "subjects_unresolved": 0,
+    "findings": []
+  },
+  "settings": [],
+  "partitions": [
+    {
+      "topic": "orders-435-1795919563915187324",
+      "partition": 0,
+      "old": {
+        "start": 0,
+        "end": 60
+      },
+      "new": {
+        "start": 0,
+        "end": 60
+      },
+      "behind": 0
+    },
+    {
+      "topic": "orders-435-1795919563915187324",
+      "partition": 1,
+      "old": {
+        "start": 0,
+        "end": 60
+      },
+      "new": {
+        "start": 0,
+        "end": 60
+      },
+      "behind": 0
+    }
+  ],
+  "journal": {
+    "path": "",
+    "head": "",
+    "entries": 0
+  }
+}

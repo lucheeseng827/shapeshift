@@ -10,7 +10,11 @@ members = [
     "shapeshift-source-http",
     "shapeshift-source-mysql",
     "shapeshift-source-postgres",
+    "shapeshift-source-kafka",
+    "shapeshift-source-log",
     "shapeshift-mcp",
+    "shapeshift-kafka",
+    "shapeshift-transition",
     "shapeshift-cli",
 ]
 
@@ -21,29 +25,36 @@ members = [
 # parquet / simd-json / avro stack resolves independently of the shared workspace.
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/shapeshift"
-rust-version = "1.80"
+rust-version = "1.85"
 
 [workspace.dependencies]
 # intra-workspace
 shapeshift-core = { path = "shapeshift-core" }
 shapeshift-json = { path = "shapeshift-json" }
-shapeshift-parquet = { path = "shapeshift-parquet" }
+shapeshift-parquet = { path = "shapeshift-parquet", default-features = false }
 shapeshift-iceberg = { path = "shapeshift-iceberg" }
 shapeshift-objstore = { path = "shapeshift-objstore" }
 shapeshift-serve = { path = "shapeshift-serve" }
 shapeshift-mcp = { path = "shapeshift-mcp" }
+shapeshift-transition = { path = "shapeshift-transition" }
+shapeshift-kafka = { path = "shapeshift-kafka" }
 shapeshift-source-http = { path = "shapeshift-source-http" }
 shapeshift-source-mysql = { path = "shapeshift-source-mysql" }
 shapeshift-source-postgres = { path = "shapeshift-source-postgres" }
+shapeshift-source-kafka = { path = "shapeshift-source-kafka" }
+shapeshift-source-log = { path = "shapeshift-source-log" }
 
 # external — pinned conservatively; this workspace owns its own lock.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+# SHA-256: the transition's record digests, and the adoption's commit identity.
+sha2 = "0.10"
+md-5 = "0.11"
 thiserror = "1"
 anyhow = "1"
 tracing = "0.1"
@@ -60,21 +71,30 @@ memchr = "2"
 # pull parser with no default features (no encoding tables, no serde).
 csv = "1"
 quick-xml = "0.40"
-# Columnar core. arrow 54 to match the proven musl-static Snappy build
-# (parquet default-features=false + snap avoids the zstd/brotli C codecs). The
-# arrow-array/arrow-schema major MUST match parquet's arrow-rs major.
-arrow-array = "54"
-arrow-schema = "54"
-arrow-select = "54"
-parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
+# Columnar core. arrow 58 (it needs Rust 1.85: the workspace's `rust-version`), the major the
+# portfolio's other Arrow crates use, so a batch crosses between them as it is. The parquet
+# default-features=false + snap pin keeps the musl-static build free of the zstd/brotli C
+# codecs. The arrow-array/arrow-schema major MUST match parquet's arrow-rs major.
+arrow-array = "58"
+arrow-schema = "58"
+arrow-select = "58"
+arrow-cast = "58"
+parquet = { version = "58", default-features = false, features = ["arrow", "snap"] }
 # Compressed Avro manifests other engines write (S3): raw DEFLATE (Java's and PyIceberg's
 # default) through a pure-Rust inflater, and snappy through the `snap` parquet already links.
 # Both keep the lean binary free of C codecs.
 miniz_oxide = "0.8"
 snap = "1"
+# Zstandard frames (Kafka record batches, Avro blocks), pure Rust; and base64 (Avro and Parquet
+# bytes, SASL).
+ruzstd = "0.8"
+base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 # Byte buffers for ranged reads: parquet's ChunkReader and object_store both speak `Bytes`.
 bytes = "1"
+# Unix only, where used: a run's own CPU time and memory (shapeshift-core), and opening a file
+# without following a link or waiting on a FIFO (shapeshift-iceberg's adoption).
+libc = "0.2"
 # Date/time coercions (to_date / to_timestamp / epoch_*). No `clock` feature —
 # the engine never reads the wall clock; all time is derived from the data.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -85,6 +105,9 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 object_store = { version = "0.14", default-features = false, features = ["aws", "gcp", "azure", "fs"] }
 tokio = { version = "1", default-features = false, features = ["rt", "io-util", "fs", "net", "time"] }
 url = "2"
+# The HTTP client of the HTTP source, the console's alerts and a transition side's registry:
+# rustls with bundled roots, no async runtime. One version for the three.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [profile.release]
 opt-level = "z"

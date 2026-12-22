@@ -20,8 +20,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use arrow_array::{
-    Array, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray,
-    TimestampMicrosecondArray, UInt32Array,
+    Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array,
+    RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array,
 };
 use arrow_schema::{DataType, TimeUnit};
 use arrow_select::take::take;
@@ -37,7 +37,10 @@ fn err(e: impl std::fmt::Display) -> ShapeError {
 }
 
 /// One column's identity-partition value for a data file (all rows in the file share it).
-/// Doubles as the hash key that groups rows — NaN/`-0.0` compare by bit pattern.
+/// Doubles as the hash key that groups rows. Values compare by kind, as Iceberg's readers
+/// compare a partition tuple: an `int` and a `long` of one value are one value, and so are a
+/// `float` and the `double` it widens to (a manifest written before a column's promotion
+/// records the narrower one). Every NaN is one value; `-0.0` stays apart from `0.0`.
 #[derive(Clone, Debug)]
 pub enum PartVal {
     Null,
@@ -46,19 +49,13 @@ pub enum PartVal {
     Int(i32),
     Double(f64),
     Str(String),
+    /// An Iceberg `float`, as another engine's identity partition on one records it. Kept as
+    /// its own four bytes, so a manifest whose field is still a `float` is written back as it
+    /// was read; under a field since promoted to `double`, it is written as that `double`.
+    Float(f32),
 }
 
 impl PartVal {
-    fn disc(&self) -> u8 {
-        match self {
-            PartVal::Null => 0,
-            PartVal::Bool(_) => 1,
-            PartVal::Long(_) => 2,
-            PartVal::Int(_) => 3,
-            PartVal::Double(_) => 4,
-            PartVal::Str(_) => 5,
-        }
-    }
     /// A filesystem-safe rendering for the Hive-style `name=value` path segment.
     fn path_segment(&self) -> String {
         let raw = match self {
@@ -68,6 +65,7 @@ impl PartVal {
             PartVal::Int(n) => n.to_string(),
             PartVal::Double(d) => d.to_string(),
             PartVal::Str(s) => s.clone(),
+            PartVal::Float(f) => f.to_string(),
         };
         raw.chars()
             .map(|c| {
@@ -81,31 +79,41 @@ impl PartVal {
     }
 }
 
+/// What a partition value compares and hashes by: its kind and its value, an integer at 64
+/// bits and a float at 64 (widening a `float` is exact). All NaNs share one key.
+#[derive(PartialEq, Eq, Hash)]
+enum Logical<'a> {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Float(u64),
+    Str(&'a str),
+}
+
+impl PartVal {
+    fn logical(&self) -> Logical<'_> {
+        let float = |d: f64| Logical::Float(if d.is_nan() { f64::NAN } else { d }.to_bits());
+        match self {
+            PartVal::Null => Logical::Null,
+            PartVal::Bool(b) => Logical::Bool(*b),
+            PartVal::Long(n) => Logical::Integer(*n),
+            PartVal::Int(n) => Logical::Integer(i64::from(*n)),
+            PartVal::Double(d) => float(*d),
+            PartVal::Float(f) => float(f64::from(*f)),
+            PartVal::Str(s) => Logical::Str(s),
+        }
+    }
+}
+
 impl PartialEq for PartVal {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (PartVal::Null, PartVal::Null) => true,
-            (PartVal::Bool(a), PartVal::Bool(b)) => a == b,
-            (PartVal::Long(a), PartVal::Long(b)) => a == b,
-            (PartVal::Int(a), PartVal::Int(b)) => a == b,
-            (PartVal::Double(a), PartVal::Double(b)) => a.to_bits() == b.to_bits(),
-            (PartVal::Str(a), PartVal::Str(b)) => a == b,
-            _ => false,
-        }
+        self.logical() == other.logical()
     }
 }
 impl Eq for PartVal {}
 impl Hash for PartVal {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.disc().hash(state);
-        match self {
-            PartVal::Null => {}
-            PartVal::Bool(b) => b.hash(state),
-            PartVal::Long(n) => n.hash(state),
-            PartVal::Int(n) => n.hash(state),
-            PartVal::Double(d) => d.to_bits().hash(state),
-            PartVal::Str(s) => s.hash(state),
-        }
+        self.logical().hash(state);
     }
 }
 
@@ -121,13 +129,13 @@ pub enum Transform {
     /// `truncate(W, col)` — ints floor to a multiple of `W`; strings keep the first `W`
     /// code points. Result type: the source type.
     Truncate(u32),
-    /// Years since 1970 (date | timestamp → int).
+    /// Years since 1970 (date | timestamp | timestamptz → int).
     Year,
-    /// Months since 1970-01 (date | timestamp → int).
+    /// Months since 1970-01 (date | timestamp | timestamptz → int).
     Month,
-    /// Days since 1970-01-01 (date | timestamp → int).
+    /// Days since 1970-01-01 (date | timestamp | timestamptz → int).
     Day,
-    /// Hours since 1970-01-01T00 (timestamp → int).
+    /// Hours since 1970-01-01T00 (timestamp | timestamptz → int).
     Hour,
 }
 
@@ -157,18 +165,31 @@ impl Transform {
     /// Source types this transform accepts (Iceberg spec's applicability table).
     fn accepts(&self, source: &str) -> bool {
         match self {
+            // `int`, `float` and `timestamptz` are a spec's `int32`, `float32` and
+            // `timestamptz`, as another engine's tables declare them.
             Transform::Identity => {
                 matches!(
                     source,
-                    "boolean" | "long" | "double" | "string" | "date" | "timestamp"
+                    "boolean"
+                        | "int"
+                        | "long"
+                        | "float"
+                        | "double"
+                        | "string"
+                        | "date"
+                        | "timestamp"
+                        | "timestamptz"
                 )
             }
-            Transform::Bucket(_) => matches!(source, "long" | "string" | "date" | "timestamp"),
-            Transform::Truncate(_) => matches!(source, "long" | "string"),
+            Transform::Bucket(_) => matches!(
+                source,
+                "int" | "long" | "string" | "date" | "timestamp" | "timestamptz"
+            ),
+            Transform::Truncate(_) => matches!(source, "int" | "long" | "string"),
             Transform::Year | Transform::Month | Transform::Day => {
-                matches!(source, "date" | "timestamp")
+                matches!(source, "date" | "timestamp" | "timestamptz")
             }
-            Transform::Hour => source == "timestamp",
+            Transform::Hour => matches!(source, "timestamp" | "timestamptz"),
         }
     }
 
@@ -191,8 +212,14 @@ impl Transform {
                 };
                 PartVal::Int((hash & i32::MAX) % (*n as i32))
             }
+            // Spec: `v - (((v % W) + W) % W)`, which wraps at the type's least value as Java's
+            // does.
             Transform::Truncate(w) => match v {
-                PartVal::Long(x) => PartVal::Long(x - x.rem_euclid(*w as i64)),
+                PartVal::Long(x) => PartVal::Long(x.wrapping_sub(x.rem_euclid(*w as i64))),
+                PartVal::Int(x) => {
+                    let x = x as i64;
+                    PartVal::Int((x - x.rem_euclid(*w as i64)) as i32)
+                }
                 PartVal::Str(s) => PartVal::Str(s.chars().take(*w as usize).collect()),
                 other => unreachable!("truncate over unsupported value {other:?}"),
             },
@@ -297,6 +324,13 @@ pub struct PartitionField {
 }
 
 impl PartitionField {
+    /// Row `i`'s partition value for this field: the transform of `arr`'s value there, `arr`
+    /// being a column of the source field's own type (as the table's schema maps it to Arrow).
+    pub(crate) fn value_at(&self, arr: &dyn Array, i: usize) -> PartVal {
+        self.transform
+            .apply(part_val_at(arr, i), self.source_is_date)
+    }
+
     /// The Hive-style `name=value` path segment for a transformed value — temporal
     /// transforms render human-readable (`2026`, `2026-01`, `2026-01-14`,
     /// `2026-01-14-13`), everything else renders the raw value. Cosmetic only:
@@ -453,10 +487,12 @@ fn part_val_at(arr: &dyn Array, i: usize) -> PartVal {
     }
     match arr.data_type() {
         DataType::Boolean => PartVal::Bool(v!(BooleanArray)),
+        DataType::Int32 => PartVal::Int(v!(Int32Array)),
         DataType::Int64 => PartVal::Long(v!(Int64Array)),
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
             PartVal::Long(v!(TimestampMicrosecondArray))
         }
+        DataType::Float32 => PartVal::Float(v!(Float32Array)),
         DataType::Float64 => PartVal::Double(v!(Float64Array)),
         DataType::Date32 => PartVal::Int(v!(Date32Array)),
         DataType::Utf8 => PartVal::Str(v!(StringArray).to_string()),
@@ -852,6 +888,30 @@ mod tests {
         let t = Transform::Truncate(10);
         assert_eq!(t.apply(PartVal::Long(37), false), PartVal::Long(30));
         assert_eq!(t.apply(PartVal::Long(-1), false), PartVal::Long(-10));
+        // An `int` hashes as the long it is, and truncates to an `int`; at its least value the
+        // spec's arithmetic wraps, as Java's does.
+        assert_eq!(
+            b.apply(PartVal::Int(34), false),
+            b.apply(PartVal::Long(34), false)
+        );
+        assert_eq!(t.apply(PartVal::Int(37), false), PartVal::Int(30));
+        assert_eq!(t.apply(PartVal::Int(-1), false), PartVal::Int(-10));
+        assert_eq!(
+            t.apply(PartVal::Int(i32::MIN), false),
+            PartVal::Int(2_147_483_646)
+        );
+        assert_eq!(
+            t.apply(PartVal::Long(i64::MIN), false),
+            PartVal::Long(i64::MIN.wrapping_sub(2))
+        );
+        for (tf, source) in [
+            (Transform::Bucket(4), "int"),
+            (Transform::Bucket(4), "timestamptz"),
+            (Transform::Truncate(4), "int"),
+        ] {
+            assert!(tf.accepts(source), "{tf:?} over {source}");
+        }
+        assert!(!Transform::Truncate(4).accepts("timestamptz"));
         // truncate strings keep the first W code points (not bytes).
         let t4 = Transform::Truncate(4);
         assert_eq!(
@@ -902,6 +962,80 @@ mod tests {
         // null in → null out, for every transform.
         assert_eq!(b.apply(PartVal::Null, false), PartVal::Null);
         assert_eq!(Transform::Day.apply(PartVal::Null, false), PartVal::Null);
+    }
+
+    #[test]
+    fn a_temporal_transform_takes_a_timestamptz_columns_instant_whatever_its_zone() {
+        // A `timestamptz` column is Arrow microseconds of the instant, with a zone that only
+        // labels it: each transform reads the instant, as on a `timestamp`.
+        let fields = vec![ice("at", "timestamptz", 1)];
+        let us = 1510871468000000i64; // 2017-11-16T22:31:08Z
+        for zone in ["+00:00", "UTC", "+08:00"] {
+            let arr = TimestampMicrosecondArray::from(vec![Some(us), None]).with_timezone(zone);
+            for (expr, want) in [
+                ("year(at)", 47),
+                ("month(at)", 47 * 12 + 10),
+                ("day(at)", 17486),
+                ("hour(at)", 17486 * 24 + 22),
+            ] {
+                let p = resolve_partition_fields(&fields, &[expr.to_string()]).unwrap();
+                assert_eq!(p[0].iceberg_type, "int");
+                let at = |i| {
+                    p[0].transform
+                        .apply(part_val_at(&arr, i), p[0].source_is_date)
+                };
+                assert_eq!(at(0), PartVal::Int(want), "{expr} in {zone}");
+                assert_eq!(at(1), PartVal::Null, "{expr} of a null");
+            }
+        }
+    }
+
+    #[test]
+    fn every_partition_type_a_transform_accepts_has_its_avro_type() {
+        // Every Iceberg primitive type: each one a transform accepts, and each type a
+        // transform yields, has its own Avro type in a manifest's partition record, not the
+        // fallback (`string`'s own).
+        let all = [
+            "boolean",
+            "int",
+            "long",
+            "float",
+            "double",
+            "decimal(9,2)",
+            "date",
+            "time",
+            "timestamp",
+            "timestamptz",
+            "timestamp_ns",
+            "timestamptz_ns",
+            "string",
+            "uuid",
+            "fixed[4]",
+            "binary",
+        ];
+        let transforms = [
+            Transform::Identity,
+            Transform::Bucket(4),
+            Transform::Truncate(4),
+            Transform::Year,
+            Transform::Month,
+            Transform::Day,
+            Transform::Hour,
+        ];
+        let string = crate::avro::part_avro_type("string");
+        for t in &transforms {
+            for ty in all.iter().filter(|ty| t.accepts(ty)) {
+                let result = t.result_type(ty);
+                if result != "string" {
+                    assert_ne!(
+                        crate::avro::part_avro_type(&result),
+                        string,
+                        "{} of `{ty}` yields `{result}`",
+                        t.spec_str()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -989,8 +1123,43 @@ mod tests {
         set.insert(vec![PartVal::Str("us".into()), PartVal::Long(1)]);
         assert!(set.contains(&vec![PartVal::Str("us".into()), PartVal::Long(1)]));
         assert!(!set.contains(&vec![PartVal::Str("eu".into()), PartVal::Long(1)]));
-        // NaN keys are stable (bit-equal), so rows with a NaN partition still group.
+        // NaN keys are stable, so rows with a NaN partition still group.
         assert_eq!(PartVal::Double(f64::NAN), PartVal::Double(f64::NAN));
+    }
+
+    #[test]
+    fn a_partition_value_is_one_value_across_a_promotion_and_its_nans() {
+        use std::collections::hash_map::DefaultHasher;
+        let hash = |v: &PartVal| {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+        let same = |a: PartVal, b: PartVal| {
+            assert_eq!(a, b);
+            assert_eq!(hash(&a), hash(&b), "{a:?} and {b:?} hash apart");
+        };
+        // A manifest written before `int` became `long`, and one written after.
+        same(PartVal::Int(7), PartVal::Long(7));
+        same(PartVal::Int(-1), PartVal::Long(-1));
+        // `float` to `double`: the widened value.
+        same(PartVal::Float(1.5), PartVal::Double(1.5));
+        same(PartVal::Float(0.1), PartVal::Double(f64::from(0.1f32)));
+        // Every NaN is one value, whatever its payload, as Java's `Float.compare` has it.
+        let (a, b) = (f32::from_bits(0x7fc0_0001), f32::from_bits(0x7fc0_0002));
+        same(PartVal::Float(a), PartVal::Float(b));
+        same(PartVal::Float(a), PartVal::Double(f64::NAN));
+        same(
+            PartVal::Double(f64::from_bits(0x7ff8_0000_0000_0001)),
+            PartVal::Double(f64::NAN),
+        );
+        // Values of other kinds, or other values, are not one.
+        assert_ne!(PartVal::Float(0.1), PartVal::Double(0.1));
+        assert_ne!(PartVal::Double(0.0), PartVal::Double(-0.0));
+        assert_ne!(PartVal::Float(0.0), PartVal::Float(-0.0));
+        assert_ne!(PartVal::Long(1), PartVal::Double(1.0));
+        assert_ne!(PartVal::Long(1), PartVal::Str("1".into()));
+        assert_ne!(PartVal::Null, PartVal::Long(0));
     }
 
     #[test]

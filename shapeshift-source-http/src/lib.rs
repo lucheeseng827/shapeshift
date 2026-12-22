@@ -45,6 +45,54 @@ pub struct HttpOptions {
     pub hosts: Vec<String>,
 }
 
+/// One endpoint's JSON documents, read as a look at a system rather than as records (an
+/// engine's REST API: a Flink JobManager's). Its requests are a source's: the spec's
+/// credential, headers, timeout and retries, the caller's host list, and every request on the
+/// spec URL's origin, with the credential taken out of any message.
+pub struct JsonClient {
+    client: Client,
+}
+
+impl JsonClient {
+    /// Check the spec as a source's (its credential variables are set, plain http with one is
+    /// refused unless the options allow it). Nothing is sent yet.
+    pub fn new(spec: &HttpSourceSpec, options: HttpOptions) -> Result<JsonClient> {
+        spec.validate()?;
+        Ok(JsonClient {
+            client: Client::new(spec, &options)?,
+        })
+    }
+
+    /// The spec's URL as messages print it (no query, no user info).
+    pub fn url(&self) -> String {
+        display_url(self.client.base())
+    }
+
+    /// `GET` `path` under the spec's URL, its body as JSON; `None` for a 404 (a resource the
+    /// endpoint does not have). Any other answer that is not a success is an error.
+    pub fn get(&self, path: &str) -> Result<Option<Value>> {
+        let mut base = self.client.base().clone();
+        if !base.path().ends_with('/') {
+            let p = format!("{}/", base.path());
+            base.set_path(&p);
+        }
+        let url = self.client.join(&base, path.trim_start_matches('/'))?;
+        let page = match self.client.get_status(&url)? {
+            Ok(p) => p,
+            Err((_, 404, _)) => return Ok(None),
+            Err((u, status, body)) => {
+                return Err(self.client.scrub(client::status_error(&u, status, &body)))
+            }
+        };
+        serde_json::from_slice(&page.body).map(Some).map_err(|e| {
+            ShapeError::Source(format!(
+                "{} answered with a body that is not JSON ({e})",
+                display_url(&page.url)
+            ))
+        })
+    }
+}
+
 /// The most pages one run fetches before it fails, unless `paging.max_pages` says otherwise:
 /// a guard against an endpoint whose paging never ends.
 pub const DEFAULT_MAX_PAGES: u64 = 100_000;

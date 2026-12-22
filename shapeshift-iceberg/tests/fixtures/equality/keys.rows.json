@@ -1,0 +1,6 @@
+[
+  {"sku": "d", "region": "EU", "qty": 5, "tier": "gold"},
+  {"sku": "e", "region": "EU", "qty": 7, "tier": "std"},
+  {"sku": "b", "region": "EU", "qty": 2, "tier": "std"},
+  {"sku": "a", "region": "US", "qty": 3, "tier": "std"}
+]

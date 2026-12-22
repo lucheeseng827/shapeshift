@@ -99,9 +99,23 @@ pub struct ServeConfig {
     /// `source.postgres`). Off: a spec could name any host, and any environment variable to
     /// send it, and the console has no login, so whoever reaches it decides.
     pub allow_sources: bool,
+    /// The only hosts a pulled source may connect to (`host` or `host:port`). Empty: any host,
+    /// and a source that would send a credential the console holds is refused.
+    pub source_hosts: Vec<String>,
+    /// Credential variables a spec may name besides those named `SHAPESHIFT_…`.
+    pub allow_env: Vec<String>,
+    /// Directories a file a pulled spec names (a CA certificate, `ca_file`) may be in, besides
+    /// the data dir. Empty: the data dir only, as the console has no login and a spec could
+    /// otherwise have it read any file on this machine. Only with `allow_sources`: [`serve`]
+    /// refuses a list without it, which no spec would use.
+    pub allow_files: Vec<PathBuf>,
     /// Where `GET /metrics` is served (that path only), in the Prometheus text format, e.g.
     /// `127.0.0.1:9187`. None: no listener opens and no counter is kept.
     pub metrics_addr: Option<String>,
+    /// The object-store prefixes a connector's log may be kept under (`log_url`). Empty: none,
+    /// as the console has no login, and whoever reaches it would otherwise choose where it
+    /// writes with the store credentials it holds.
+    pub log_urls: Vec<String>,
 }
 
 impl ServeConfig {
@@ -117,7 +131,11 @@ impl ServeConfig {
             catalog_warehouse: None,
             insecure_catalog: false,
             allow_sources: false,
+            source_hosts: Vec::new(),
+            allow_env: Vec::new(),
+            allow_files: Vec::new(),
             metrics_addr: None,
+            log_urls: Vec::new(),
         }
     }
 }
@@ -131,6 +149,16 @@ struct Server {
 
 /// Start the console and serve until the process is stopped. Blocks the caller.
 pub fn serve(cfg: ServeConfig) -> Result<()> {
+    // A list of directories for pulled specs' files, where no spec may pull, would be unused:
+    // refused before anything is set up (the data dir made, the address resolved), as the CLI
+    // refuses `--allow-file` without `--allow-sources`.
+    if !cfg.allow_files.is_empty() && !cfg.allow_sources {
+        return Err(anyhow!(
+            "`allow_files` (`--allow-file`) names where a pulled source's files may be, and \
+             sources are not allowed: set `allow_sources` (`--allow-sources`) too, or leave \
+             the list out"
+        ));
+    }
     let addr: SocketAddr = cfg
         .addr
         .to_socket_addrs()
@@ -140,6 +168,36 @@ pub fn serve(cfg: ServeConfig) -> Result<()> {
 
     let ctx = Arc::new(Ctx::new(cfg.data_dir.clone())?);
     ctx.set_allow_sources(cfg.allow_sources);
+    if !cfg.log_urls.is_empty() && !cfg!(feature = "store-log") {
+        return Err(anyhow!(
+            "`log_urls` (`--log-urls`) names where a connector's log may be kept in an object \
+             store: this build has none (build the CLI with --features object_store)"
+        ));
+    }
+    ctx.set_log_urls(cfg.log_urls.clone())?;
+    // Each directory a spec's files may be in, made canonical once: one that is not a
+    // directory is refused now, rather than every file in it at each run.
+    let mut allow_files = Vec::with_capacity(cfg.allow_files.len());
+    for dir in &cfg.allow_files {
+        let canonical = dir
+            .canonicalize()
+            .ok()
+            .filter(|d| d.is_dir())
+            .ok_or_else(|| anyhow!("--allow-file {}: not a directory here", dir.display()))?;
+        allow_files.push(canonical);
+    }
+    // The data dir, made canonical once it is there (the context made it): a file a spec names
+    // is checked against this, not the path as given.
+    let data_dir = cfg
+        .data_dir
+        .canonicalize()
+        .with_context(|| format!("the data dir {}", cfg.data_dir.display()))?;
+    ctx.set_source_policy(pulled::SourcePolicy {
+        hosts: cfg.source_hosts.clone(),
+        allow_env: cfg.allow_env.clone(),
+        data_dir,
+        allow_files,
+    });
     if let Some(uri) = &cfg.catalog_uri {
         if !catalog::AVAILABLE {
             return Err(anyhow!(
@@ -279,9 +337,27 @@ pub fn serve(cfg: ServeConfig) -> Result<()> {
         );
         if !ia.ip().is_loopback() {
             eprintln!(
-                "  note     : the ingest listener speaks plain HTTP: tokens and records cross the                  network unencrypted. Put a TLS-terminating proxy in front of it, or keep it on a                  network you trust."
+                "  note     : the ingest listener speaks plain HTTP: tokens and records cross the \
+                 network unencrypted. Put a TLS-terminating proxy in front of it, or keep it on a \
+                 network you trust."
             );
         }
+    }
+    if cfg.allow_sources {
+        let reach = if cfg.source_hosts.is_empty() {
+            "any host (no --source-hosts): a source that would send a credential is refused, \
+             one without may reach any address this machine can, internal ones included"
+                .to_string()
+        } else {
+            cfg.source_hosts.join(", ")
+        };
+        eprintln!("  sources  : pulled, reaching {reach}");
+    }
+    if !cfg.log_urls.is_empty() {
+        eprintln!(
+            "  logs     : a connector's log may be kept under {}",
+            cfg.log_urls.join(", ")
+        );
     }
     if let Some(ma) = metrics_at {
         eprintln!("  metrics  : http://{ma}/metrics  (Prometheus text format)");
@@ -421,6 +497,9 @@ fn route(server: &Server, req: &Request) -> Response {
         }
         ("POST", "/api/connector/rotate") => {
             guard_json(req).unwrap_or_else(|| connectors::rotate(&server.ctx, req))
+        }
+        ("POST", "/api/connector/webhook") => {
+            guard_json(req).unwrap_or_else(|| connectors::webhook(&server.ctx, req))
         }
         ("POST", "/api/connector/flush") => {
             guard_json(req).unwrap_or_else(|| connectors::flush(&server.ctx, req))

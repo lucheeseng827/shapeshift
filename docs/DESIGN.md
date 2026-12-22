@@ -420,7 +420,8 @@ matching `field-id`s.
 The full grammar, defaults, and edge cases are in [SPEC.md](./SPEC.md). The design-relevant summary:
 
 **Logical types** map cleanly all the way down — a deliberately small set (the scalar spine, two
-temporal types, and a `json` escape hatch) that is exactly what a JSON→columnar shaper needs:
+temporal types, a `json` escape hatch, `binary` for bytes given as base64, and three narrower types
+for the columns another engine's tables often have) that is exactly what a JSON→columnar shaper needs:
 
 | Spec type | Arrow | Iceberg |
 |---|---|---|
@@ -431,6 +432,10 @@ temporal types, and a `json` escape hatch) that is exactly what a JSON→columna
 | `date` | `Date32` (epoch-day) | `date` |
 | `timestamp` | `Timestamp(µs, no zone)` | `timestamp` (not `timestamptz`) |
 | `json` | `Utf8` | `string` (nested value as a JSON-encoded string) |
+| `binary` | `Binary` | `binary` (bytes as they are; the value arrives as base64) |
+| `int32` | `Int32` | `int` |
+| `float32` | `Float32` | `float` |
+| `timestamptz` | `Timestamp(µs, "UTC")` | `timestamptz` |
 
 **Transforms** run **before** coercion, value → value:
 
@@ -443,6 +448,7 @@ temporal types, and a `json` escape hatch) that is exactly what a JSON→columna
 | `dollars_to_cents` | number × 100 → integer |
 | `abs` | absolute value |
 | `empty_to_null` | empty string → null |
+| `epoch_s` / `epoch_ms` / `epoch_us` / `epoch_ns` | a count since the Unix epoch in that unit → the instant as RFC 3339 text, for a `timestamp`, `timestamptz` or `date` column |
 
 ---
 

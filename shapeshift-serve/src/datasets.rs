@@ -119,6 +119,13 @@ impl Datasets {
         self.dir.join(format!("{name}.json"))
     }
 
+    /// Where `d` writes, in the data dir (the datasets directory's parent).
+    fn output_path(&self, d: &Dataset) -> PathBuf {
+        self.dir
+            .parent()
+            .map_or_else(|| PathBuf::from(d.output()), |dd| dd.join(d.output()))
+    }
+
     /// Every dataset, by name. A file that does not parse is skipped (and logged), never fatal.
     pub fn list(&self) -> Vec<Dataset> {
         let mut out = Vec::new();
@@ -145,15 +152,47 @@ impl Datasets {
     }
 
     pub fn get(&self, name: &str) -> Option<Dataset> {
-        let bytes = std::fs::read(self.file(name)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.find(name).ok().flatten()
+    }
+
+    /// The dataset `name`: `None` only when there is no such file. A file that is there and
+    /// does not read (an I/O error, or JSON that does not parse) is an error, never "absent",
+    /// so a caller deciding whether it may replace the dataset is not told it is new.
+    pub fn find(&self, name: &str) -> Result<Option<Dataset>> {
+        let path = self.file(name);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let d = serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} does not parse", path.display()))?;
+        Ok(Some(d))
     }
 
     /// Validate and keep `d`, replacing a dataset of the same name (its `created_ms` kept).
-    pub fn save(&self, mut d: Dataset) -> Result<Dataset> {
+    pub fn save(&self, d: Dataset) -> Result<Dataset> {
+        self.save_with(d, false)
+    }
+
+    /// [`Datasets::save`], refused when the dataset there pulls from a source, or `d` would:
+    /// an agent's save (MCP's), the look made under the lock every save takes, so an operator
+    /// who makes the dataset a pull meanwhile is never written over.
+    pub fn save_unless_pulled(&self, d: Dataset) -> Result<Dataset> {
+        self.save_with(d, true)
+    }
+
+    fn save_with(&self, mut d: Dataset, unless_pulled: bool) -> Result<Dataset> {
         check_name(&d.name)?;
         if !d.spec_yaml.trim().is_empty() {
             let spec = DatasetSpec::parse(&d.spec_yaml).context("the spec does not parse")?;
+            // The console writes logs (a connector with `log: true`) and reads none.
+            if spec.source.log.is_some() {
+                bail!(
+                    "a log (`source.log`) is read by `shapeshift shape`: the console seals one, \
+                     from a connector made with `log: true`, and reads none"
+                );
+            }
             if crate::pulled::is_pulled(&spec.source) && !d.input_path.trim().is_empty() {
                 bail!(
                     "the spec pulls from a source, and an input file is set too: a dataset reads one \
@@ -173,6 +212,62 @@ impl Datasets {
             bail!("a freshness window must be at least one minute (or none)");
         }
         let _w = self.writing.lock().expect("datasets");
+        if unless_pulled {
+            let pulls = |d: &Dataset| -> Result<bool> {
+                if d.spec_yaml.trim().is_empty() {
+                    return Ok(false);
+                }
+                let spec = DatasetSpec::parse(&d.spec_yaml).with_context(|| {
+                    format!(
+                        "dataset `{}`: its spec does not parse, so whether it pulls cannot be said",
+                        d.name
+                    )
+                })?;
+                Ok(crate::pulled::is_pulled(&spec.source))
+            };
+            let there = self.find(&d.name)?;
+            if pulls(&d)? || there.as_ref().map(pulls).transpose()?.unwrap_or(false) {
+                bail!(
+                    "dataset `{}` pulls from a source: it is the operator's to create or change, \
+                     not this caller's",
+                    d.name
+                );
+            }
+            // It reads a file in the data dir, named as one: no absolute path, no `..`.
+            let input = std::path::Path::new(d.input_path.trim());
+            if input.is_absolute()
+                || input
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                bail!(
+                    "`{}` is not a path in the data dir: name the file relative to it, without `..`",
+                    d.input_path
+                );
+            }
+            // And loses no history: an Iceberg dataset writes onto its table (a run that
+            // replaces it would clear its snapshots), and a Parquet one, whose run writes its
+            // file whole, is not saved over a file that is there.
+            let onto = d.append
+                || (!d.spec_yaml.trim().is_empty()
+                    && DatasetSpec::parse(&d.spec_yaml).is_ok_and(|s| {
+                        !s.output.merge_on.is_empty() || s.output.overwrite.is_some()
+                    }));
+            match d.to {
+                OutputFormat::Iceberg if !onto => bail!(
+                    "dataset `{}` would replace its table each run, losing its history: this \
+                     caller's datasets append",
+                    d.name
+                ),
+                OutputFormat::Parquet if self.output_path(&d).exists() => bail!(
+                    "dataset `{}` writes a Parquet file that is there ({}), and its run would \
+                     write it over: this caller's datasets lose nothing",
+                    d.name,
+                    d.output()
+                ),
+                _ => {}
+            }
+        }
         let now = now_ms();
         d.created_ms = self.get(&d.name).map_or(now, |old| old.created_ms);
         d.updated_ms = now;
@@ -336,8 +431,16 @@ pub fn get(ctx: &Ctx, req: &Request) -> Response {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let Some(d) = ctx.datasets().get(&r.name) else {
-        return Response::error(404, format!("no dataset `{}`", r.name));
+    // Only a missing file is a 404: a client (MCP's save) reads 404 as "new, safe to create".
+    let d = match ctx.datasets().find(&r.name) {
+        Ok(Some(d)) => d,
+        Ok(None) => return Response::error(404, format!("no dataset `{}`", r.name)),
+        Err(e) => {
+            return Response::error(
+                500,
+                format!("dataset `{}` could not be read: {e:#}", r.name),
+            )
+        }
     };
     let runs = ctx.runs().list();
     let running = ctx
@@ -379,7 +482,23 @@ pub fn save(ctx: &Ctx, req: &Request) -> Response {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    match ctx.datasets().save(d) {
+    // `unless_pulled: true` (an agent's save): refused if the dataset there pulls, or this one
+    // would, looked at under the lock the save takes.
+    #[derive(Deserialize)]
+    struct Guard {
+        #[serde(default)]
+        unless_pulled: bool,
+    }
+    let guard: Guard = match parse_body(req) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let saved = if guard.unless_pulled {
+        ctx.datasets().save_unless_pulled(d)
+    } else {
+        ctx.datasets().save(d)
+    };
+    match saved {
         Ok(d) => Response::json(200, &json!({ "dataset": d, "output": d.output() })),
         Err(e) => Response::error(400, format!("{e:#}")),
     }
@@ -562,6 +681,75 @@ mod tests {
     fn run(id: &str, dataset: &str, outcome: &str, ended: i64) -> Value {
         json!({ "id": id, "dataset": dataset, "outcome": outcome,
                 "started_ms": ended - 10, "ended_ms": ended, "error": null })
+    }
+
+    #[test]
+    fn a_save_unless_pulled_never_creates_or_writes_over_a_pull() {
+        let dir = std::env::temp_dir().join(format!("ss-ds-pulled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let all = Datasets::open(&dir).unwrap();
+        let pull = |name: &str| {
+            let mut d = ds(name, None, 0);
+            d.input_path = String::new();
+            d.spec_yaml = "dataset: d\nsource: { http: { url: 'https://example.com/x' } }\noutput: { format: parquet, path: x.parquet }\n".into();
+            d
+        };
+        // The operator's pull, and an agent's plain dataset of the same name: refused.
+        all.save(pull("orders")).unwrap();
+        let e = all
+            .save_unless_pulled(ds("orders", None, 0))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("pulls from a source"), "{e}");
+        assert!(all.find("orders").unwrap().unwrap().input_path.is_empty());
+        // A new pull: refused too. A plain dataset, new or not: saved.
+        assert!(all.save_unless_pulled(pull("fresh")).is_err());
+        assert!(all.find("fresh").unwrap().is_none());
+        all.save_unless_pulled(ds("plain", None, 0)).unwrap();
+        all.save_unless_pulled(ds("plain", Some(5), 0)).unwrap();
+        assert_eq!(
+            all.find("plain").unwrap().unwrap().freshness_minutes,
+            Some(5)
+        );
+        // Nothing lost: a table replaced each run, a Parquet file there written over, and an
+        // input outside the data dir are refused.
+        let mut replacing = ds("plain", None, 0);
+        replacing.append = false;
+        let e = all.save_unless_pulled(replacing).unwrap_err().to_string();
+        assert!(e.contains("losing its history"), "{e}");
+        let mut flat = ds("flat", None, 0);
+        flat.to = OutputFormat::Parquet;
+        all.save_unless_pulled(flat.clone()).unwrap();
+        std::fs::create_dir_all(dir.join("outputs")).unwrap();
+        std::fs::write(dir.join("outputs/flat.parquet"), b"PAR1").unwrap();
+        let e = all.save_unless_pulled(flat).unwrap_err().to_string();
+        assert!(e.contains("write it over"), "{e}");
+        for bad in ["/etc/passwd", "../x.jsonl", "a/../../x.jsonl"] {
+            let mut d = ds("plain", None, 0);
+            d.input_path = bad.into();
+            assert!(all.save_unless_pulled(d).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dataset_file_that_does_not_read_is_an_error_not_an_absence() {
+        let dir = std::env::temp_dir().join(format!("ss-ds-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let all = Datasets::open(&dir).unwrap();
+        all.save(ds("kept", None, 0)).unwrap();
+        assert_eq!(all.find("kept").unwrap().unwrap().name, "kept");
+        // No file: absent.
+        assert!(all.find("never").unwrap().is_none());
+        // A file that does not parse, and one that cannot be read as a file: errors, so no
+        // caller mistakes them for a dataset it may create afresh.
+        std::fs::write(dir.join("datasets/torn.json"), "{\"name\":").unwrap();
+        std::fs::create_dir(dir.join("datasets/odd.json")).unwrap();
+        for name in ["torn", "odd"] {
+            assert!(all.find(name).is_err(), "{name}");
+            assert!(all.get(name).is_none(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

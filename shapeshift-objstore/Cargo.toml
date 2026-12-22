@@ -12,12 +12,16 @@ shapeshift-core = { workspace = true }
 shapeshift-parquet = { workspace = true }
 shapeshift-iceberg = { workspace = true }
 object_store = { workspace = true }
-tokio = { workspace = true }
+# A log in a store has a runtime with a worker of its own (`log::StoreLog`).
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 url = { workspace = true }
 uuid = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
 bytes = { workspace = true }
+# A log of sealed segments in a store (`log`): the segment names, the reader's checks, and the
+# `LogStore` it implements.
+shapeshift-source-log = { workspace = true }
 # The `Stream` trait, to hand `delete_stream` many keys at once (comes with object_store).
 futures-core = "0.3"
 # The REST catalog client (0.5). The same reqwest, with the same features, that

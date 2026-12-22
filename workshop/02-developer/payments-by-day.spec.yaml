@@ -1,0 +1,10 @@
+# Module 3: payments partitioned by day, each run rebuilding the days it writes rows to.
+dataset: payments
+where: "kind = 'payment'"
+output:
+  format: iceberg
+  path: tables/by_day
+  partition_by: ["day(at)"]
+  overwrite: partitions     # replace the partitions this run writes to; keep every other one
+columns:
+  - { name: status, type: string }   # a number in one file, a string in another: say which

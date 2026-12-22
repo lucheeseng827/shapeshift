@@ -80,8 +80,8 @@ pub enum ChangesPreset {
     DebeziumMysql,
     /// Flink's changelog JSON (`{data, op}`): `+I`, `+U`, `-D`, and `-U` skipped. It carries
     /// no version of its own, and a `-D` carries the row as it was, so a version read from
-    /// the row would make every delete stale: changes apply in arrival order, and `order_by`
-    /// is refused with this preset.
+    /// the row would make every delete stale: changes apply in arrival order, or by a version
+    /// read from the envelope (`$…`), such as the record's Kafka offset.
     FlinkCdc,
 }
 
@@ -98,6 +98,15 @@ pub struct PresetDefaults {
 }
 
 impl ChangesPreset {
+    /// Its name as a spec writes it (`changes.preset`).
+    pub fn name(self) -> &'static str {
+        match self {
+            ChangesPreset::DebeziumPostgres => "debezium-postgres",
+            ChangesPreset::DebeziumMysql => "debezium-mysql",
+            ChangesPreset::FlinkCdc => "flink-cdc",
+        }
+    }
+
     /// The settings the preset fills in.
     pub fn defaults(self) -> PresetDefaults {
         match self {
@@ -359,15 +368,6 @@ impl ChangesSpec {
             }
         }
         self.retention_ms()?;
-        if self.preset == Some(ChangesPreset::FlinkCdc) && !self.order_by.is_empty() {
-            return Err(ShapeError::Spec(
-                "`changes.order_by` with `preset: flink-cdc`: Flink's changelog carries no \
-                 version of its own, and a delete (`-D`) carries the row as it was, so a version \
-                 read from the row would make every delete stale. Drop `order_by` (changes apply \
-                 in arrival order)"
-                    .into(),
-            ));
-        }
         if self.tombstone_retention.is_some() && self.order_by.is_empty() {
             return Err(ShapeError::Spec(
                 "`changes.tombstone_retention` says how long a delete is remembered against \

@@ -1,0 +1,359 @@
+# The shapeshift lab kit. One project for every track; each service is in a profile, so a track
+# starts only what it uses. Run from shapeshift's workspace root, where its `Cargo.toml` and `workshop/`
+# are (the root of the public repository):
+#
+#   ./workshop/preflight.sh                           # tools, engine, memory
+#   ./workshop/kit/up.sh                              # the lab shell only (track 01)
+#   ./workshop/kit/up.sh s3 catalog api db            # track 02
+#   ./workshop/kit/up.sh db                           # track 03 (its modules add kafka, connect,
+#                                                     #   catalog; ./workshop/kit/stop.sh stops them)
+#   ./workshop/kit/up.sh catalog api monitoring rust  # track 04
+#   ./workshop/kit/up.sh catalog                      # track 05 (each module adds the side it
+#                                                     #   compares: db kafka connect iceberg-sink,
+#                                                     #   spark, kafka flink, kafka kafka-new)
+#   ./workshop/kit/down.sh                            # stop everything, keep nothing
+#
+# Profiles: s3 (an S3 stand-in, bucket `lake`), catalog (Apache Polaris, tables as local files),
+# api (a stub REST and SOAP service), db (Postgres 16 with TLS and logical replication, MySQL 8),
+# monitoring (Prometheus, node_exporter, Grafana) and rust (a Rust toolchain), both track 04;
+# kafka (one Kafka broker) and connect (Kafka Connect with Debezium), track 03; iceberg-sink (a
+# Connect worker with the Apache Iceberg sink), spark, flink (a session cluster) and kafka-new (a
+# second Kafka cluster), track 05. Ports are published on 127.0.0.1 only.
+name: shapeshift-lab
+
+x-lab-image: &lab-image ${SHAPESHIFT_LAB_IMAGE:-shapeshift-lab:dev}
+
+services:
+  # Every module's commands run here. /lab is your work directory (workshop/work on the host);
+  # /workshop is the workshop itself, read-only, so the data and specs are at hand.
+  lab:
+    container_name: shapeshift-lab
+    image: *lab-image
+    build:
+      context: ../..
+      dockerfile: workshop/kit/lab.Dockerfile
+    command: ["sleep", "infinity"]
+    init: true
+    working_dir: /lab
+    volumes:
+      - ../work:/lab
+      - ..:/workshop:ro
+      - warehouse:/warehouse     # the catalog's files: Polaris and the lab see one path
+      - certs:/certs:ro          # the kit's CA, for Postgres over TLS (track 02.7)
+    environment:
+      # The S3 stand-in, for an s3:// output and for DuckDB reading it back (track 02.5).
+      AWS_ACCESS_KEY_ID: lab
+      AWS_SECRET_ACCESS_KEY: lab-secret-key
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT: http://s3:9090
+      AWS_ALLOW_HTTP: "true"
+    ports:
+      - "127.0.0.1:8087:8087"   # shapeshift serve (track 01.6)
+      - "127.0.0.1:8088:8088"   # its ingest listener, for pushed records (track 03.5)
+
+  # An S3 stand-in (Adobe S3Mock): the S3 protocol, conditional puts included, so the commit
+  # guard works as on S3. It takes any access key; real S3 checks them. MinIO publishes no
+  # public image any more.
+  s3:
+    profiles: ["s3"]
+    image: docker.io/adobe/s3mock:4.7.0@sha256:468ba0b0e87f20ad54fbb6085e98c143f5bd1e384a844fa12a58535b4e39d4aa
+    environment:
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: lake
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  # Apache Polaris, an Iceberg REST catalog, keeping its tables as files under /warehouse (a
+  # volume the lab mounts at the same path). ./workshop/kit/polaris-init.sh provisions it.
+  polaris:
+    profiles: ["catalog"]
+    image: docker.io/apache/polaris:1.9.0@sha256:bc548500f5ba8e798b7f8e107ad0b8fbd5b5c6d0c5437f56c5ca101219b796d0
+    user: root
+    volumes:
+      - warehouse:/warehouse
+    environment:
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,lab-polaris-root
+      polaris.realm-context.realms: POLARIS
+      quarkus.otel.sdk.disabled: "true"
+      polaris.features."ALLOW_INSECURE_STORAGE_TYPES": "true"
+      polaris.features."SUPPORTED_CATALOG_STORAGE_TYPES": '["FILE"]'
+      polaris.readiness.ignore-severe-issues: "true"
+    ports:
+      - "127.0.0.1:8181:8181"
+
+  api:
+    profiles: ["api"]
+    image: *lab-image
+    command: ["python3", "/workshop/kit/api/stub.py"]
+    init: true
+    volumes:
+      - ..:/workshop:ro
+    environment:
+      API_TOKEN: lab-api-token
+      SOAP_USER: lab-soap
+      SOAP_PASSWORD: lab-soap-password
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  # A CA and a server certificate for Postgres (DNS name `postgres`), made once into a volume.
+  certs:
+    profiles: ["db"]
+    image: *lab-image
+    volumes:
+      - certs:/certs
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        [ -s /certs/server.crt ] && exit 0
+        cd /certs
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=shapeshift lab CA" \
+          -keyout ca.key -out ca.crt 2>/dev/null
+        openssl req -newkey rsa:2048 -nodes -subj "/CN=postgres" -keyout server.key -out server.csr 2>/dev/null
+        printf 'subjectAltName=DNS:postgres\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 3650 \
+          -extfile ext.cnf -out server.crt 2>/dev/null
+        rm -f ca.key server.csr ext.cnf ca.srl
+        chown 999:999 server.key server.crt && chmod 600 server.key && chmod 644 ca.crt server.crt
+
+  postgres:
+    profiles: ["db"]
+    image: docker.io/library/postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+    depends_on:
+      certs: { condition: service_completed_successfully }
+    command: ["postgres", "-c", "wal_level=logical", "-c", "ssl=on",
+              "-c", "ssl_cert_file=/certs/server.crt", "-c", "ssl_key_file=/certs/server.key"]
+    environment:
+      POSTGRES_USER: lab
+      POSTGRES_PASSWORD: lab-pg
+      POSTGRES_DB: shop
+    volumes:
+      - ./seed/postgres.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+      - certs:/certs:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  mysql:
+    profiles: ["db"]
+    image: docker.io/library/mysql:8.4@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
+    environment:
+      MYSQL_ROOT_PASSWORD: lab-root
+      MYSQL_USER: lab
+      MYSQL_PASSWORD: lab-my
+      MYSQL_DATABASE: shop
+    volumes:
+      - ./seed/mysql.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    ports:
+      - "127.0.0.1:3306:3306"
+
+  # One Kafka broker (KRaft: its own controller), for change feeds (track 03.2) and the Kafka
+  # source (track 03.6). Clients on the kit's network reach it as kafka:9092. A new topic gets
+  # two partitions. Nothing is kept past ./workshop/kit/down.sh.
+  kafka:
+    profiles: ["kafka"]
+    image: docker.io/apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 2
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+
+  # Kafka Connect with Debezium's connectors (track 03.2). Its REST API is connect:8083 on the
+  # kit's network. The JSON converter with schemas off writes the envelope that shapeshift's
+  # Debezium presets read.
+  connect:
+    profiles: ["connect"]
+    image: quay.io/debezium/connect:3.0.8.Final@sha256:15bf1198757acca522d3e498decbbf7a3a1e20cbf353750fdc28fe18fec4b39d
+    depends_on: [kafka]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: lab-connect
+      CONFIG_STORAGE_TOPIC: connect-configs
+      OFFSET_STORAGE_TOPIC: connect-offsets
+      STATUS_STORAGE_TOPIC: connect-status
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      # A connector's config names a password as ${env:NAME}, read here, never written in it.
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      LAB_POSTGRES_PASSWORD: lab-pg
+      LAB_MYSQL_PASSWORD: lab-my
+      HEAP_OPTS: -Xms256m -Xmx768m
+
+  # Track 05 sets other tools beside shapeshift, each in its own profile so one comparison runs at
+  # a time. Their images are the projects' own, pinned by digest, with the jars each needs added
+  # at build time, pinned by version and checked by SHA-256 (iceberg-sink/, spark/, flink/). They
+  # run as root to write to the warehouse volume, whose directories Polaris makes as root.
+
+  # A second Kafka Connect worker with the Apache Iceberg sink (track 05.2), on its own so its
+  # memory is its own. Its REST API is connect-iceberg:8083. A connector's config names the
+  # catalog's credential as ${file:/lab/.polaris.properties:credential}, read from the work
+  # directory at run time, never written in it.
+  connect-iceberg:
+    profiles: ["iceberg-sink"]
+    container_name: shapeshift-lab-connect-iceberg
+    image: shapeshift-lab-iceberg-sink:dev
+    build: ./iceberg-sink
+    user: root
+    depends_on: [kafka]
+    volumes:
+      - warehouse:/warehouse
+      - ../work:/lab:ro
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: lab-connect-iceberg
+      CONFIG_STORAGE_TOPIC: connect-iceberg-configs
+      OFFSET_STORAGE_TOPIC: connect-iceberg-offsets
+      STATUS_STORAGE_TOPIC: connect-iceberg-status
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_CONFIG_PROVIDERS: file
+      CONNECT_CONFIG_PROVIDERS_FILE_CLASS: org.apache.kafka.common.config.provider.FileConfigProvider
+      # The sink reads its control topic only when Connect hands it records or flushes offsets:
+      # with an idle topic, at the flush interval (60 s by default), so a new worker took minutes to
+      # answer its first commits. Every 5 s here.
+      OFFSET_FLUSH_INTERVAL_MS: 5000
+      HEAP_OPTS: -Xms256m -Xmx768m
+
+  # Apache Spark (track 05.3), local mode: spark-sql runs in this container, started with
+  # ./workshop/kit/exec.sh spark /opt/spark/bin/spark-sql …; it idles otherwise.
+  spark:
+    profiles: ["spark"]
+    container_name: shapeshift-lab-spark
+    image: shapeshift-lab-spark:dev
+    build: ./spark
+    user: root
+    command: ["sleep", "infinity"]
+    init: true
+    working_dir: /lab
+    volumes:
+      - warehouse:/warehouse
+      - ../work:/lab
+      - ..:/workshop:ro
+
+  # Apache Flink (track 05.4): a session cluster of one job manager (its REST API and web UI are
+  # flink-jobmanager:8081) and one task manager. flink/config.yaml is the whole configuration.
+  flink-jobmanager:
+    profiles: ["flink"]
+    container_name: shapeshift-lab-flink-jm
+    image: shapeshift-lab-flink:dev
+    build: ./flink
+    user: root
+    entrypoint: ["/opt/flink/bin/jobmanager.sh", "start-foreground"]
+    working_dir: /lab
+    volumes:
+      - ./flink/config.yaml:/opt/flink/conf/config.yaml:ro
+      - warehouse:/warehouse
+      - ../work:/lab
+      - ..:/workshop:ro
+    ports:
+      - "127.0.0.1:8081:8081"   # Flink's web UI
+
+  flink-taskmanager:
+    profiles: ["flink"]
+    container_name: shapeshift-lab-flink-tm
+    image: shapeshift-lab-flink:dev
+    build: ./flink
+    user: root
+    depends_on: [flink-jobmanager]
+    entrypoint: ["/opt/flink/bin/taskmanager.sh", "start-foreground"]
+    volumes:
+      - ./flink/config.yaml:/opt/flink/conf/config.yaml:ro
+      - warehouse:/warehouse
+
+  # A second Kafka cluster of one broker (track 05.5), the new side of a cluster move: MirrorMaker 2
+  # copies topics from kafka:9092 to kafka-new:9092. Nothing is kept past down.sh.
+  kafka-new:
+    profiles: ["kafka-new"]
+    image: docker.io/apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
+    volumes:
+      - ..:/workshop:ro
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-new:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-new:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 2
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+
+  # Monitoring (track 04.3): node_exporter reads the runs' --metrics-file files from
+  # workshop/work/metrics, Prometheus scrapes it and the console with the shipped alert rules,
+  # and Grafana shows the shipped dashboard. Nothing here is persisted.
+  node-exporter:
+    profiles: ["monitoring"]
+    image: docker.io/prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
+    command: ["--collector.disable-defaults", "--collector.textfile",
+              "--collector.textfile.directory=/work/metrics"]
+    volumes:
+      - ../work:/work:ro         # the whole work directory: reset.sh may remove metrics/
+
+  prometheus:
+    profiles: ["monitoring"]
+    image: docker.io/prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../../docs/monitoring/shapeshift.rules.yml:/etc/prometheus/rules/shapeshift.rules.yml:ro
+    ports:
+      - "127.0.0.1:9091:9090"
+
+  grafana:
+    profiles: ["monitoring"]
+    image: docker.io/grafana/grafana:13.2.7@sha256:9fd7619deb8923fc422f2183c3f82fc8dc2f668fd2b54b087336f597cfd92b0d
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: lab-grafana
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./monitoring/grafana/datasource.yaml:/etc/grafana/provisioning/datasources/kit.yaml:ro
+      - ./monitoring/grafana/dashboards.yaml:/etc/grafana/provisioning/dashboards/kit.yaml:ro
+      # Every shipped dashboard: the overview and the sync, migration, checks and performance ones
+      # (Grafana loads the .json files and leaves the rules files beside them alone).
+      - ../../docs/monitoring:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  # A Rust toolchain (track 04.6): a program of your own built on shapeshift's crates. The
+  # workspace is read-only at /src; your work directory is /lab, as in the lab shell. Enter it
+  # with ./workshop/kit/rust.sh.
+  rust:
+    profiles: ["rust"]
+    container_name: shapeshift-lab-rust
+    image: docker.io/library/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
+    command: ["sleep", "infinity"]
+    init: true
+    working_dir: /lab
+    environment:
+      CARGO_TARGET_DIR: /target
+    volumes:
+      - ../..:/src:ro
+      - ../work:/lab
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-target:/target
+
+volumes:
+  warehouse:
+  certs:
+  cargo-registry:
+  cargo-target:

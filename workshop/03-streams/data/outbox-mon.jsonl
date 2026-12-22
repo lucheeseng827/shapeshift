@@ -1,0 +1,7 @@
+{"action": "created", "at": "2026-11-02T09:00:00Z", "order": {"id": 1, "customer": "Ada", "status": "new", "amount": 12.5}}
+{"action": "created", "at": "2026-11-02T09:05:00Z", "order": {"id": 2, "customer": "Grace", "status": "new", "amount": 3.0}}
+{"action": "created", "at": "2026-11-02T09:10:00Z", "order": {"id": 3, "customer": "Linus", "status": "new", "amount": 99.99}}
+{"action": "heartbeat", "at": "2026-11-02T09:15:00Z"}
+{"action": "changed", "at": "2026-11-02T09:20:00Z", "order": {"id": 1, "customer": "Ada", "status": "paid", "amount": 12.5}}
+{"action": "removed", "at": "2026-11-02T09:25:00Z", "key": {"id": 2}}
+{"action": "changed", "at": "2026-11-02T09:30:00Z", "order": {"id": 3, "customer": "Linus", "status": "paid", "amount": 99.99}}

@@ -1,0 +1,4 @@
+{"id": 1, "region": "eu", "status": "paid", "amount": 12.5, "updated_at": "2026-11-03T08:00:00Z"}
+{"id": 4, "region": "us", "status": "pending", "amount": 45.0, "updated_at": "2026-11-03T08:30:00Z"}
+{"id": 4, "region": "us", "status": "paid", "amount": 45.0, "updated_at": "2026-11-03T09:00:00Z"}
+{"region": "us", "status": "paid", "amount": 7.0, "updated_at": "2026-11-03T09:15:00Z"}

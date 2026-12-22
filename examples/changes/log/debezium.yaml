@@ -1,0 +1,17 @@
+# The current state of a Postgres table, from the changes Debezium Server posts to a console
+# connector made with `log: true` (debezium.properties: its HTTP sink, each post signed with the
+# connector's signing secret). Each run reads on from the record its table has reached, and
+# prunes what it has passed; a change sent twice (Debezium Server's retry, or its restart from
+# its offsets) is older than the row it would replace, and leaves it as it is.
+dataset: orders
+source:
+  log:
+    path: LOG        # the connector's `log.path` in GET /api/connectors
+    retain: 1h       # keep a passed segment an hour, then prune it
+changes: { preset: debezium-postgres }   # op c/r/u/d, row: after, ordered by source.lsn
+schema: strict
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: status, type: string }
+  - { name: amount, type: int64 }
+output: { format: iceberg, path: PATH, merge_on: [id] }

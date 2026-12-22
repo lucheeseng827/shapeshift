@@ -1,0 +1,12 @@
+# Referee `orders`, copied from the old cluster to the new one, where MirrorMaker 2 named it
+# `old.orders`. The sides here are topic dumps, so it runs anywhere; for clusters, give each
+# side `brokers:` (and `tls:` / `sasl:`) instead of `dir:`.
+transition:
+  old: { dir: old }
+  new: { dir: new, prefix: old. }
+  topics: [orders]
+  # Compare 300 records, in ranges of 50 consecutive offsets.
+  sample: { records: 300, range: 50 }
+  # How long the old side's ends must hold still to count as fenced: 0s for dumps, which
+  # never move. On live clusters, longer than producers pause (30s, 2m).
+  fence_wait: 0s

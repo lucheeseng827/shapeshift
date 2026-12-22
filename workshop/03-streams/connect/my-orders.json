@@ -1,0 +1,16 @@
+{
+  "connector.class": "io.debezium.connector.mysql.MySqlConnector",
+  "database.hostname": "mysql",
+  "database.port": "3306",
+  "database.user": "lab",
+  "database.password": "${env:LAB_MYSQL_PASSWORD}",
+  "database.server.id": "184054",
+  "topic.prefix": "my",
+  "database.include.list": "shop",
+  "table.include.list": "shop.orders",
+  "schema.history.internal.kafka.bootstrap.servers": "kafka:9092",
+  "schema.history.internal.kafka.topic": "my.schema-history",
+  "tombstones.on.delete": "false",
+  "decimal.handling.mode": "string",
+  "time.precision.mode": "connect"
+}

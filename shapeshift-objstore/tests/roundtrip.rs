@@ -16,6 +16,7 @@ fn cols() -> Vec<ColumnSpec> {
             ty: ColumnType::Int64,
             transform: None,
             required: true,
+            default: None,
         },
         ColumnSpec {
             name: "amt".into(),
@@ -23,6 +24,7 @@ fn cols() -> Vec<ColumnSpec> {
             ty: ColumnType::Float64,
             transform: None,
             required: false,
+            default: None,
         },
     ]
 }
@@ -32,6 +34,8 @@ fn url_detection() {
     assert!(is_object_url("s3://bucket/k.parquet"));
     assert!(is_object_url("gs://bucket/k.parquet"));
     assert!(is_object_url("file:///tmp/x.parquet"));
+    assert!(is_object_url("file:/tmp/x.parquet"));
+    assert!(!is_object_url("file:x.parquet"));
     assert!(!is_object_url("/tmp/local.parquet"));
     assert!(!is_object_url("out.parquet"));
     assert!(!is_object_url("relative/dir/"));

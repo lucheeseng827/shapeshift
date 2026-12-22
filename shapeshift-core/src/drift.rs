@@ -268,6 +268,7 @@ impl DriftReport {
                 ty: f.suggested_type,
                 transform: None,
                 required: false,
+                default: None,
             })
             .collect()
     }

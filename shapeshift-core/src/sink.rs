@@ -30,6 +30,24 @@ pub struct SinkSummary {
     /// For a table sink given a run id: an earlier attempt of the same run had already
     /// committed `snapshot_id`, so this one committed nothing and removed what it wrote.
     pub earlier_attempt: bool,
+    /// What an overwrite of the partitions a write holds (`output.overwrite: partitions`)
+    /// removed; `None` for any other write.
+    pub overwrite: Option<OverwriteSummary>,
+}
+
+/// What a partition-scoped overwrite replaced: the partitions the write held, and the
+/// files the table had in them, which the new snapshot no longer lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverwriteSummary {
+    /// Partitions the write held, each one replaced (an unpartitioned table is one).
+    pub partitions: u64,
+    /// Data files removed, and every row they held (rows deleted earlier included).
+    pub data_files_removed: u64,
+    pub records_removed: u64,
+    /// Delete files removed with them.
+    pub delete_files_removed: u64,
+    /// Files in other partitions, kept as they were.
+    pub data_files_kept: u64,
 }
 
 /// What one merge (upsert on a key) did to the table. Every count is exact: the rows a
@@ -78,6 +96,9 @@ pub struct MergeSummary {
     pub tombstones_retired: u64,
     pub tombstones_trimmed: u64,
     pub tombstones_live: u64,
+    /// Bytes the merge wrote to disk because its key map outgrew its budget
+    /// (`SHAPESHIFT_MERGE_MEMORY`); 0 for a merge held in memory.
+    pub key_map_spilled_bytes: u64,
 }
 
 /// A columnar output target.
@@ -98,5 +119,39 @@ pub trait Sink {
             "an incremental `{kind}` source records its position in the table it writes: \
              it needs `output.format: iceberg`"
         )))
+    }
+
+    /// Properties this write's commit records about itself, in the snapshot summary: its
+    /// quality rules' counts (`shapeshift.quality.*`, from
+    /// [`crate::QualityReport::summary_properties`]), a sync step's state
+    /// (`shapeshift.sync.*`) and a raw copy's holes (`shapeshift.copy.*`, from
+    /// [`crate::Progress::copy_summary`]). Each call adds to what the write records. Called before
+    /// [`Sink::finish`]. A file has no snapshot to carry them, so it keeps none: the run's
+    /// report says the same.
+    fn set_summary(&mut self, _properties: &[(String, String)]) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The snapshot-summary keys a write may record about itself ([`Sink::set_summary`]): every
+/// table sink holds them to this one list, so a key one takes the others take too. The rest of
+/// a summary is the table's own.
+pub const SUMMARY_PREFIXES: [&str; 3] = [
+    "shapeshift.quality.",
+    "shapeshift.sync.",
+    "shapeshift.copy.",
+];
+
+/// The first of `properties` whose key is not one a write records about itself, as the
+/// error a sink refuses it with.
+pub fn refuse_summary_keys(properties: &[(String, String)]) -> Result<()> {
+    match properties
+        .iter()
+        .find(|(k, _)| !SUMMARY_PREFIXES.iter().any(|p| k.starts_with(p)))
+    {
+        Some((k, _)) => Err(crate::ShapeError::Sink(format!(
+            "`{k}` is not a property a write records about itself"
+        ))),
+        None => Ok(()),
     }
 }

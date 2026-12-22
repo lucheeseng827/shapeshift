@@ -24,6 +24,7 @@ fn batch(rows: &[Value]) -> (shapeshift_core::SchemaRef, shapeshift_core::Record
         ty,
         transform: None,
         required: false,
+        default: None,
     };
     let mut sh = Shaper::new(
         vec![

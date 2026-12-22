@@ -8,7 +8,12 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-default = []
+# `tape`: a row straight onto the tape the shaper reads (`ParquetRecords::next_tape`), which the
+# CLI asks for. On here so this crate's tests cover it. The workspace's other crates, and the
+# server, depend on this one with it off, so a crate built without the CLI does not link
+# simd-json for it (a build of the whole workspace has it on, for the CLI).
+default = ["tape"]
+tape = ["dep:simd-json"]
 # Opt-in "fat build": links the zstd C codec so `--compression zstd` works.
 # OFF by default — the lean musl-static binary stays Snappy-only (pure Rust).
 zstd = ["parquet/zstd"]
@@ -21,6 +26,12 @@ parquet = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# Parquet input (`format: parquet`): dates, times and instants as text, binary as base64. Both
+# already in this workspace's lock.
+chrono = { workspace = true }
+base64 = { workspace = true }
+# The `tape` feature's: already in this workspace's lock (shapeshift-json's lexer).
+simd-json = { workspace = true, optional = true }
 
 [dev-dependencies]
 shapeshift-core = { workspace = true }

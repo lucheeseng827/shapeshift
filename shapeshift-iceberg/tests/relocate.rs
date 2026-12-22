@@ -36,6 +36,7 @@ fn merge(dir: &Path, rows: &[Value]) {
         ty,
         transform: None,
         required: false,
+        default: None,
     };
     let mut sh = Shaper::new(
         vec![
@@ -411,6 +412,7 @@ fn a_write_that_loaded_the_table_before_a_relocation_is_a_conflict() {
             ty,
             transform: None,
             required: false,
+            default: None,
         };
         let open = || {
             let mut sh = Shaper::new(

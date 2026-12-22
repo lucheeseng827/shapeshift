@@ -1,0 +1,16 @@
+# Module 7: Postgres over TLS, checked against the kit's own CA.
+dataset: pg_orders
+source:
+  postgres:
+    url: postgres://lab@postgres/shop       # no password here: SHAPESHIFT_POSTGRES_PASSWORD
+    table: orders                           # read by its cursor and its primary key
+    cursor: updated_at
+    lookback: 5m                            # re-read rows up to 5 minutes behind the position
+    ca_file: /certs/ca.crt                  # the CA the server's certificate is checked against
+output:
+  format: iceberg
+  path: tables/pg_orders
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: amount, type: float64 }         # numeric arrives as exact text: say what it is

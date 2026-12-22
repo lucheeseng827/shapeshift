@@ -1,0 +1,6 @@
+{"data": {"id": 1, "customer": "Ada", "status": "new", "amount": 12.5}, "op": "+I"}
+{"data": {"id": 2, "customer": "Grace", "status": "new", "amount": 3.0}, "op": "+I"}
+{"data": {"id": 1, "customer": "Ada", "status": "new", "amount": 12.5}, "op": "-U"}
+{"data": {"id": 1, "customer": "Ada", "status": "paid", "amount": 12.5}, "op": "+U"}
+{"data": {"id": 2, "customer": "Grace", "status": "new", "amount": 3.0}, "op": "-D"}
+{"data": {"id": 3, "customer": "Linus", "status": "new", "amount": 99.99}, "op": "+I"}

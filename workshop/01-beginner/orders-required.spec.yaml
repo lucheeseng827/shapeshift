@@ -1,0 +1,15 @@
+# Module 4, step 3's answer: a new table, where an order must have an id.
+dataset: orders
+source:
+  format: jsonl
+output:
+  format: iceberg
+  path: tables/orders_checked
+schema: infer
+columns:
+- name: id
+  type: int64
+  required: true          # an order without an id is dropped, counted and sidecarred
+- name: amount
+  type: float64
+  required: false

@@ -1,0 +1,57 @@
+# shapeshift-transition — a referee for moving a live stream from one engine to another. It
+# reads the old and the new side through one read-only seam (`Log`), compares a sample of the
+# records, the consumer groups, the settings and the schemas, and rules: copying, level, fenced,
+# proven, or diverged. Its only state is one append-only journal file, hash-chained and synced
+# entry by entry, so a check that is killed resumes and its evidence can be verified later.
+#
+# No listener, no thread pool, no database. A side is a directory of topic dumps (`FileLog`),
+# or, with the `kafka` feature, a Kafka-compatible cluster read through shapeshift's own client
+# (`KafkaLog`). `shapeshift transition` runs it, in a build with the CLI's `transition` feature
+# (0.7, a basic version); README.md is the reference.
+[package]
+name = "shapeshift-transition"
+description = "A referee for moving a live stream to a new engine: sampled parity between two logs, with a durable, verifiable journal."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# A side can be a Kafka-compatible cluster (`brokers:`), read through shapeshift's own client.
+kafka = ["dep:shapeshift-kafka"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+# SHA-256 for record digests and the journal's chain, and base64 for the bytes in a topic
+# dump. Both are pure Rust and already in this workspace's lock.
+sha2 = { workspace = true }
+base64 = "0.22"
+# A side's schema registry, read over HTTP: the client the HTTP source and the console's
+# alerts already link (rustls with bundled roots, no async runtime).
+ureq = { workspace = true }
+# The cluster side, behind `kafka`: reads only (the client's writes are a feature not asked
+# for here).
+shapeshift-kafka = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The live tests put records on a broker to read back: the client's writes, for tests only.
+shapeshift-kafka = { workspace = true, features = ["write"] }
+# A registry over HTTPS for the registry tests: a CA and a certificate made as the test runs,
+# served by rustls (already linked, as the Kafka client's and ureq's TLS).
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# Against a real broker: skipped unless SS_KAFKA_BROKERS names one.
+[[test]]
+name = "kafka"
+required-features = ["kafka"]
+
+# Two brokers, a seeded producer and a faulty copier: skipped unless SS_KAFKA_OLD and
+# SS_KAFKA_NEW name them.
+[[test]]
+name = "rig"
+required-features = ["kafka"]

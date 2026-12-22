@@ -1,0 +1,162 @@
+{
+  "legacy-proto.bin": {
+    "id": 7,
+    "indexes": [
+      0
+    ],
+    "message": "legacy.Event",
+    "value": {
+      "count": null,
+      "deltas": [
+        -3,
+        3
+      ],
+      "ids": [
+        1,
+        -1,
+        70000
+      ],
+      "kind": null,
+      "kinds": [
+        "A",
+        "B",
+        "B"
+      ],
+      "name": "boot",
+      "raw": ""
+    }
+  },
+  "line-proto.bin": {
+    "id": 6,
+    "indexes": [
+      0,
+      0
+    ],
+    "message": "shop.v1.Order.Line",
+    "value": {
+      "bins": [
+        4294967295
+      ],
+      "price": null,
+      "sku": "loose"
+    }
+  },
+  "order-proto-sparse.bin": {
+    "id": 6,
+    "indexes": [
+      0
+    ],
+    "message": "shop.v1.Order",
+    "value": {
+      "any": null,
+      "big": 0,
+      "blob": "",
+      "by_bin": {},
+      "card": null,
+      "counts": {},
+      "delta": 0,
+      "extra": null,
+      "huge": 0,
+      "id": 1,
+      "lines": [],
+      "note_id": null,
+      "offset": 0,
+      "placed_at": null,
+      "qty": null,
+      "ratio": null,
+      "rush": false,
+      "sku": "",
+      "status": "7",
+      "took": null,
+      "voucher": {
+        "currency": "USD",
+        "nanos": 0,
+        "units": 10
+      },
+      "weight": 0.0
+    }
+  },
+  "order-proto.bin": {
+    "id": 6,
+    "indexes": [
+      0
+    ],
+    "message": "shop.v1.Order",
+    "value": {
+      "any": "anything",
+      "big": 18446744073709551615,
+      "blob": "/wByYXc=",
+      "by_bin": {
+        "7": {
+          "bins": [],
+          "price": null,
+          "sku": "seven"
+        }
+      },
+      "card": "4111",
+      "counts": {
+        "ink": 9007199254740993,
+        "pens": 3
+      },
+      "delta": -2,
+      "extra": {
+        "box": {
+          "w": 2.0
+        },
+        "gift": true,
+        "tags": [
+          "a",
+          1.5,
+          null
+        ]
+      },
+      "huge": 9223372036854775813,
+      "id": -42,
+      "lines": [
+        {
+          "bins": [
+            1,
+            300
+          ],
+          "price": {
+            "currency": "EUR",
+            "nanos": 500000000,
+            "units": 2
+          },
+          "sku": "pen"
+        },
+        {
+          "bins": [],
+          "price": null,
+          "sku": "ink"
+        }
+      ],
+      "note_id": -7,
+      "offset": -3600,
+      "placed_at": "2023-11-14T22:13:20.000000005Z",
+      "qty": 0,
+      "ratio": 0.25,
+      "rush": true,
+      "sku": "S-1",
+      "status": "SHIPPED",
+      "took": "1.500s",
+      "voucher": null,
+      "weight": 0.1
+    }
+  },
+  "refund-proto.bin": {
+    "id": 6,
+    "indexes": [
+      1
+    ],
+    "message": "shop.v1.Refund",
+    "value": {
+      "amount": {
+        "currency": "EUR",
+        "nanos": 0,
+        "units": -2
+      },
+      "order_id": -42
+    }
+  }
+}

@@ -326,6 +326,39 @@ fn a_fresh_run_log_never_takes_a_new_append_for_an_earlier_run() {
 }
 
 #[test]
+fn a_spec_that_overwrites_partitions_keeps_the_others_rather_than_clearing_the_table() {
+    let data_dir = std::env::temp_dir().join(format!("ss-serve-over-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let port = start(&data_dir);
+    let spec = "dataset: o\noutput:\n  format: iceberg\n  path: o\n  partition_by: [day]\n  \
+                overwrite: partitions\nschema: strict\ncolumns:\n- name: id\n  type: int64\n\
+                - name: day\n  type: string\n";
+    for input in [
+        "{\"id\":1,\"day\":\"d1\"}\n{\"id\":2,\"day\":\"d2\"}",
+        // Only d2 again: d1 stays.
+        "{\"id\":3,\"day\":\"d2\"}",
+    ] {
+        let body = serde_json::json!({
+            "input": input, "spec_yaml": spec,
+            "format": "jsonl", "to": "iceberg", "compression": "snappy", "dataset": "o"
+        });
+        let (s, body) = request(port, "POST", "/api/shape", Some(&body.to_string()));
+        assert_eq!(s, 200, "shape: {body}");
+    }
+    let (s, body) = request(
+        port,
+        "POST",
+        "/api/inspect",
+        Some(r#"{"path":"outputs/o"}"#),
+    );
+    assert_eq!(s, 200, "inspect: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["live_records"], 2, "id 1 in d1 and id 3 in d2: {body}");
+    assert_eq!(v["total_records"], 2, "d2's first file is gone: {body}");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
 fn a_where_in_the_spec_filters_records_and_reports_mismatched_comparisons() {
     let data_dir = std::env::temp_dir().join(format!("ss-serve-where-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data_dir);
@@ -425,6 +458,54 @@ fn a_dataset_is_kept_run_now_appends_and_the_overview_says_what_needs_a_look() {
     }
     let (_, b) = post("/api/inspect", json!({ "path": "outputs/events" }));
     assert_eq!(parse(&b)["total_records"], 4, "{b}");
+
+    // A dataset that reads a Parquet file: read through Arrow, as the CLI reads one. The file is
+    // one a Parquet dataset wrote.
+    let (s, b) = post(
+        "/api/dataset/save",
+        json!({ "name": "flat", "input_path": "in.jsonl", "to": "parquet" }),
+    );
+    assert_eq!(s, 200, "{b}");
+    let flat = parse(&b)["output"].as_str().unwrap().to_string();
+    let (s, b) = post("/api/dataset/run", json!({ "name": "flat" }));
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = post(
+        "/api/dataset/save",
+        json!({ "name": "back", "input_path": flat, "format": "parquet", "to": "parquet" }),
+    );
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = post("/api/dataset/run", json!({ "name": "back" }));
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(parse(&b)["rows_out"], 2, "{b}");
+    // The same dataset reading its own output: refused before the file is touched.
+    let before = std::fs::read(data_dir.join(&flat)).unwrap();
+    let (s, b) = post(
+        "/api/dataset/save",
+        json!({ "name": "flat", "input_path": flat, "format": "parquet", "to": "parquet" }),
+    );
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = post("/api/dataset/run", json!({ "name": "flat" }));
+    assert_ne!(s, 200, "{b}");
+    assert!(b.contains("is the output file"), "{b}");
+    assert_eq!(std::fs::read(data_dir.join(&flat)).unwrap(), before);
+    // A hard link to it is the same file under another name: refused alike.
+    #[cfg(unix)]
+    {
+        std::fs::hard_link(data_dir.join(&flat), data_dir.join("flat-link.parquet")).unwrap();
+        let (s, b) = post(
+            "/api/dataset/save",
+            json!({ "name": "flat", "input_path": "flat-link.parquet", "format": "parquet", "to": "parquet" }),
+        );
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = post("/api/dataset/run", json!({ "name": "flat" }));
+        assert_ne!(s, 200, "{b}");
+        assert!(b.contains("is the output file"), "{b}");
+        assert_eq!(std::fs::read(data_dir.join(&flat)).unwrap(), before);
+    }
+    for name in ["flat", "back"] {
+        let (s, _) = post("/api/dataset/delete", json!({ "name": name }));
+        assert_eq!(s, 200);
+    }
     let (_, b) = post("/api/dataset/rejects", json!({ "name": "events" }));
     assert_eq!(
         parse(&b)["total"],
@@ -463,8 +544,53 @@ fn a_dataset_is_kept_run_now_appends_and_the_overview_says_what_needs_a_look() {
         .collect();
     assert_eq!(att, vec![("run_failed".to_string(), "broken".to_string())]);
     assert_eq!(ov["figures"]["datasets"], 2);
-    assert_eq!(ov["figures"]["failed_24h"], 1);
+    // `broken`'s run, and `flat`'s refused ones (it read its own output, by name and through
+    // a hard link; one where links are not made).
+    let refused = if cfg!(unix) { 3 } else { 2 };
+    assert_eq!(ov["figures"]["failed_24h"], refused);
 
+    // A relative input that a link leads outside the data dir: not read.
+    #[cfg(unix)]
+    {
+        let outside =
+            std::env::temp_dir().join(format!("ss-serve-out-{}.jsonl", std::process::id()));
+        std::fs::write(&outside, "{\"id\":9}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, data_dir.join("away.jsonl")).unwrap();
+        let (s, b) = post(
+            "/api/dataset/save",
+            json!({ "name": "away", "input_path": "away.jsonl" }),
+        );
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = post("/api/dataset/run", json!({ "name": "away" }));
+        assert_ne!(s, 200, "{b}");
+        assert!(b.contains("outside the data dir"), "{b}");
+        let (s, _) = post("/api/dataset/delete", json!({ "name": "away" }));
+        assert_eq!(s, 200);
+        // A link to nothing (its target could appear outside before the open), and a missing
+        // file under a directory linked out: not followed either.
+        let gone = std::env::temp_dir().join(format!("ss-serve-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gone);
+        std::os::unix::fs::symlink(gone.join("x.jsonl"), data_dir.join("dangling.jsonl")).unwrap();
+        std::os::unix::fs::symlink(std::env::temp_dir(), data_dir.join("tmpdir")).unwrap();
+        for (input, why) in [
+            ("dangling.jsonl", "a link to nothing"),
+            ("tmpdir/not-yet.jsonl", "not there in the data dir"),
+        ] {
+            let (s, b) = post(
+                "/api/dataset/save",
+                json!({ "name": "away", "input_path": input }),
+            );
+            assert_eq!(s, 200, "{b}");
+            let (s, b) = post("/api/dataset/run", json!({ "name": "away" }));
+            assert_ne!(s, 200, "{input}: {b}");
+            assert!(b.contains(why), "{input}: {b}");
+            let (s, _) = post("/api/dataset/delete", json!({ "name": "away" }));
+            assert_eq!(s, 200);
+        }
+        let _ = std::fs::remove_file(data_dir.join("dangling.jsonl"));
+        let _ = std::fs::remove_file(data_dir.join("tmpdir"));
+        let _ = std::fs::remove_file(&outside);
+    }
     // Forgetting a dataset keeps its output and runs.
     let (s, _) = post("/api/dataset/delete", json!({ "name": "events" }));
     assert_eq!(s, 200);
@@ -727,6 +853,586 @@ fn a_connector_takes_pushed_records_with_its_token_and_its_dataset_lands_them() 
 }
 
 #[test]
+fn a_connector_with_a_log_seals_its_posts_into_segments_a_reader_reads_in_order() {
+    use serde_json::{json, Value};
+    use shapeshift_core::Source as _;
+    let data_dir = std::env::temp_dir().join(format!("ss-serve-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let port = free_port();
+    let ingest = free_port();
+    let mut cfg = ServeConfig::new(format!("127.0.0.1:{port}"), &data_dir);
+    cfg.ingest_addr = Some(format!("127.0.0.1:{ingest}"));
+    std::thread::spawn(move || {
+        let _ = serve(cfg);
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && request(port, "GET", "/api/health", None).0 == 200
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let post = |path: &str, body: Value| request(port, "POST", path, Some(&body.to_string()));
+    let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+
+    // A connector with a log names no dataset: the console lands nothing.
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "feed", "dataset": "events", "log": true }),
+    );
+    assert_eq!(s, 400, "{b}");
+    assert!(b.contains("names no dataset"), "{b}");
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "feed", "log": true, "flush_seconds": 3600 }),
+    );
+    assert_eq!(s, 200, "{b}");
+    let token = parse(&b)["token"].as_str().unwrap().to_string();
+    // Whether it has a log is fixed when it is made.
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "feed", "log": false }),
+    );
+    assert_eq!(s, 400, "{b}");
+    assert!(b.contains("fixed when a connector is made"), "{b}");
+    // Its log is there from the start, empty, for a reader's spec before the first post.
+    let (_, b) = request(port, "GET", "/api/connectors", None);
+    let made = parse(&b)["connectors"][0]["log"].clone();
+    assert_eq!(
+        (&made["head"], &made["segments"]),
+        (&json!(0), &json!(0)),
+        "{made}"
+    );
+    let log_dir = std::path::PathBuf::from(made["path"].as_str().unwrap());
+    assert!(log_dir.join("log.json").exists());
+
+    let auth = format!("Bearer {token}");
+    let ingest_post =
+        |body: &str| post_with(ingest, "/v1/ingest/feed", &[("Authorization", &auth)], body).0;
+    assert_eq!(ingest_post("{\"n\":0}\n{\"n\":1}"), 202);
+    assert_eq!(ingest_post("[{\"n\":2}]"), 202);
+    let (s, b) = post("/api/connector/flush", json!({ "name": "feed" }));
+    assert_eq!((s, parse(&b)["sealed"].clone()), (200, json!(true)), "{b}");
+    // The flusher ticks (once a second) over a connector with a log and a spool waiting, and
+    // a post still lands.
+    assert_eq!(ingest_post("{\"n\":3}"), 202);
+    // A post without a final newline is spooled with one: the cut of an unfinished line, when
+    // the console starts, never takes an acknowledged record.
+    let spooled = std::fs::read(data_dir.join("spool/feed/spool.jsonl")).unwrap();
+    assert_eq!(spooled.last(), Some(&b'\n'));
+    std::thread::sleep(Duration::from_millis(1500));
+    let (s, _) = request(port, "GET", "/api/connectors", None);
+    assert_eq!(s, 200, "the console still answers");
+    let (s, _) = post("/api/connector/flush", json!({ "name": "feed" }));
+    assert_eq!(s, 200);
+
+    // Two segments, numbered on from where the log ended; the console ran nothing.
+    let (_, b) = request(port, "GET", "/api/connectors", None);
+    let list = parse(&b);
+    let feed = list["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "feed")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&feed["log"]["head"], &feed["log"]["segments"]),
+        (&json!(4), &json!(2)),
+        "{feed}"
+    );
+    assert_eq!(feed["stats"]["runs_ok"], 0);
+    let path = feed["log"]["path"].as_str().unwrap().to_string();
+    assert!(std::path::Path::new(&path).is_absolute(), "{path}");
+    let log = shapeshift_source_log::Log::at(&path);
+    let firsts: Vec<(u64, u64)> = log
+        .segments()
+        .unwrap()
+        .iter()
+        .map(|s| (s.first, s.end))
+        .collect();
+    assert_eq!(firsts, vec![(0, 3), (3, 4)]);
+
+    // A reader (`source.log`) reads them in order, from the start.
+    let mut src = shapeshift_source_log::LogSource::new(&shapeshift_core::LogSourceSpec {
+        path,
+        ..Default::default()
+    })
+    .unwrap();
+    let recs: Vec<Value> = src
+        .open(None, shapeshift_core::Bounds::default())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let ns: Vec<i64> = recs.iter().map(|r| r["n"].as_i64().unwrap()).collect();
+    assert_eq!(ns, vec![0, 1, 2, 3]);
+
+    // A spool line that is not a JSON object (a write that failed and could not be cut back) is
+    // set aside, never sealed: the rest of the spool is.
+    let spool = data_dir.join("spool/feed/spool.jsonl");
+    std::fs::write(&spool, "{\"n\":4}\nnot json\n{\"n\":5}\n").unwrap();
+    let (s, b) = post("/api/connector/flush", json!({ "name": "feed" }));
+    assert_eq!((s, parse(&b)["sealed"].clone()), (200, json!(true)), "{b}");
+    let rejected = std::fs::read_to_string(data_dir.join("spool/feed/rejected.jsonl")).unwrap();
+    assert_eq!(rejected, "not json\n");
+    let (_, b) = request(port, "GET", "/api/connectors", None);
+    let feed = parse(&b)["connectors"][0].clone();
+    assert_eq!(feed["log"]["head"], json!(6), "{feed}");
+    assert!(
+        feed["stats"]["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rejected.jsonl"),
+        "{feed}"
+    );
+
+    // The console reads no log: a dataset whose spec names one is refused.
+    let (s, b) = post(
+        "/api/dataset/save",
+        json!({ "name": "fromlog", "spec_yaml": format!(
+            "dataset: fromlog\nsource: {{ log: {{ path: {} }} }}\noutput: {{ format: iceberg, path: x }}\n",
+            log_dir.display()
+        ) }),
+    );
+    assert_eq!(s, 400, "{b}");
+    assert!(b.contains("reads none"), "{b}");
+
+    // Its log may hold records no reader has read: deleting it discards them, and says so.
+    let (s, b) = post("/api/connector/delete", json!({ "name": "feed" }));
+    assert_eq!(s, 409, "{b}");
+    assert!(b.contains("its log"), "{b}");
+    let (s, _) = post(
+        "/api/connector/delete",
+        json!({ "name": "feed", "discard": true }),
+    );
+    assert_eq!(s, 200);
+    assert!(!data_dir.join("spool/feed").exists());
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_connector_whose_log_is_full_refuses_posts_until_its_reader_prunes() {
+    use serde_json::{json, Value};
+    let data_dir = std::env::temp_dir().join(format!("ss-serve-logfull-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let port = free_port();
+    let ingest = free_port();
+    let mut cfg = ServeConfig::new(format!("127.0.0.1:{port}"), &data_dir);
+    cfg.ingest_addr = Some(format!("127.0.0.1:{ingest}"));
+    std::thread::spawn(move || {
+        let _ = serve(cfg);
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && request(port, "GET", "/api/health", None).0 == 200
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let post = |path: &str, body: Value| request(port, "POST", path, Some(&body.to_string()));
+    // A bound one segment could reach is refused: the newest segment is never pruned.
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "full", "log": true, "log_max_bytes": 1u64 << 20, "flush_seconds": 3600 }),
+    );
+    assert_eq!(s, 400, "{b}");
+    assert!(b.contains("more than one segment can hold"), "{b}");
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "full", "log": true, "log_max_bytes": 8u64 << 20,
+                "flush_bytes": 1024, "flush_seconds": 3600 }),
+    );
+    assert_eq!(s, 200, "{b}");
+    let token = serde_json::from_str::<Value>(&b).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let auth = format!("Bearer {token}");
+    let ingest_post =
+        |body: &str| post_with(ingest, "/v1/ingest/full", &[("Authorization", &auth)], body);
+    assert_eq!(ingest_post("{\"n\":0}").0, 202);
+    // A post within the body bound, but more than it once written one record to a line, would
+    // make a segment past what the bound allows for: refused.
+    let grows = "{\"a\":1E15}\n".repeat((4 << 20) / 11);
+    let (s, b) = ingest_post(&grows);
+    assert_eq!(s, 413, "{b}");
+    assert!(b.contains("written one to a line"), "{b}");
+    // A segment of the bound's size in its log, as a reader that never prunes leaves it.
+    let log = shapeshift_source_log::Log::at(data_dir.join("spool/full/log"));
+    let big = data_dir.join("spool/full/big.tmp");
+    let line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1000));
+    std::fs::write(&big, line.repeat((8 << 20) / line.len() + 1)).unwrap();
+    log.seal(&big).unwrap().unwrap();
+    // Counted again at most once a second.
+    std::thread::sleep(Duration::from_millis(1200));
+    let (s, b) = ingest_post("{\"n\":1}");
+    assert_eq!(s, 503, "{b}");
+    assert!(b.contains("log is full"), "{b}");
+    // A save that leaves its bound as it is goes through, full as the log is. Its bound is not
+    // lowered to what its newest segment holds already (it is never pruned): raised, posts are
+    // taken again.
+    let save = |max: u64| {
+        post(
+            "/api/connector/save",
+            json!({ "name": "full", "log_max_bytes": max, "flush_bytes": 1024,
+                    "flush_seconds": 3600 }),
+        )
+    };
+    let (s, b) = save(8 << 20);
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = save(32 << 20);
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = save(8 << 20);
+    assert_eq!(s, 400, "{b}");
+    assert!(b.contains("newest segment"), "{b}");
+    let (s, b) = save(16 << 20);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(ingest_post("{\"n\":1}").0, 202);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// A console that starts on a log it cannot settle (a seal cut short may have left the spool as
+/// a sealed segment) takes no post for that connector: a post would append to the segment. One
+/// console only: the connector is written to its data before it starts, as an earlier console
+/// would have left it.
+#[test]
+fn a_connector_whose_log_could_not_be_settled_at_start_takes_no_post() {
+    use serde_json::json;
+    let data_dir = std::env::temp_dir().join(format!("ss-serve-poison-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let token = format!("ssi_{}", "ab".repeat(32));
+    let hash: String = ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    std::fs::write(
+        data_dir.join("connectors.json"),
+        json!([{ "name": "sick", "token_sha256": hash, "token_hint": "abab", "log": true,
+                 "flush_seconds": 3600 }])
+        .to_string(),
+    )
+    .unwrap();
+    // Its log damaged (two segments that overlap): it cannot be listed, so not settled.
+    let log = data_dir.join("spool/sick/log");
+    shapeshift_source_log::Log::create(&log).unwrap();
+    std::fs::write(
+        log.join(shapeshift_source_log::segment_name(0, 2)),
+        "{}\n{}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        log.join(shapeshift_source_log::segment_name(1, 3)),
+        "{}\n{}\n",
+    )
+    .unwrap();
+    let (port, ingest) = (free_port(), free_port());
+    let mut cfg = ServeConfig::new(format!("127.0.0.1:{port}"), &data_dir);
+    cfg.ingest_addr = Some(format!("127.0.0.1:{ingest}"));
+    std::thread::spawn(move || {
+        let _ = serve(cfg);
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && request(port, "GET", "/api/health", None).0 == 200
+            && TcpStream::connect(("127.0.0.1", ingest)).is_ok()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let auth = format!("Bearer {token}");
+    let (s, b) = post_with(
+        ingest,
+        "/v1/ingest/sick",
+        &[("Authorization", &auth)],
+        "{\"n\":0}",
+    );
+    assert_eq!(s, 503, "{b}");
+    assert!(b.contains("needs repair"), "{b}");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// A connector whose log is in an object store (`log_url`): posts sealed there as segments
+/// that a reader elsewhere reads with `source.log`; where the log is is fixed when the
+/// connector is made, and deleting the connector leaves the log in the store.
+#[cfg(feature = "store-log")]
+#[test]
+fn a_connector_seals_into_a_log_in_an_object_store() {
+    use serde_json::{json, Value};
+    use shapeshift_core::Source;
+    let data_dir = std::env::temp_dir().join(format!("ss-serve-storelog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let store_dir = data_dir.with_extension("store");
+    let _ = std::fs::remove_dir_all(&store_dir);
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let url = format!("file://{}/orders", store_dir.display());
+    // A prefix that would not parse, or that a dot segment carries elsewhere, stops the console
+    // from starting, rather than failing each save.
+    for bad in ["file:///logs/../elsewhere", "not a url"] {
+        let mut cfg = ServeConfig::new("127.0.0.1:0", data_dir.with_extension("bad"));
+        cfg.log_urls = vec![bad.to_string()];
+        let e = format!("{:#}", serve(cfg).unwrap_err());
+        assert!(e.contains("--log-urls"), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(data_dir.with_extension("bad"));
+    let (port, ingest) = (free_port(), free_port());
+    let mut cfg = ServeConfig::new(format!("127.0.0.1:{port}"), &data_dir);
+    cfg.ingest_addr = Some(format!("127.0.0.1:{ingest}"));
+    // Logs only under the store's directory (`serve --log-urls`).
+    cfg.log_urls = vec![format!("file://{}/", store_dir.display())];
+    std::thread::spawn(move || {
+        let _ = serve(cfg);
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && request(port, "GET", "/api/health", None).0 == 200
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let post = |path: &str, body: Value| request(port, "POST", path, Some(&body.to_string()));
+    // A log_url is for a connector with a log, and a store's segment is put whole.
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "orders", "dataset": "x", "log_url": url }),
+    );
+    assert_eq!(s, 400, "{b}");
+    // Only under a prefix the console keeps logs in.
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "orders", "log": true,
+                "log_url": format!("file://{}-other/orders", store_dir.display()) }),
+    );
+    assert_eq!(s, 400, "{b}");
+    assert!(b.contains("not under a prefix"), "{b}");
+    // Nor carried out from under it by a dot segment, plain or %-encoded.
+    for escape in ["../outside", "%2e%2e/outside"] {
+        let (s, b) = post(
+            "/api/connector/save",
+            json!({ "name": "orders", "log": true, "log_url": format!("{url}/{escape}") }),
+        );
+        assert_eq!(s, 400, "{b}");
+        assert!(b.contains("`.` or `..` segment"), "{b}");
+    }
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "orders", "log": true, "log_url": url, "flush_bytes": 1u64 << 30 }),
+    );
+    assert_eq!(s, 400, "{b}");
+    assert!(b.contains("one put at a time"), "{b}");
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "orders", "log": true, "log_url": url, "flush_seconds": 3600 }),
+    );
+    assert_eq!(s, 200, "{b}");
+    let made: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(made["connector"]["log"]["path"], json!(url));
+    assert_eq!(made["connector"]["log"]["in_store"], json!(true));
+    let auth = format!("Bearer {}", made["token"].as_str().unwrap());
+    // Where it is stays as it was made.
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "orders", "log_url": format!("{url}-2") }),
+    );
+    assert_eq!(s, 400, "{b}");
+    assert!(b.contains("fixed when a connector is made"), "{b}");
+    // Two posts, sealed as two segments of the store's log.
+    for body in ["{\"n\":0}\n{\"n\":1}\n", "{\"n\":2}\n"] {
+        let (s, b) = post_with(
+            ingest,
+            "/v1/ingest/orders",
+            &[("Authorization", &auth)],
+            body,
+        );
+        assert_eq!(s, 202, "{b}");
+        let (s, b) = post("/api/connector/flush", json!({ "name": "orders" }));
+        assert_eq!(s, 200, "{b}");
+    }
+    let log = shapeshift_objstore::log::StoreLog::open(&url).unwrap();
+    let segments = shapeshift_source_log::LogStore::segments(&log).unwrap();
+    let names: Vec<(u64, u64)> = segments.iter().map(|s| (s.first, s.end)).collect();
+    assert_eq!(names, vec![(0, 2), (2, 3)]);
+    // The console's count went on with each seal: a post never lists the store.
+    let listed = |port: u16| -> Value {
+        let (s, b) = request(port, "GET", "/api/connectors", None);
+        assert_eq!(s, 200, "{b}");
+        serde_json::from_str(&b).unwrap()
+    };
+    let now = listed(port);
+    let counted = &now["connectors"][0]["log"];
+    assert_eq!(
+        (&counted["head"], &counted["segments"]),
+        (&json!(3), &json!(2)),
+        "{now}"
+    );
+    let mut src = shapeshift_source_log::LogSource::on(std::sync::Arc::new(log.clone())).unwrap();
+    let got: Vec<Value> = src
+        .open(None, shapeshift_core::Bounds::default())
+        .unwrap()
+        .collect::<shapeshift_core::Result<_>>()
+        .unwrap();
+    assert_eq!(got, vec![json!({"n":0}), json!({"n":1}), json!({"n":2})]);
+    // Deleted with its spool empty: nothing is lost, and the log stays in the store.
+    let (s, b) = post("/api/connector/delete", json!({ "name": "orders" }));
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        shapeshift_source_log::LogStore::segments(&log)
+            .unwrap()
+            .len(),
+        2
+    );
+    // The log has one writer: its connector, deleted, let go of its claim, so one made again
+    // on the log is its writer, and goes on from the log's head. One whose claim is someone
+    // else's is refused.
+    assert!(!store_dir.join("orders").join("writer.json").exists());
+    let again = json!({ "name": "orders2", "log": true, "log_url": url, "flush_seconds": 3600 });
+    std::fs::write(
+        store_dir.join("orders").join("writer.json"),
+        "{\"writer\":\"someone-else\"}",
+    )
+    .unwrap();
+    let (s, b) = post("/api/connector/save", again.clone());
+    assert_eq!(s, 400, "{b}");
+    assert!(b.contains("written by another writer"), "{b}");
+    // A save cut short after its claim (the console stopped before the connector was written
+    // down) leaves the log claimed for the connector it was making: this console's id and the
+    // connector's name. Made again, it is the same writer, and its claim stands.
+    let console = std::fs::read_to_string(data_dir.join("console-id")).unwrap();
+    std::fs::write(
+        store_dir.join("orders").join("writer.json"),
+        json!({ "writer": format!("{}/orders2", console.trim()) }).to_string(),
+    )
+    .unwrap();
+    let (s, b) = post("/api/connector/save", again);
+    assert_eq!(s, 200, "{b}");
+    // Counted when it was made, before its first post: the log holds three records already.
+    let now = listed(port);
+    assert_eq!(now["connectors"][0]["log"]["head"], json!(3), "{now}");
+    let auth = format!(
+        "Bearer {}",
+        serde_json::from_str::<Value>(&b).unwrap()["token"]
+            .as_str()
+            .unwrap()
+    );
+    let (s, b) = post_with(
+        ingest,
+        "/v1/ingest/orders2",
+        &[("Authorization", &auth)],
+        "{\"n\":3}",
+    );
+    assert_eq!(s, 202, "{b}");
+    let (s, b) = post("/api/connector/flush", json!({ "name": "orders2" }));
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(log.head().unwrap(), 4, "numbered on from the log's head");
+    // Its bound lowered: the log is listed then (under its seal lock, no other lock held), and
+    // what it holds in one piece is well under the new bound.
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "orders2", "log_max_bytes": 512u64 << 20, "flush_seconds": 3600 }),
+    );
+    assert_eq!(s, 200, "{b}");
+    let now = listed(port);
+    assert_eq!(
+        now["connectors"][0]["log"]["max_bytes"],
+        json!(512u64 << 20),
+        "{now}"
+    );
+    // A spool staged and never put (a console stopped before its put): put by the flusher
+    // within a tick or two, with no post to make it due.
+    let staged = data_dir.join("spool/orders2/sealing-left.jsonl");
+    std::fs::write(&staged, "{\"n\":4}\n").unwrap();
+    for _ in 0..50 {
+        if !staged.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!staged.exists(), "the staged spool was put");
+    assert_eq!(log.head().unwrap(), 5);
+    // A claim removed by hand (to let another writer have the log) stops this connector: its
+    // seals check the claim, and never make it again. A seal the flusher may still have under
+    // way (the one that put the staged spool) checks it again just before its put, after it
+    // takes the spool: the post after the claim was removed is never put.
+    let writer_file = store_dir.join("orders").join("writer.json");
+    std::fs::remove_file(&writer_file).unwrap();
+    let (s, b) = post_with(
+        ingest,
+        "/v1/ingest/orders2",
+        &[("Authorization", &auth)],
+        "{\"n\":5}",
+    );
+    assert_eq!(s, 202, "{b}");
+    let (s, b) = post("/api/connector/flush", json!({ "name": "orders2" }));
+    assert_eq!(s, 500, "{b}");
+    assert!(b.contains("is gone"), "{b}");
+    assert!(!writer_file.exists(), "not claimed again");
+    assert_eq!(log.head().unwrap(), 5, "nothing sealed");
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
+
+/// A delete decides on a listing of the log taken then, not on the count kept for a tick: a
+/// segment sealed a moment ago is seen, and a log that cannot be listed is not taken for empty.
+#[test]
+fn a_log_connector_is_deleted_only_on_a_listing_of_its_log_taken_then() {
+    use serde_json::{json, Value};
+    let data_dir = std::env::temp_dir().join(format!("ss-serve-logdel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let port = free_port();
+    let ingest = free_port();
+    let mut cfg = ServeConfig::new(format!("127.0.0.1:{port}"), &data_dir);
+    cfg.ingest_addr = Some(format!("127.0.0.1:{ingest}"));
+    std::thread::spawn(move || {
+        let _ = serve(cfg);
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && request(port, "GET", "/api/health", None).0 == 200
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let post = |path: &str, body: Value| request(port, "POST", path, Some(&body.to_string()));
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "gone", "log": true, "flush_seconds": 3600 }),
+    );
+    assert_eq!(s, 200, "{b}");
+    // The log counted empty (and the count kept), then a segment sealed into it.
+    let (s, _) = request(port, "GET", "/api/connectors", None);
+    assert_eq!(s, 200);
+    let log_dir = data_dir.join("spool/gone/log");
+    let log = shapeshift_source_log::Log::create(&log_dir).unwrap();
+    let file = data_dir.join("spool/gone/one.tmp");
+    std::fs::write(&file, "{\"n\":0}\n").unwrap();
+    log.seal(&file).unwrap().unwrap();
+    let (s, b) = post("/api/connector/delete", json!({ "name": "gone" }));
+    assert_eq!(s, 409, "the segment sealed within the tick is seen: {b}");
+    assert!(b.contains("waiting"), "{b}");
+    // A log that cannot be listed (here, a file where its directory was).
+    std::fs::rename(&log_dir, data_dir.join("spool/gone/moved")).unwrap();
+    std::fs::write(&log_dir, "not a directory").unwrap();
+    let (s, b) = post("/api/connector/delete", json!({ "name": "gone" }));
+    assert_eq!(s, 409, "{b}");
+    assert!(
+        b.contains("cannot be listed") && b.contains("waiting"),
+        "{b}"
+    );
+    let (s, b) = post(
+        "/api/connector/delete",
+        json!({ "name": "gone", "discard": true }),
+    );
+    assert_eq!(s, 200, "{b}");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
 fn the_catalog_page_says_when_there_is_no_catalog() {
     let data_dir = std::env::temp_dir().join(format!("ss-serve-cat-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data_dir);
@@ -750,5 +1456,206 @@ fn the_catalog_page_says_when_there_is_no_catalog() {
         Some(r#"{"levels":["a"],"name":"t"}"#),
     );
     assert_eq!(s, 404, "no catalog configured");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_dataset_lookup_says_404_only_for_a_dataset_that_is_not_there() {
+    let data_dir = std::env::temp_dir().join(format!("ss-serve-find-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let port = start(&data_dir);
+    let (s, body) = request(port, "POST", "/api/dataset", Some(r#"{"name":"never"}"#));
+    assert_eq!(s, 404, "{body}");
+    // A stored dataset whose file does not read is not "absent": MCP's save reads a 404 as
+    // "new", and would replace it.
+    std::fs::write(data_dir.join("datasets/torn.json"), r#"{"name":"#).unwrap();
+    let (s, body) = request(port, "POST", "/api/dataset", Some(r#"{"name":"torn"}"#));
+    assert_eq!(s, 500, "{body}");
+    assert!(body.contains("could not be read"), "{body}");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// `webhook-signature`'s value for a post, as Standard Webhooks sign one (what Debezium Server's
+/// HTTP sink sends with `authentication.type=standard-webhooks`).
+fn webhook_signature(secret: &str, id: &str, ts: i64, body: &str) -> String {
+    use base64::Engine as _;
+    let b64 = &base64::engine::general_purpose::STANDARD;
+    let key = b64.decode(secret.strip_prefix("whsec_").unwrap()).unwrap();
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+    let tag = ring::hmac::sign(&key, format!("{id}.{ts}.{body}").as_bytes());
+    format!("v1,{}", b64.encode(tag.as_ref()))
+}
+
+/// A connector given a signing secret takes posts signed with it in place of its token, each
+/// known by its `webhook-id` (a retry is acknowledged and not added); a post signed otherwise,
+/// too old, or naming a wrong token is refused. A new secret ends the old one, and `off` ends
+/// signing. The secret is shown once, and the file that keeps it is the owner's alone.
+#[test]
+fn a_connector_takes_posts_signed_with_its_signing_secret() {
+    use serde_json::{json, Value};
+    let data_dir = std::env::temp_dir().join(format!("ss-serve-signed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let port = free_port();
+    let ingest = free_port();
+    let mut cfg = ServeConfig::new(format!("127.0.0.1:{port}"), &data_dir);
+    cfg.ingest_addr = Some(format!("127.0.0.1:{ingest}"));
+    std::thread::spawn(move || {
+        let _ = serve(cfg);
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && request(port, "GET", "/api/health", None).0 == 200
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let post = |path: &str, body: Value| request(port, "POST", path, Some(&body.to_string()));
+    let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+    let (s, b) = post(
+        "/api/connector/save",
+        json!({ "name": "cdc", "log": true, "flush_seconds": 3600 }),
+    );
+    assert_eq!(s, 200, "{b}");
+    let token = parse(&b)["token"].as_str().unwrap().to_string();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let signed = |secret: &str, id: &str, ts: i64, body: &str| {
+        let sig = webhook_signature(secret, id, ts, body);
+        let ts = ts.to_string();
+        post_with(
+            ingest,
+            "/v1/ingest/cdc",
+            &[
+                ("webhook-id", id),
+                ("webhook-timestamp", &ts),
+                ("webhook-signature", &sig),
+            ],
+            body,
+        )
+    };
+    // No secret yet: a signed post needs the token.
+    let (s, b) = signed(
+        "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+        "m0",
+        now(),
+        "{\"n\":0}",
+    );
+    assert_eq!(s, 401, "{b}");
+
+    let (s, b) = post("/api/connector/webhook", json!({ "name": "cdc" }));
+    assert_eq!(s, 200, "{b}");
+    let secret = parse(&b)["webhook_secret"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("whsec_"), "{secret}");
+    let (_, b) = request(port, "GET", "/api/connectors", None);
+    assert_eq!(parse(&b)["connectors"][0]["webhook"], true, "{b}");
+    assert!(!b.contains(&secret), "the secret is shown once: {b}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(data_dir.join("connectors.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let body = "{\"op\":\"c\",\"after\":{\"id\":1}}";
+    assert_eq!(signed(&secret, "m1", now(), body).0, 202);
+    // Its retry, the same id and body: acknowledged, not added.
+    let (s, b) = signed(&secret, "m1", now(), body);
+    assert_eq!(
+        (s, parse(&b)["duplicate"].clone()),
+        (200, json!(true)),
+        "{b}"
+    );
+    // Sent again under another `Idempotency-Key`, which the signature does not cover: still
+    // that post, named by its `webhook-id`.
+    let ts = now();
+    let sig = webhook_signature(&secret, "m1", ts, body);
+    let ts = ts.to_string();
+    let (s, b) = post_with(
+        ingest,
+        "/v1/ingest/cdc",
+        &[
+            ("Idempotency-Key", "another"),
+            ("webhook-id", "m1"),
+            ("webhook-timestamp", &ts),
+            ("webhook-signature", &sig),
+        ],
+        body,
+    );
+    assert_eq!(
+        (s, parse(&b)["duplicate"].clone()),
+        (200, json!(true)),
+        "{b}"
+    );
+    // Signed otherwise, too old, or without its id: refused, in the words a post without the
+    // token gets (the reason is the console's to see, in its log).
+    let (s, refused) = signed("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "m2", now(), body);
+    assert_eq!(s, 401, "{refused}");
+    assert!(refused.contains("Authorization: Bearer"), "{refused}");
+    let (s, b) = signed(&secret, "m2", now() - 600, body);
+    assert_eq!((s, &b), (401, &refused));
+    let sig = webhook_signature(&secret, "m2", now(), body);
+    let (s, _) = post_with(
+        ingest,
+        "/v1/ingest/cdc",
+        &[("webhook-signature", &sig)],
+        body,
+    );
+    assert_eq!(s, 401);
+    // A post that names a token is held to it, signed or not.
+    let ts = now();
+    let sig = webhook_signature(&secret, "m3", ts, body);
+    let ts = ts.to_string();
+    let (s, _) = post_with(
+        ingest,
+        "/v1/ingest/cdc",
+        &[
+            ("Authorization", "Bearer ssi_wrong"),
+            ("webhook-id", "m3"),
+            ("webhook-timestamp", &ts),
+            ("webhook-signature", &sig),
+        ],
+        body,
+    );
+    assert_eq!(s, 401);
+    // The token still works.
+    let auth = format!("Bearer {token}");
+    assert_eq!(
+        post_with(ingest, "/v1/ingest/cdc", &[("Authorization", &auth)], body).0,
+        202
+    );
+
+    // A new secret ends the old one.
+    let (_, b) = post("/api/connector/webhook", json!({ "name": "cdc" }));
+    let again = parse(&b)["webhook_secret"].as_str().unwrap().to_string();
+    assert_ne!(again, secret);
+    assert_eq!(signed(&secret, "m4", now(), body).0, 401);
+    assert_eq!(signed(&again, "m4", now(), body).0, 202);
+    // `off`: posts need the token again.
+    let (s, b) = post(
+        "/api/connector/webhook",
+        json!({ "name": "cdc", "off": true }),
+    );
+    assert_eq!(
+        (s, parse(&b)["webhook_secret"].clone()),
+        (200, Value::Null),
+        "{b}"
+    );
+    let (s, b) = signed(&again, "m5", now(), body);
+    assert_eq!(s, 401, "{b}");
+    assert!(b.contains("Authorization: Bearer"), "{b}");
+    let (s, _) = post("/api/connector/webhook", json!({ "name": "nope" }));
+    assert_eq!(s, 404);
+
+    // Three posts landed, once each.
+    let spooled = std::fs::read_to_string(data_dir.join("spool/cdc/spool.jsonl")).unwrap();
+    assert_eq!(spooled.lines().count(), 3, "{spooled}");
     let _ = std::fs::remove_dir_all(&data_dir);
 }

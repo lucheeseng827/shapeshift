@@ -1,0 +1,17 @@
+# Debezium's feed of the shop's Postgres `orders`, applied to a table that keeps each order's
+# current state. The preset reads the envelope and orders the changes by `cdc_lsn`, the log
+# sequence number, so they may arrive in any order.
+dataset: orders
+schema: strict
+changes:
+  preset: debezium-postgres
+output:
+  format: iceberg
+  path: tables/pg_cdc
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer_id, type: int64 }
+  - { name: amount, type: string }
+  - { name: status, type: string }
+  - { name: updated_at, type: timestamp }

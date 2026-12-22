@@ -31,10 +31,15 @@ const ADHOC: &str = "(adhoc)";
 /// What the console counts while it runs.
 pub struct Live {
     started: Instant,
+    /// When the console started, in Unix seconds: read once, so every scrape reports the same.
+    started_unix: f64,
     reg: Mutex<Registry>,
     /// A pulled dataset's position after its last pull, when the cursor is a time (Unix
     /// seconds).
     positions: Mutex<BTreeMap<String, f64>>,
+    /// A dataset whose source is a feed: where it stood after its last run (the summary's
+    /// `sync`).
+    feeds: Mutex<BTreeMap<String, Value>>,
 }
 
 impl Default for Live {
@@ -93,8 +98,13 @@ impl Live {
         declared.expect("the console's metrics are declared once, consistently");
         Live {
             started: Instant::now(),
+            started_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0),
             reg: Mutex::new(r),
             positions: Mutex::new(BTreeMap::new()),
+            feeds: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -166,6 +176,18 @@ impl Live {
                 // A pull whose position is no time: no time to show.
                 (None, true) => {
                     p.remove(dataset);
+                }
+                _ => {}
+            }
+        }
+        if let Ok(mut f) = self.feeds.lock() {
+            match (summary["sync"].is_object(), source["kind"].is_string()) {
+                (true, _) => {
+                    f.insert(dataset.to_string(), summary["sync"].clone());
+                }
+                // A pull that said nothing of a feed (its head was not read): none to show.
+                (false, true) => {
+                    f.remove(dataset);
                 }
                 _ => {}
             }
@@ -297,6 +319,14 @@ impl Live {
             }
         }
 
+        if let Ok(f) = self.feeds.lock() {
+            // A deleted dataset's feed goes with it.
+            let kept = f
+                .iter()
+                .filter(|(d, _)| datasets.iter().any(|x| x.name == **d));
+            feed_gauges(r, kept)?;
+        }
+
         r.counter(
             "shapeshift_ingest_posts_total",
             "Posts to a connector, by result: accepted, duplicate (its Idempotency-Key was seen) or refused.",
@@ -384,6 +414,41 @@ impl Live {
             &[],
             self.started.elapsed().as_secs_f64(),
         )?;
+        // The console process itself, under the names every Prometheus client uses, so a
+        // dashboard built for any process reads it: its CPU time, its memory now (Linux), and
+        // its start. Its peak memory is shapeshift's own name. Not on a platform without getrusage.
+        if let Some(u) = shapeshift_core::metrics::process_usage() {
+            r.counter(
+                "process_cpu_seconds_total",
+                "CPU time this console has used, user and system, every thread.",
+                &[],
+            )?;
+            r.inc("process_cpu_seconds_total", &[], u.cpu_seconds)?;
+            if let Some(now) = u.resident_bytes {
+                r.gauge(
+                    "process_resident_memory_bytes",
+                    "Resident memory this console holds now.",
+                    &[],
+                )?;
+                r.set("process_resident_memory_bytes", &[], now)?;
+            }
+            r.gauge(
+                "shapeshift_process_peak_memory_bytes",
+                "The most resident memory this console has held.",
+                &[],
+            )?;
+            r.set(
+                "shapeshift_process_peak_memory_bytes",
+                &[],
+                u.peak_resident_bytes,
+            )?;
+        }
+        r.gauge(
+            "process_start_time_seconds",
+            "When this console started, in Unix seconds.",
+            &[],
+        )?;
+        r.set("process_start_time_seconds", &[], self.started_unix)?;
         r.gauge(
             "shapeshift_build_info",
             "The shapeshift build serving these metrics.",
@@ -400,17 +465,77 @@ impl Live {
 
 /// The source and catalog features this console was built with, comma-separated.
 fn features() -> String {
-    let all: [(&str, bool); 4] = [
+    let all: [(&str, bool); 5] = [
         ("catalog", cfg!(feature = "catalog")),
         ("http", cfg!(feature = "http")),
         ("mysql", cfg!(feature = "mysql")),
         ("postgres", cfg!(feature = "postgres")),
+        ("kafka", cfg!(feature = "kafka")),
     ];
     all.iter()
         .filter(|(_, on)| *on)
         .map(|(n, _)| *n)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// A feed's state, lag, capture age and headroom after each dataset's last run (the run
+/// summary's `sync`). What the feed could not say is left out, not shown as 0.
+fn feed_gauges<'a>(
+    r: &mut Registry,
+    feeds: impl Iterator<Item = (&'a String, &'a Value)>,
+) -> shapeshift_core::Result<()> {
+    r.gauge(
+        "shapeshift_sync_state",
+        "A dataset's table against its feed after its last run: 1 for the state it is in.",
+        &["dataset", "state"],
+    )?;
+    r.gauge(
+        "shapeshift_sync_lag_seconds",
+        "The age of the oldest record a dataset's last run left unread; 0 when none waits.",
+        &["dataset"],
+    )?;
+    r.gauge(
+        "shapeshift_sync_lag_records",
+        "What waited in a dataset's feed after its last run, as far as the feed counts it.",
+        &["dataset"],
+    )?;
+    r.gauge(
+        "shapeshift_sync_capture_age_seconds",
+        "The age of the newest record a dataset's feed held after its last run.",
+        &["dataset"],
+    )?;
+    r.gauge(
+        "shapeshift_sync_headroom_seconds",
+        "Per budget (the feed's retention): its length less the lag, after a dataset's last run.",
+        &["dataset", "budget"],
+    )?;
+    for (d, sync) in feeds {
+        for state in ["level", "catching-up"] {
+            let now = f64::from(u8::from(sync["state"] == state));
+            r.set("shapeshift_sync_state", &[d, state], now)?;
+        }
+        for (name, v) in [
+            ("shapeshift_sync_lag_seconds", &sync["lag"]["seconds"]),
+            ("shapeshift_sync_lag_records", &sync["lag"]["records"]),
+            (
+                "shapeshift_sync_capture_age_seconds",
+                &sync["capture"]["age_seconds"],
+            ),
+        ] {
+            if let Some(v) = v.as_f64() {
+                r.set(name, &[d], v)?;
+            }
+        }
+        if let Some(h) = sync["headroom"]["seconds"].as_object() {
+            for (budget, s) in h {
+                if let Some(s) = s.as_f64() {
+                    r.set("shapeshift_sync_headroom_seconds", &[d, budget], s)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -504,6 +629,7 @@ mod tests {
             ("http", cfg!(feature = "http")),
             ("mysql", cfg!(feature = "mysql")),
             ("postgres", cfg!(feature = "postgres")),
+            ("kafka", cfg!(feature = "kafka")),
         ] {
             assert_eq!(f.split(',').any(|x| x == name), on, "{name} in {f:?}");
         }
@@ -528,5 +654,45 @@ mod tests {
             t.contains("shapeshift_http_requests_total{listener=\"ingest\",class=\"5xx\"} 1\n"),
             "{t}"
         );
+    }
+
+    #[test]
+    fn a_feeds_last_run_is_its_state_lag_and_headroom_and_what_it_cannot_say_is_left_out() {
+        let live = Live::new();
+        let sync = json!({
+            "state": "catching-up",
+            "follow": { "position": {"at": {"0": 10}}, "head": {"at": {"0": 30}} },
+            "lag": { "seconds": 12.5, "records": 20 },
+            "capture": { "age_seconds": null },
+            "headroom": { "seconds": { "retention": 3587.5 } },
+        });
+        live.run_ended(
+            &json!({ "dataset": "clicks", "via": "dataset", "outcome": "ok",
+            "summary": { "rows_out": 5, "source": { "kind": "kafka", "new": 5 }, "sync": sync } }),
+        );
+        assert_eq!(live.feeds.lock().unwrap().get("clicks"), Some(&sync));
+        let mut r = Registry::new();
+        let feeds = live.feeds.lock().unwrap().clone();
+        feed_gauges(&mut r, feeds.iter()).unwrap();
+        let t = r.render();
+        for line in [
+            "shapeshift_sync_state{dataset=\"clicks\",state=\"catching-up\"} 1\n",
+            "shapeshift_sync_state{dataset=\"clicks\",state=\"level\"} 0\n",
+            "shapeshift_sync_lag_seconds{dataset=\"clicks\"} 12.5\n",
+            "shapeshift_sync_lag_records{dataset=\"clicks\"} 20\n",
+            "shapeshift_sync_headroom_seconds{dataset=\"clicks\",budget=\"retention\"} 3587.5\n",
+        ] {
+            assert!(t.contains(line), "{line} in {t}");
+        }
+        assert!(
+            !t.contains("shapeshift_sync_capture_age_seconds{"),
+            "unknown, so left out: {t}"
+        );
+        // A later pull that says nothing of its feed takes the old values away.
+        live.run_ended(
+            &json!({ "dataset": "clicks", "via": "dataset", "outcome": "ok",
+            "summary": { "rows_out": 0, "source": { "kind": "kafka", "new": 0 } } }),
+        );
+        assert!(live.feeds.lock().unwrap().get("clicks").is_none());
     }
 }

@@ -1,0 +1,12 @@
+# The same feed with the preset: every snapshot row is older than every change.
+dataset: orders
+changes:
+  preset: debezium-postgres
+output:
+  format: iceberg
+  path: tables/handoff
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: status, type: string }
+  - { name: amount, type: int64 }

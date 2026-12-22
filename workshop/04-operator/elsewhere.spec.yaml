@@ -1,0 +1,10 @@
+# Module 4: a source on a host the console was not started to reach (`--source-hosts api:8080`).
+# Its run is refused before anything connects.
+dataset: elsewhere
+source:
+  http:
+    url: http://polaris:8181/api/catalog/v1/config
+    records: data
+output:
+  format: iceberg
+  path: outputs/elsewhere

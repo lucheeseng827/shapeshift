@@ -12,6 +12,7 @@
 //!
 //! The tools are given as closures; this crate knows nothing of shapeshift's engine.
 
+use std::borrow::Cow;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -57,10 +58,13 @@ pub struct Caps {
     pub max_bytes: usize,
 }
 
+/// The most items a result lists in any one list, by default ([`Caps::max_items`]).
+pub const MAX_ITEMS: usize = 200;
+
 impl Default for Caps {
     fn default() -> Self {
         Caps {
-            max_items: 200,
+            max_items: MAX_ITEMS,
             max_chars: 4_000,
             max_bytes: 256 * 1024,
         }
@@ -72,8 +76,10 @@ type Handler = Box<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
 /// A tool: its name, what it does, its arguments' JSON schema, its tier, and whether its result
 /// carries data read from files or tables.
 pub struct Tool {
-    pub name: &'static str,
-    pub description: &'static str,
+    /// Most are fixed; a server that names a tool after what it acts on (one per dataset, say)
+    /// gives an owned name ([`Tool::named`]).
+    pub name: Cow<'static, str>,
+    pub description: Cow<'static, str>,
     pub input_schema: Value,
     pub tier: Tier,
     pub data: bool,
@@ -92,9 +98,22 @@ impl Tool {
         data: bool,
         handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
     ) -> Tool {
+        Tool::named(name, description, input_schema, tier, data, handler)
+    }
+
+    /// A tool whose name or description is made when the server is (`run_orders`, for the
+    /// dataset `orders`).
+    pub fn named(
+        name: impl Into<Cow<'static, str>>,
+        description: impl Into<Cow<'static, str>>,
+        input_schema: Value,
+        tier: Tier,
+        data: bool,
+        handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Tool {
         Tool {
-            name,
-            description,
+            name: name.into(),
+            description: description.into(),
             input_schema,
             tier,
             data,
@@ -279,7 +298,7 @@ impl Server {
             "{}",
             json!({
                 "mcp_call": name,
-                "arguments": shorten(&args, 200),
+                "arguments": shorten(&redacted(&args), 200),
                 "ok": outcome.is_ok(),
                 "error": outcome.as_ref().err().map(|e| match e {
                     CallError::NoSuchTool(m) | CallError::Failed(m) => m.clone(),
@@ -443,6 +462,13 @@ pub fn cap(v: Value, caps: &Caps) -> Value {
     cap_noting(v, caps, &mut false)
 }
 
+/// Whether [`cap`] would cut anything of `v`: a list, or a string, longer than a result shows.
+pub fn cuts(v: &Value, caps: &Caps) -> bool {
+    let mut cut = false;
+    cap_noting(v.clone(), caps, &mut cut);
+    cut
+}
+
 /// [`cap`], setting `cut` if anything was cut.
 fn cap_noting(v: Value, caps: &Caps, cut: &mut bool) -> Value {
     match v {
@@ -473,6 +499,44 @@ fn cap_noting(v: Value, caps: &Caps, cut: &mut bool) -> Value {
                 .collect(),
         ),
         other => other,
+    }
+}
+
+/// Arguments the log never holds: a spec's text (it may carry a credential, wherever in it)
+/// and a dry run's token (which redeems what it planned). Each is logged by its length alone.
+const UNLOGGED: &[&str] = &["spec_yaml", "spec", "token"];
+
+/// `args` as the call log keeps them: [`UNLOGGED`] arguments replaced by their length.
+fn redacted(args: &Value) -> Value {
+    match args {
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| {
+                    let v = if UNLOGGED.contains(&k.as_str()) {
+                        let n = v.as_str().map_or_else(|| v.to_string().len(), str::len);
+                        Value::String(format!("<{n} bytes, not logged>"))
+                    } else {
+                        v.clone()
+                    };
+                    (k.clone(), v)
+                })
+                .collect::<Map<_, _>>(),
+        ),
+        // Not an object (the call is refused for it): what it is and its size, never its
+        // text, which could be a spec or a token all the same.
+        other => {
+            let kind = match other {
+                Value::Array(_) => "array",
+                Value::String(_) => "string",
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                _ => "number",
+            };
+            Value::String(format!(
+                "<{kind} of {} bytes, not logged>",
+                other.to_string().len()
+            ))
+        }
     }
 }
 
@@ -539,6 +603,75 @@ impl Root {
             ));
         }
         Ok(real)
+    }
+
+    /// `given` as a path a tool may write: an existing one under the root (as
+    /// [`Root::resolve`]), or a new one whose parent directory exists under the root, the name
+    /// itself a plain one. Nothing is created.
+    pub fn resolve_out(&self, given: &str) -> Result<PathBuf, String> {
+        let out = self.resolve_out_any(given)?;
+        // An output is under the root, never the root itself: a write's companions (its
+        // rejects, its quality report) are named beside it, and beside the root is outside it.
+        if out == self.0 {
+            return Err(format!(
+                "`{}` is the root itself: name a file or directory under it",
+                given.trim()
+            ));
+        }
+        Ok(out)
+    }
+
+    fn resolve_out_any(&self, given: &str) -> Result<PathBuf, String> {
+        let trimmed = given.trim();
+        let p = Path::new(trimmed);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.0.join(p)
+        };
+        // A link where the output goes (to a file or a directory) is resolved, and so held to
+        // the root, as an existing path is.
+        if joined.exists() || joined.is_symlink() {
+            return self.resolve(given);
+        }
+        if trimmed.is_empty() {
+            return Err("a path is required".into());
+        }
+        if trimmed.contains("://") {
+            return Err(format!(
+                "`{trimmed}` is a URL: this server writes files under its root only"
+            ));
+        }
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!(
+                "`{trimmed}` climbs out with `..`: name a path under the root"
+            ));
+        }
+        let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) else {
+            return Err(format!("`{trimmed}` names no file"));
+        };
+        let parent = std::fs::canonicalize(parent)
+            .map_err(|e| format!("`{trimmed}`: its directory {}: {e}", parent.display()))?;
+        if !parent.starts_with(&self.0) {
+            return Err(format!(
+                "`{trimmed}` is outside the root this server writes under (a link out of it \
+                 counts)"
+            ));
+        }
+        // The name itself, not followed: a link there (one the probes above missed, as a
+        // trailing `/` makes them follow it) is held to the root as an existing path is, and a
+        // link to nothing is refused.
+        let out = parent.join(name);
+        if out.symlink_metadata().is_ok() {
+            // The path itself, not its text: a name that is no UTF-8 is checked as it is.
+            return self.contains(&out).map_err(|_| {
+                format!(
+                    "`{trimmed}` is outside the root this server writes under, or a link to \
+                     nothing (a link out of it counts)"
+                )
+            });
+        }
+        Ok(out)
     }
 
     /// A path a tool found for itself (a data file a table's metadata names, say) as an
@@ -640,6 +773,53 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_new_output_is_held_to_the_root_by_its_directory() {
+        let dir = std::env::temp_dir().join(format!("ss-mcp-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let r = Root::new(&dir).unwrap();
+        let real = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(
+            r.resolve_out("in/new.parquet").unwrap(),
+            real.join("in/new.parquet")
+        );
+        assert_eq!(r.resolve_out("table").unwrap(), real.join("table"));
+        for bad in ["../x", "nowhere/x.parquet", "s3://b/t", "", "/etc/x"] {
+            assert!(r.resolve_out(bad).is_err(), "{bad}");
+        }
+        // The root itself, however spelled: its companions would be named beside it, outside.
+        let whole = real.to_string_lossy().into_owned();
+        for root in [".", "./", whole.as_str(), "in/.."] {
+            let e = r.resolve_out(root).unwrap_err();
+            assert!(
+                e.contains("the root itself") || e.contains("climbs out"),
+                "{root}: {e}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/tmp", dir.join("out")).unwrap();
+            assert!(
+                r.resolve_out("out/x.parquet").is_err(),
+                "a directory linked out"
+            );
+            assert!(
+                r.resolve_out("out").is_err(),
+                "a link out, as the output itself"
+            );
+            // A link to nothing outside the root, named with a trailing `/` (which makes an
+            // existence check follow it): not the link, to be written through.
+            let gone = std::env::temp_dir().join(format!("ss-mcp-gone-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&gone);
+            std::os::unix::fs::symlink(&gone, dir.join("dangling")).unwrap();
+            for spelling in ["dangling", "dangling/", "dangling//"] {
+                assert!(r.resolve_out(spelling).is_err(), "{spelling}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -823,6 +1003,40 @@ mod tests {
             line["arguments"]["text"].as_str().unwrap().chars().count(),
             201
         );
+        // A spec's text and a token are never logged, only their length: a credential at the
+        // start of a spec would survive any shortening.
+        let mut log = Vec::new();
+        let spec = "source: { postgres: { url: 'postgres://u:hunter2@db/x' } }";
+        s.handle(
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "look", "arguments": {"spec_yaml": spec, "token": "t-123", "path": "a"}}}),
+            &mut log,
+        );
+        let text = String::from_utf8(log).unwrap();
+        assert!(
+            !text.contains("hunter2") && !text.contains("t-123"),
+            "{text}"
+        );
+        let line: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(line["arguments"]["path"], "a");
+        assert!(line["arguments"]["spec_yaml"]
+            .as_str()
+            .unwrap()
+            .contains("not logged"));
+        // Arguments that are no object (the call is refused for them) are logged as what they
+        // are and their size, never their text.
+        let mut log = Vec::new();
+        s.handle(
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "look", "arguments": [spec, "t-123"]}}),
+            &mut log,
+        );
+        let text = String::from_utf8(log).unwrap();
+        assert!(
+            !text.contains("hunter2") && !text.contains("t-123"),
+            "{text}"
+        );
+        assert!(text.contains("array of"), "{text}");
     }
 
     #[test]

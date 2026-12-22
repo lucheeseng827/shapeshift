@@ -28,6 +28,7 @@ fn col(name: &str, ty: ColumnType) -> ColumnSpec {
         ty,
         transform: None,
         required: false,
+        default: None,
     }
 }
 
@@ -258,6 +259,22 @@ fn a_change_not_newer_than_the_live_row_is_stale() {
     .unwrap();
     assert_eq!(s.changes_stale, 2);
     assert_eq!(live(&dir), before);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_write_of_an_ordered_feed_that_read_no_change_commits_in_the_tables_order() {
+    let dir = tmp_dir("order-empty");
+    apply(&dir, &[c("c", 1, "a", 1)], &["ver"]).unwrap();
+    // A run whose source had nothing new (caught up): no batch, and still the feed's merge, not
+    // a plain one the table's order would refuse.
+    let s = apply(&dir, &[], &["ver"]).unwrap();
+    assert_eq!((s.keys_inserted, s.keys_updated, s.rows_deleted), (0, 0, 0));
+    assert_eq!(s.order_by, vec!["ver".to_string()]);
+    assert_eq!(live(&dir)[&1].0, "a");
+    // And the next change applies as ever.
+    apply(&dir, &[c("u", 1, "b", 2)], &["ver"]).unwrap();
+    assert_eq!(live(&dir)[&1].0, "b");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -613,6 +630,207 @@ fn a_late_change_older_than_the_delete_does_not_bring_the_row_back() {
     let s = apply(&dir, &[c("c", 9, "early", 19)], &["ver"]).unwrap();
     assert_eq!(s.changes_stale, 1);
     assert!(!live(&dir).contains_key(&9));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A tombstone file as 0.6 wrote it, and its footer's size: a Puffin file of one
+/// `shapeshift-tombstones-v1` blob, a Parquet file of each key, the version that deleted it and
+/// when, sorted by key.
+fn v1_file(set: &shapeshift_iceberg::TombstoneSet) -> (Vec<u8>, usize) {
+    use arrow_array::{BinaryArray, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+    let mut keys: Vec<_> = set.by_key.iter().collect();
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Binary, false),
+        Field::new("version", DataType::Binary, false),
+        Field::new("deleted_at_ms", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(BinaryArray::from_iter_values(
+                keys.iter().map(|(k, _)| k.as_slice()),
+            )),
+            Arc::new(BinaryArray::from_iter_values(
+                keys.iter().map(|(_, t)| t.version.as_slice()),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                keys.iter().map(|(_, t)| t.deleted_at_ms),
+            )),
+        ],
+    )
+    .unwrap();
+    let mut out = b"PFA1".to_vec();
+    let mut w = parquet::arrow::ArrowWriter::try_new(&mut out, schema, None).unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+    let payload = json!({
+        "blobs": [{
+            "type": "shapeshift-tombstones-v1",
+            "fields": [],
+            "snapshot-id": 1,
+            "sequence-number": 1,
+            "offset": 4,
+            "length": out.len() - 4,
+            "properties": {
+                "key-columns": json!(set.key_columns).to_string(),
+                "order-by": json!(set.order_by).to_string(),
+                "count": set.by_key.len().to_string(),
+            },
+        }],
+        "properties": { "created-by": "shapeshift 0.6.0" },
+    })
+    .to_string();
+    let footer_start = out.len();
+    out.extend_from_slice(b"PFA1");
+    out.extend_from_slice(payload.as_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(b"PFA1");
+    let footer = out.len() - footer_start;
+    (out, footer)
+}
+
+#[test]
+fn a_table_whose_tombstones_a_v1_build_wrote_is_merged_and_left_v2() {
+    use shapeshift_iceberg::{
+        expire_table, relocate_table, table_tombstones, ExpireOptions, RelocateOptions,
+        TombstoneSet, TOMBSTONE_BLOB_TYPE,
+    };
+    let dir = tmp_dir("tomb-v1");
+    apply(
+        &dir,
+        &[c("c", 1, "a", 1), c("c", 2, "b", 1), c("c", 3, "c", 1)],
+        &["ver"],
+    )
+    .unwrap();
+    apply(&dir, &[c("d", 1, "", 10), c("d", 2, "", 10)], &["ver"]).unwrap();
+    // The tombstone file as a v1 build wrote it, in its place, and named as that build named
+    // it: the blob's type in the `statistics` entry, the file's size and its footer's.
+    let (meta_path, mut meta) = newest_metadata(&dir);
+    let key = table_tombstones(&meta).unwrap().unwrap().key;
+    let path = dir.join(&key);
+    let set = TombstoneSet::from_puffin("t", &std::fs::read(&path).unwrap()).unwrap();
+    let (v1, footer_size) = v1_file(&set);
+    std::fs::write(&path, &v1).unwrap();
+    for e in meta["statistics"].as_array_mut().unwrap() {
+        if e["statistics-path"].as_str().unwrap().ends_with(&key) {
+            e["blob-metadata"][0]["type"] = json!("shapeshift-tombstones-v1");
+            e["file-size-in-bytes"] = json!(v1.len());
+            e["file-footer-size-in-bytes"] = json!(footer_size);
+        }
+    }
+    for snapshot in meta["snapshots"].as_array_mut().unwrap() {
+        let summary = &mut snapshot["summary"];
+        if summary["shapeshift.tombstones"] == key.as_str() {
+            summary["shapeshift.tombstones-bytes"] = json!(v1.len().to_string());
+            summary["shapeshift.tombstones-footer-bytes"] = json!(footer_size.to_string());
+        }
+    }
+    std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let has = |p: &std::path::Path, t: &str| {
+        std::fs::read(p)
+            .unwrap()
+            .windows(t.len())
+            .any(|w| w == t.as_bytes())
+    };
+    // The blob type the newest snapshot's `statistics` entry records.
+    let recorded = || {
+        let (_, meta) = newest_metadata(&dir);
+        let id = meta["current-snapshot-id"].clone();
+        meta["statistics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["snapshot-id"] == id)
+            .map(|e| e["blob-metadata"][0]["type"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+    assert!(has(&path, "shapeshift-tombstones-v1"));
+    // Judged by the v1 file: late changes for its keys are stale, and nothing changes it.
+    let s = apply(&dir, &[c("u", 1, "late", 5)], &["ver"]).unwrap();
+    assert_eq!((s.changes_stale, s.tombstones_live), (1, 2));
+    assert!(
+        has(&path, "shapeshift-tombstones-v1"),
+        "a merge that changes none keeps it"
+    );
+    assert_eq!(
+        recorded(),
+        "shapeshift-tombstones-v1",
+        "and names it as it is"
+    );
+    // Expired down to the newest snapshot, then moved away and back: the v1 file and its label
+    // go with the table, as expiry and relocation find a statistics file by its path.
+    let s = expire_table(
+        &dir,
+        &ExpireOptions {
+            older_than_ms: i64::MAX,
+            retain_last: 1,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!s.expired_snapshots.is_empty(), "{s:?}");
+    assert!(
+        path.exists(),
+        "the newest snapshot names it, so expiry kept it"
+    );
+    let away = tmp_dir("tomb-v1-away");
+    std::fs::rename(&dir, &away).unwrap();
+    relocate_table(&away, &RelocateOptions::default()).unwrap();
+    std::fs::rename(&away, &dir).unwrap();
+    relocate_table(&dir, &RelocateOptions::default()).unwrap();
+    assert!(path.exists());
+    assert_eq!(
+        recorded(),
+        "shapeshift-tombstones-v1",
+        "expired and moved, still as it is"
+    );
+    let s = apply(&dir, &[c("u", 2, "late", 6)], &["ver"]).unwrap();
+    assert_eq!(s.changes_stale, 1, "and still judged by it");
+    // A merge that changes them writes v2: key 1 re-created, key 3 deleted, key 2 kept.
+    let s = apply(&dir, &[c("c", 1, "back", 11), c("d", 3, "", 12)], &["ver"]).unwrap();
+    assert_eq!(
+        (
+            s.tombstones_retired,
+            s.tombstones_written,
+            s.tombstones_live
+        ),
+        (1, 1, 2)
+    );
+    let (_, meta) = newest_metadata(&dir);
+    let now = dir.join(table_tombstones(&meta).unwrap().unwrap().key);
+    assert!(
+        has(&now, TOMBSTONE_BLOB_TYPE),
+        "written as {TOMBSTONE_BLOB_TYPE}"
+    );
+    assert_eq!(recorded(), TOMBSTONE_BLOB_TYPE);
+    // A 0.6 write names every file it carries `v1`: a later merge of this build that changes
+    // nothing names it as the build that wrote it did, wherever the `v1` entry is in the list.
+    let (meta_path, mut meta) = newest_metadata(&dir);
+    let stats = meta["statistics"].as_array_mut().unwrap();
+    let mut mislabelled = stats.last().unwrap().clone();
+    mislabelled["snapshot-id"] = json!(1);
+    mislabelled["blob-metadata"][0]["type"] = json!("shapeshift-tombstones-v1");
+    stats.insert(0, mislabelled);
+    std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let s = apply(&dir, &[c("u", 2, "late", 9)], &["ver"]).unwrap();
+    assert_eq!((s.changes_stale, s.tombstones_written), (1, 0));
+    assert_eq!(
+        recorded(),
+        TOMBSTONE_BLOB_TYPE,
+        "not the `v1` a 0.6 write gave it"
+    );
+    let back = TombstoneSet::from_puffin("t", &std::fs::read(&now).unwrap()).unwrap();
+    assert_eq!(back.by_key.len(), 2);
+    // And judged by it: key 2's late change is still stale; key 1 is live again.
+    let s = apply(&dir, &[c("c", 2, "late", 9)], &["ver"]).unwrap();
+    assert_eq!(s.changes_stale, 1);
+    let rows = live(&dir);
+    assert_eq!(rows[&1].0, "back");
+    assert!(!rows.contains_key(&2) && !rows.contains_key(&3));
     std::fs::remove_dir_all(&dir).ok();
 }
 

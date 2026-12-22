@@ -1,0 +1,6 @@
+{"id": 1, "email": "ada@example.com", "status": "paid", "amount": 12.50}
+{"id": 2, "email": "grace@example.com", "status": "new", "amount": -3.00}
+{"id": 3, "email": "linus.example.com", "status": "shipped", "amount": 99.99}
+{"id": 4, "email": "margaret@example.com", "status": "lost", "amount": 45.00}
+{"id": 5, "email": null, "status": "paid", "amount": 7.25}
+{"id": 6, "email": "hedy@example.com", "status": "new", "amount": 19.99}

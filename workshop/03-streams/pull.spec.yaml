@@ -1,0 +1,20 @@
+# The shop's Postgres `orders`, pulled a little at a time by its `updated_at`: each run reads
+# from the position the table records, and records where it stopped.
+dataset: pulled_orders
+source:
+  postgres:
+    url: postgres://lab@postgres/shop       # no password here: SHAPESHIFT_POSTGRES_PASSWORD
+    table: orders
+    cursor: updated_at
+    lookback: 1m
+    ca_file: /certs/ca.crt
+output:
+  format: iceberg
+  path: tables/pulled_orders
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer_id, type: int64 }
+  - { name: amount, type: string }
+  - { name: status, type: string }
+  - { name: updated_at, type: timestamp }

@@ -1,0 +1,10 @@
+# Module 4: the shop's public exchange rates, on the one host this console may reach. No
+# credential: the endpoint needs none.
+dataset: rates
+source:
+  http:
+    url: http://api:8080/v1/public/rates
+    records: data
+output:
+  format: iceberg
+  path: outputs/rates       # under the console's data dir

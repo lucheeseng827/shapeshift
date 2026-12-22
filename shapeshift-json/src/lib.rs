@@ -28,20 +28,24 @@
 //! assert_eq!(rows[0]["id"], 1);
 //! ```
 
+mod avro;
 mod cap;
 mod csv;
 mod error;
+mod protobuf;
 mod source;
 mod tape;
 mod xml;
 
+pub use crate::avro::{AvroDatum, AvroReader};
+pub use crate::csv::CsvReader;
+pub use crate::protobuf::{ProtoSchema, MOST_PROTO_FILES};
+pub use crate::xml::XmlReader;
 pub use error::JsonError;
+/// The tape a [`TapeSource`] gives, for a source this crate does not read (a Parquet file's rows).
+pub use simd_json::Tape;
 pub use source::{
-    is_rereadable, is_stdin, open_reader, open_source, JsonArrayReader, JsonlReader,
+    is_rereadable, is_stdin, open_avro, open_reader, open_source, JsonArrayReader, JsonlReader,
     RecordSource,
 };
-pub use tape::{
-    OwnedTape, TapeJsonArrayReader, TapeJsonlReader, TapeRecord, TapeSource,
-};
-pub use crate::csv::CsvReader;
-pub use crate::xml::XmlReader;
+pub use tape::{OwnedTape, TapeJsonArrayReader, TapeJsonlReader, TapeRecord, TapeSource};

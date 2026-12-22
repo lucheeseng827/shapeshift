@@ -1,0 +1,7 @@
+transition:
+  old: { brokers: [unused:9092] }
+  new: { brokers: [unused:9092] }
+  topics: [orders-435-1795919563915187324]
+  offsets: preserved
+  sample: { records: all, range: 50 }
+  fence_wait: 0s

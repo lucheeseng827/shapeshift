@@ -504,6 +504,108 @@ fn catalog_credentials_come_from_the_environment_never_the_spec() {
     fs::remove_dir_all(&d).ok();
 }
 
+/// The places a catalog's tables may be (`SHAPESHIFT_CATALOG_LOCATIONS`) are read with its
+/// credentials, by every command that reaches a catalog (a write, a compaction, files added, an
+/// expiry, a synced table's step into a rebuild and its adoption, a check): one that is not the
+/// URL of a directory is refused before any request, and places that are let the run reach the
+/// catalog.
+#[cfg(feature = "object_store")]
+#[test]
+fn the_places_a_catalogs_tables_may_be_come_from_the_environment() {
+    let d = workdir("catalog-places");
+    let input = d.join("in.jsonl");
+    fs::write(&input, "{\"id\":1}\n").unwrap();
+    let input = input.to_str().unwrap();
+    let (addr, seen) = listener();
+    let uri = format!("http://{addr}");
+    // A synced table kept by the catalog (its source and seed are never reached), and rules
+    // for a check.
+    let spec = d.join("synced.yaml");
+    fs::write(
+        &spec,
+        format!(
+            "dataset: orders
+source: {{ kafka: {{ brokers: ['127.0.0.1:9'], topic: pg.public.orders }} }}
+changes: {{ preset: debezium-postgres }}
+sync:
+  seed:
+    postgres: {{ url: 'postgres://u@127.0.0.1:9/shop', table: orders }}
+schema: strict
+columns:
+  - {{ name: id, type: int64 }}
+  - {{ name: v, type: string }}
+output: {{ format: iceberg, catalog: {{ uri: '{uri}', table: lake.t }}, merge_on: [id] }}
+"
+        ),
+    )
+    .unwrap();
+    let spec = spec.to_str().unwrap();
+    let rules = d.join("rules.yaml");
+    fs::write(&rules, "quality: []\n").unwrap();
+    let rules = rules.to_str().unwrap();
+    let rebuild = d.join("r1");
+    let rebuild = rebuild.to_str().unwrap();
+    let run = |args: &[&str], places: &str| {
+        let out = Command::new(bin())
+            .args(args)
+            .env_remove("SHAPESHIFT_CATALOG_TOKEN")
+            .env_remove("SHAPESHIFT_CATALOG_CREDENTIAL")
+            .env_remove("SHAPESHIFT_CATALOG_SCOPE")
+            .env_remove("SHAPESHIFT_CATALOG_OAUTH2_SERVER_URI")
+            .env("SHAPESHIFT_CATALOG_LOCATIONS", places)
+            .env("RUST_LOG", "off")
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // A check that could not run exits 2; the others, 1.
+    for (args, exit) in [
+        (
+            vec!["shape", "-i", input, "--catalog", &uri, "--table", "lake.t"],
+            1,
+        ),
+        (vec!["compact", "lake.t", "--catalog", &uri], 1),
+        (
+            vec![
+                "add-files",
+                "lake.t",
+                "s3://lake/wh/x.parquet",
+                "--catalog",
+                &uri,
+            ],
+            1,
+        ),
+        (vec!["expire", "lake.t", "--catalog", &uri], 1),
+        (vec!["sync", "--spec", spec, "--into", rebuild], 1),
+        (vec!["sync", "adopt", "--spec", spec, "--from", rebuild], 1),
+        (
+            vec!["check", "--spec", rules, "--catalog", &uri, "lake.t"],
+            2,
+        ),
+    ] {
+        let (code, err) = run(&args, "s3://lake/wh, /tmp/wh");
+        assert_eq!(code, Some(exit), "{args:?}: {err}");
+        assert!(
+            err.contains("SHAPESHIFT_CATALOG_LOCATIONS names \"/tmp/wh\""),
+            "{args:?}: {err}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty(), "no request was made");
+    let (code, err) = run(
+        &["shape", "-i", input, "--catalog", &uri, "--table", "lake.t"],
+        "s3://lake/wh",
+    );
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        !seen.lock().unwrap().is_empty(),
+        "the catalog was reached: {err}"
+    );
+    fs::remove_dir_all(&d).ok();
+}
+
 /// On a system with no CA certificates, the HTTP clients cannot start. A catalog run and an
 /// object-store run both say so, and what to do, rather than "builder error". (The system's
 /// roots are hidden with SSL_CERT_FILE and SSL_CERT_DIR, which the TLS setup reads on Linux;
@@ -1153,6 +1255,7 @@ fn a_catalog_uri_with_credentials_never_reaches_the_output() {
     for args in [
         vec!["shape", "-i", input, "--catalog", uri, "--table", "lake.t"],
         vec!["compact", "lake.t", "--catalog", uri],
+        vec!["add-files", "lake.t", "s3://b/x.parquet", "--catalog", uri],
         vec!["expire", "lake.t", "--catalog", uri, "--older-than", "1d"],
     ] {
         let out = run(&args);
@@ -1789,6 +1892,25 @@ fn serve_without_the_console_says_how_to_get_it() {
     assert!(!String::from_utf8_lossy(&help.stdout).contains("serve"));
 }
 
+/// In a build without the referee (the release binary, the image), `transition` says how to get
+/// it, with exit status 2, and --help does not list it.
+#[cfg(not(feature = "transition"))]
+#[test]
+fn transition_without_the_referee_says_how_to_get_it() {
+    for args in [
+        &["transition"][..],
+        &["transition", "check", "--spec", "transition.yaml"][..],
+    ] {
+        let out = Command::new(bin()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("built without the referee"), "{err}");
+        assert!(err.contains("--features transition"), "{err}");
+    }
+    let help = Command::new(bin()).arg("--help").output().unwrap();
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("transition"));
+}
+
 /// One stream, three kinds of record, a non-JSON line: a spec about one kind takes its
 /// rows with `where`, and the others are counted as filtered, never rejected.
 #[test]
@@ -2082,4 +2204,143 @@ fn a_record_nested_past_the_limit_is_a_parse_error_not_a_crash() {
         assert_eq!(reject["raw"].as_str().unwrap().len(), deep.len(), "{name}");
     }
     fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn a_table_or_file_that_is_not_there_is_named() {
+    let d = workdir("not-there");
+    let missing = d.join("nothere");
+    let o = Command::new(bin())
+        .args(["inspect", missing.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(missing.to_str().unwrap()) && err.contains("no such file or directory"),
+        "{err}"
+    );
+
+    // A catalog's `<namespace>.<name>` given without --catalog: the flag is named.
+    for cmd in ["compact", "expire"] {
+        let o = Command::new(bin())
+            .current_dir(&d)
+            .args([cmd, "shop.orders"])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{cmd}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("needs --catalog <uri>"), "{cmd}: {err}");
+    }
+    // A path that holds no table is not taken for a catalog name.
+    let o = Command::new(bin())
+        .args(["compact", d.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("no metadata/version-hint.text") && !err.contains("--catalog"),
+        "{err}"
+    );
+    fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn add_files_adds_parquet_files_in_place_and_refuses_what_the_table_cannot_read() {
+    let d = workdir("add-files");
+    let table = d.join("events");
+    let t = table.to_str().unwrap();
+    let day1 = d.join("day1.jsonl");
+    let day2 = d.join("day2.jsonl");
+    fs::write(&day1, "{\"id\":1,\"region\":\"eu\"}\n").unwrap();
+    fs::write(
+        &day2,
+        "{\"id\":2,\"region\":\"us\"}\n{\"id\":3,\"region\":\"us\"}\n",
+    )
+    .unwrap();
+    let out = run(&[
+        "shape",
+        "-i",
+        day1.to_str().unwrap(),
+        "-o",
+        t,
+        "--to",
+        "iceberg",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Another engine's file: plain Parquet, no field ids, outside the table.
+    let file = d.join("in/day2.parquet");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let f = file.to_str().unwrap();
+    let out = run(&[
+        "shape",
+        "-i",
+        day2.to_str().unwrap(),
+        "-o",
+        f,
+        "--to",
+        "parquet",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = fs::read(&file).unwrap();
+
+    // A dry run checks it and commits nothing.
+    let out = run(&["add-files", t, f, "--dry-run"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("nothing committed (--dry-run)"), "{text}");
+    // The mapping a run would write is said as one it would: none is written yet.
+    assert!(text.contains("  name mapping would be written: "), "{text}");
+    let inspect = String::from_utf8_lossy(&run(&["inspect", t]).stdout).to_string();
+    assert!(inspect.contains("total-records: 1"), "{inspect}");
+
+    // Listed in a file, `#` and blank lines skipped, Windows line ends dropped.
+    let list = d.join("list.txt");
+    fs::write(&list, format!("# day two\r\n\r\n{f}\r\n")).unwrap();
+    let (out, doc) = run_json(&["add-files", t, "--from-list", list.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(doc["command"], "add-files");
+    assert_eq!(doc["committed"], true);
+    assert_eq!(doc["files"], json!({ "added": 1, "outside_table": 1 }));
+    assert_eq!(doc["rows_added"], 2);
+    assert_eq!(doc["name_mapping"], "written");
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        before,
+        "the file is left as it was"
+    );
+    let inspect = String::from_utf8_lossy(&run(&["inspect", t]).stdout).to_string();
+    assert!(inspect.contains("total-records: 3"), "{inspect}");
+
+    // Again: refused, the problem named; under --summary-json stdout is a JSON error.
+    let (out, doc) = run_json(&["add-files", t, f]);
+    assert!(!out.status.success());
+    assert_eq!(doc["ok"], false);
+    let err = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(err.contains("the table already holds it"), "{doc}");
+
+    // No file, and no table.
+    let none = run(&["add-files", t]);
+    assert!(!none.status.success());
+    let err = String::from_utf8_lossy(&none.stderr);
+    assert!(err.contains("given no file to add"), "{err}");
+    let missing = run(&["add-files", d.join("nope").to_str().unwrap(), f]);
+    let err = String::from_utf8_lossy(&missing.stderr);
+    assert!(err.contains("no Iceberg table"), "{err}");
 }

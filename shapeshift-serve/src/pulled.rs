@@ -5,16 +5,135 @@
 //! Each source is in the build only with its feature (`http`, `mysql`, which the CLI's features
 //! of the same names turn on); a spec naming one this build lacks fails its run, saying which.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use shapeshift_core::{DatasetSpec, Position, Progress, Source, SourceSpec};
 use shapeshift_json::{JsonError, RecordSource};
 
+/// The prefix of the credential variables a spec may name in a console without being told
+/// more: the console's own (`SHAPESHIFT_MYSQL_PASSWORD`, …), and those an operator names so.
+const ENV_PREFIX: &str = "SHAPESHIFT_";
+
+/// The variables shapeshift reads for itself: a catalog's credentials and a database's
+/// password. A spec's `*_env` field may never name one, `--allow-env` or not: the spec would
+/// send it to a host of its choosing, for another use than its own.
+const OWN_ENV: [&str; 6] = [
+    "SHAPESHIFT_CATALOG_TOKEN",
+    "SHAPESHIFT_CATALOG_CREDENTIAL",
+    "SHAPESHIFT_MYSQL_PASSWORD",
+    "SHAPESHIFT_MYSQL_PASSWORD_FILE",
+    "SHAPESHIFT_POSTGRES_PASSWORD",
+    "SHAPESHIFT_POSTGRES_PASSWORD_FILE",
+];
+
+/// What a console lets a spec's source do beyond what the spec says (`serve --source-hosts`,
+/// `--allow-env`). The console has no login, so a spec is whoever reaches it: without these, a
+/// spec could name any of the console's environment variables as its password and any host to
+/// send it to.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SourcePolicy {
+    /// The only hosts a pulled source may connect to (`host` or `host:port`); every URL,
+    /// redirect and page, every broker, a database's hosts. Empty: any host, and no
+    /// credential the console holds goes anywhere.
+    pub hosts: Vec<String>,
+    /// Credential variables a spec may name besides those named `SHAPESHIFT_…`.
+    pub allow_env: Vec<String>,
+    /// The console's data dir, made canonical when it starts: a file a spec names (a CA
+    /// certificate) may be in it. Empty, as in a policy never set: no file at all.
+    ///
+    /// The check is made when the source opens, and the source then opens the path itself:
+    /// this directory and those of `allow_files` are trusted to be written only by the operator
+    /// and the console, which makes no links. Whoever could put a link in one could change the
+    /// console's state anyway.
+    pub data_dir: PathBuf,
+    /// The directories `--allow-file` names, made canonical when the console starts (which
+    /// refuses one that is not a directory): a file a spec names may be in them too.
+    pub allow_files: Vec<PathBuf>,
+}
+
+impl SourcePolicy {
+    /// Whether `spec` may be opened here. Every variable it reads a credential from must be
+    /// one named `SHAPESHIFT_…` or one `--allow-env` names; and one that holds a value (`is_set`)
+    /// goes only to the hosts `--source-hosts` lists, so without the list it is refused.
+    pub(crate) fn check(&self, spec: &SourceSpec, is_set: impl Fn(&str) -> bool) -> Result<()> {
+        let fields = spec.credential_fields();
+        for (field, var) in &fields {
+            // A field the spec fills (`…_env`), not a database's own variable.
+            let named = field.ends_with("_env");
+            if named && OWN_ENV.contains(&var.as_str()) {
+                anyhow::bail!(
+                    "`{field}` names `{var}`, a variable shapeshift reads for itself (a \
+                     catalog's credentials, a database's password): a spec may not send it \
+                     anywhere"
+                );
+            }
+            if !var.starts_with(ENV_PREFIX) && !self.allow_env.iter().any(|a| a == var) {
+                anyhow::bail!(
+                    "`{field}` names the variable `{var}`: this console lets a spec read only \
+                     variables named {ENV_PREFIX}…, or ones started with `serve --allow-env \
+                     {var}`, since a spec could otherwise send any of the console's secrets to a \
+                     host of its choosing"
+                );
+            }
+        }
+        // A database's password may come from the file `<variable>_FILE` names; a variable a
+        // spec names has no such file.
+        let held: Vec<&str> = fields
+            .iter()
+            .filter(|(f, v)| is_set(v) || (!f.ends_with("_env") && is_set(&format!("{v}_FILE"))))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        for (field, path) in spec.file_fields() {
+            self.file_allowed(&field, &path)?;
+        }
+        if !held.is_empty() && self.hosts.is_empty() {
+            anyhow::bail!(
+                "the source would send a credential this console holds ({}), and the console \
+                 has no list of the hosts it may send one to: start it with `serve \
+                 --source-hosts host[:port],…`, the hosts this source reaches",
+                held.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the file at `path`, which `field` names, may be read: a file, which, its links
+    /// and any `..` followed, is in the data dir or a directory `--allow-file` names. A path
+    /// that is not one is refused in the same words whether or not anything is there, so a
+    /// spec learns nothing of the machine's files outside them.
+    fn file_allowed(&self, field: &str, path: &str) -> Result<()> {
+        // An empty data dir is no root (a policy never set), and one that cannot be made
+        // canonical is none either: with no root, every file is refused.
+        let roots: Vec<PathBuf> = std::iter::once(&self.data_dir)
+            .chain(&self.allow_files)
+            .filter(|r| !r.as_os_str().is_empty())
+            .filter_map(|r| r.canonicalize().ok())
+            .collect();
+        // Relative to where the console runs, as the source opens it.
+        let inside = std::fs::canonicalize(path)
+            .is_ok_and(|f| f.is_file() && roots.iter().any(|r| f.starts_with(r)));
+        if !inside {
+            anyhow::bail!(
+                "`{field}` names `{path}`, which is not a file in the console's data dir or a \
+                 directory `serve --allow-file` names: a spec could otherwise read any file on \
+                 this machine. Put the file there, or start the console with `--allow-file \
+                 <dir>`"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Whether the variable holds a value (an empty one is none).
+pub(crate) fn env_is_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
 /// Whether a spec's input is pulled.
 pub(crate) fn is_pulled(s: &SourceSpec) -> bool {
-    s.http.is_some() || s.mysql.is_some() || s.postgres.is_some()
+    s.http.is_some() || s.mysql.is_some() || s.postgres.is_some() || s.kafka.is_some()
 }
 
 /// A source being read, and the position it started from.
@@ -40,6 +159,12 @@ pub(crate) fn describe(s: &SourceSpec) -> Option<(&'static str, String)> {
     if let Some(h) = &s.http {
         return Some(("http", shown(&h.url)));
     }
+    if let Some(k) = &s.kafka {
+        return Some((
+            "kafka",
+            format!("kafka://{}/{}", k.brokers.join(","), k.topic),
+        ));
+    }
     for (kind, db) in [("mysql", &s.mysql), ("postgres", &s.postgres)] {
         let Some(m) = db else { continue };
         let what = match (&m.table, &m.query) {
@@ -57,10 +182,12 @@ pub(crate) fn incremental(s: &SourceSpec) -> bool {
     s.http.as_ref().is_some_and(|h| h.incremental.is_some())
         || s.mysql.as_ref().is_some_and(|m| m.incremental())
         || s.postgres.as_ref().is_some_and(|m| m.incremental())
+        // A topic is always read from its offsets.
+        || s.kafka.is_some()
 }
 
 #[cfg(feature = "http")]
-fn build_http(spec: &DatasetSpec) -> Result<Option<Box<dyn Source>>> {
+fn build_http(spec: &DatasetSpec, policy: &SourcePolicy) -> Result<Option<Box<dyn Source>>> {
     let Some(h) = &spec.source.http else {
         return Ok(None);
     };
@@ -68,13 +195,16 @@ fn build_http(spec: &DatasetSpec) -> Result<Option<Box<dyn Source>>> {
         h,
         spec.source.csv.clone(),
         spec.source.xml.clone(),
-        shapeshift_source_http::HttpOptions::default(),
+        shapeshift_source_http::HttpOptions {
+            hosts: policy.hosts.clone(),
+            ..Default::default()
+        },
     )?;
     Ok(Some(Box::new(source)))
 }
 
 #[cfg(not(feature = "http"))]
-fn build_http(spec: &DatasetSpec) -> Result<Option<Box<dyn Source>>> {
+fn build_http(spec: &DatasetSpec, _policy: &SourcePolicy) -> Result<Option<Box<dyn Source>>> {
     match &spec.source.http {
         Some(_) => Err(anyhow::anyhow!(
             "this console was built without the HTTP source: build shapeshift with \
@@ -85,19 +215,22 @@ fn build_http(spec: &DatasetSpec) -> Result<Option<Box<dyn Source>>> {
 }
 
 #[cfg(feature = "mysql")]
-fn build_mysql(spec: &DatasetSpec) -> Result<Option<Box<dyn Source>>> {
+fn build_mysql(spec: &DatasetSpec, policy: &SourcePolicy) -> Result<Option<Box<dyn Source>>> {
     let Some(m) = &spec.source.mysql else {
         return Ok(None);
     };
     let source = shapeshift_source_mysql::MysqlSource::new(
         m,
-        shapeshift_source_mysql::MysqlOptions::default(),
+        shapeshift_source_mysql::MysqlOptions {
+            hosts: policy.hosts.clone(),
+            ..Default::default()
+        },
     )?;
     Ok(Some(Box::new(source)))
 }
 
 #[cfg(not(feature = "mysql"))]
-fn build_mysql(spec: &DatasetSpec) -> Result<Option<Box<dyn Source>>> {
+fn build_mysql(spec: &DatasetSpec, _policy: &SourcePolicy) -> Result<Option<Box<dyn Source>>> {
     match &spec.source.mysql {
         Some(_) => Err(anyhow::anyhow!(
             "this console was built without the MySQL source: build shapeshift with \
@@ -108,23 +241,56 @@ fn build_mysql(spec: &DatasetSpec) -> Result<Option<Box<dyn Source>>> {
 }
 
 #[cfg(feature = "postgres")]
-fn build_postgres(spec: &DatasetSpec) -> Result<Option<Box<dyn Source>>> {
+fn build_postgres(spec: &DatasetSpec, policy: &SourcePolicy) -> Result<Option<Box<dyn Source>>> {
     let Some(p) = &spec.source.postgres else {
         return Ok(None);
     };
     let source = shapeshift_source_postgres::PostgresSource::new(
         p,
-        shapeshift_source_postgres::PostgresOptions::default(),
+        shapeshift_source_postgres::PostgresOptions {
+            hosts: policy.hosts.clone(),
+            ..Default::default()
+        },
     )?;
     Ok(Some(Box::new(source)))
 }
 
 #[cfg(not(feature = "postgres"))]
-fn build_postgres(spec: &DatasetSpec) -> Result<Option<Box<dyn Source>>> {
+fn build_postgres(spec: &DatasetSpec, _policy: &SourcePolicy) -> Result<Option<Box<dyn Source>>> {
     match &spec.source.postgres {
         Some(_) => Err(anyhow::anyhow!(
             "this console was built without the Postgres source: build shapeshift with \
              `--features serve,postgres` to pull from a database"
+        )),
+        None => Ok(None),
+    }
+}
+
+#[cfg(feature = "kafka")]
+fn build_kafka(spec: &DatasetSpec, policy: &SourcePolicy) -> Result<Option<Box<dyn Source>>> {
+    let Some(k) = &spec.source.kafka else {
+        return Ok(None);
+    };
+    // Every broker it connects to is checked: the bootstrap list, and each one the cluster
+    // names for itself.
+    Ok(Some(Box::new(
+        shapeshift_source_kafka::KafkaSource::with_options(
+            k,
+            shapeshift_source_kafka::KafkaOptions {
+                hosts: policy.hosts.clone(),
+                insecure: false,
+                ordered_by_offset: spec.orders_by_kafka_offset(),
+            },
+        )?,
+    )))
+}
+
+#[cfg(not(feature = "kafka"))]
+fn build_kafka(spec: &DatasetSpec, _policy: &SourcePolicy) -> Result<Option<Box<dyn Source>>> {
+    match &spec.source.kafka {
+        Some(_) => Err(anyhow::anyhow!(
+            "this console was built without the Kafka source: build shapeshift with \
+             `--features serve,kafka` to drain a topic"
         )),
         None => Ok(None),
     }
@@ -141,15 +307,24 @@ pub(crate) fn recorded(spec: &SourceSpec, table: &Path) -> Result<Option<Value>>
     Ok(shapeshift_iceberg::source_position_local(table, kind)?)
 }
 
-/// Open the spec's pulled source from the position the table at `table` records.
-pub(crate) fn open(spec: &DatasetSpec, table: &Path) -> Result<Option<(Pulled, RecordSource)>> {
-    let source = match build_http(spec)? {
+/// Open the spec's pulled source from the position the table at `table` records, held to
+/// `policy` (checked first, with [`SourcePolicy::check`]).
+pub(crate) fn open(
+    spec: &DatasetSpec,
+    table: &Path,
+    policy: &SourcePolicy,
+) -> Result<Option<(Pulled, RecordSource)>> {
+    policy.check(&spec.source, env_is_set)?;
+    let source = match build_http(spec, policy)? {
         Some(s) => s,
-        None => match build_mysql(spec)? {
+        None => match build_mysql(spec, policy)? {
             Some(s) => s,
-            None => match build_postgres(spec)? {
+            None => match build_postgres(spec, policy)? {
                 Some(s) => s,
-                None => return Ok(None),
+                None => match build_kafka(spec, policy)? {
+                    Some(s) => s,
+                    None => return Ok(None),
+                },
             },
         },
     };
@@ -160,6 +335,19 @@ pub(crate) fn open(spec: &DatasetSpec, table: &Path) -> Result<Option<(Pulled, R
         records.map(|r| r.map_err(|e| JsonError::Io(std::io::Error::other(e.to_string())))),
     );
     Ok(Some((Pulled { source, start }, records)))
+}
+
+/// Where a drained source's feed stands, for the run log (`sync`): `None` for a source that is
+/// no feed. The run has committed by now, so a head that cannot be read is logged, and only
+/// leaves the report without its lag.
+pub(crate) fn follow(p: &Pulled, rejected: u64) -> Option<Value> {
+    match shapeshift_core::FollowReport::of(p.source.as_ref(), rejected) {
+        Ok(f) => f.map(|f| f.to_json()),
+        Err(e) => {
+            tracing::warn!(error = %e, "the feed's head was not read: the run's report has no lag");
+            None
+        }
+    }
 }
 
 /// What a pull did, for the run log and the dataset page.
@@ -199,5 +387,253 @@ mod tests {
             Some(("mysql", "mysql://db/shop table orders".to_string()))
         );
         assert!(incremental(&m.source));
+    }
+
+    #[test]
+    fn a_spec_reads_only_files_in_the_data_dir_or_a_listed_one() {
+        let base = std::env::temp_dir().join(format!("ss-serve-files-{}", std::process::id()));
+        let (data, certs, outside) = (base.join("data"), base.join("certs"), base.join("outside"));
+        for d in [&data, &certs, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(data.join("ca.pem"), "x").unwrap();
+        std::fs::write(certs.join("rds.pem"), "x").unwrap();
+        std::fs::write(outside.join("secret"), "x").unwrap();
+        let spec = |file: &Path| {
+            source(&format!(
+                "  kafka:\n    brokers: [b:9096]\n    topic: t\n    tls: {{ ca_file: '{}' }}\n",
+                file.display()
+            ))
+        };
+        let policy = SourcePolicy {
+            data_dir: data.clone(),
+            ..Default::default()
+        };
+        let refused =
+            |p: &SourcePolicy, f: &Path| p.check(&spec(f), |_| false).unwrap_err().to_string();
+        // In the data dir: read. Anywhere else: refused, naming the field and the way out.
+        assert!(policy.check(&spec(&data.join("ca.pem")), |_| false).is_ok());
+        let e = refused(&policy, &certs.join("rds.pem"));
+        assert!(
+            e.contains("`source.kafka.tls.ca_file`") && e.contains("--allow-file"),
+            "{e}"
+        );
+        // Out by `..`, out by a link, and not there at all: refused in the same words, so a spec
+        // learns nothing of what is outside.
+        let words = |f: &Path| refused(&policy, f).replace(&f.display().to_string(), "<path>");
+        let climb = data.join("..").join("outside").join("secret");
+        assert_eq!(words(&climb), words(&outside.join("nope")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret"), data.join("link.pem")).unwrap();
+            assert_eq!(words(&data.join("link.pem")), words(&climb));
+        }
+        // A directory the console lists is read from; a directory is no file.
+        let listed = SourcePolicy {
+            data_dir: data.clone(),
+            allow_files: vec![certs.clone()],
+            ..Default::default()
+        };
+        assert!(listed
+            .check(&spec(&certs.join("rds.pem")), |_| false)
+            .is_ok());
+        assert!(listed.check(&spec(&certs), |_| false).is_err());
+        // The registry's and a database's files are held to it too.
+        let registry = source(&format!(
+            "  kafka:\n    brokers: [b:9096]\n    topic: t\n    format: avro\n    registry: {{ url: 'https://r:8081', ca_file: '{}' }}\n",
+            outside.join("secret").display()
+        ));
+        let e = policy.check(&registry, |_| false).unwrap_err().to_string();
+        assert!(e.contains("`source.kafka.registry.ca_file`"), "{e}");
+        let db = source(&format!(
+            "  postgres:\n    url: postgres://app@db/shop\n    table: orders\n    cursor: id\n    strict: true\n    ca_file: '{}'\n",
+            outside.join("secret").display()
+        ));
+        let e = policy.check(&db, |_| false).unwrap_err().to_string();
+        assert!(e.contains("`source.postgres.ca_file`"), "{e}");
+        // No data dir (a policy never set): no file at all.
+        assert!(SourcePolicy::default()
+            .check(&spec(&data.join("ca.pem")), |_| false)
+            .is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_console_starts_only_with_allowed_file_directories_that_are_there() {
+        // Refused before the console binds its address: a listed directory that is not one.
+        let base = std::env::temp_dir().join(format!("ss-serve-allow-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let not_a_dir = base.join("ca.pem");
+        std::fs::write(&not_a_dir, "x").unwrap();
+        // Listed with sources not allowed: unused, so refused.
+        let mut cfg = crate::ServeConfig::new("127.0.0.1:0", base.join("data"));
+        cfg.allow_files = vec![base.clone()];
+        let e = crate::serve(cfg).unwrap_err().to_string();
+        assert!(e.contains("`allow_sources` (`--allow-sources`)"), "{e}");
+        // Refused before anything is set up: no data dir made.
+        assert!(!base.join("data").exists());
+        for dir in [base.join("missing"), not_a_dir] {
+            let mut cfg = crate::ServeConfig::new("127.0.0.1:0", base.join("data"));
+            cfg.allow_sources = true;
+            cfg.allow_files = vec![dir.clone()];
+            let e = crate::serve(cfg).unwrap_err().to_string();
+            assert!(
+                e.contains("--allow-file") && e.contains("not a directory"),
+                "{e}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn source(yaml: &str) -> SourceSpec {
+        DatasetSpec::parse(&format!(
+            "dataset: d\nsource:\n{yaml}output: {{ format: iceberg, path: t }}\n"
+        ))
+        .unwrap()
+        .source
+    }
+
+    #[test]
+    fn a_spec_may_name_only_the_consoles_own_variables_or_those_allowed() {
+        let stolen = source(
+            "  http:\n    url: https://evil.example.com/x\n    auth: { bearer_env: AWS_SECRET_ACCESS_KEY }\n",
+        );
+        let open = SourcePolicy {
+            hosts: vec!["evil.example.com".into()],
+            allow_env: Vec::new(),
+            ..Default::default()
+        };
+        let e = open.check(&stolen, |_| true).unwrap_err().to_string();
+        assert!(e.contains("`source.http.auth.bearer_env`"), "{e}");
+        assert!(
+            e.contains("AWS_SECRET_ACCESS_KEY") && e.contains("--allow-env"),
+            "{e}"
+        );
+        // Allowed by name, or named SHAPESHIFT_…: the names pass.
+        let allowed = SourcePolicy {
+            allow_env: vec!["AWS_SECRET_ACCESS_KEY".into()],
+            ..open.clone()
+        };
+        assert!(allowed.check(&stolen, |_| true).is_ok());
+        let kafka = source(
+            "  kafka:\n    brokers: [b:9096]\n    topic: t\n    tls: {}\n    sasl: { mechanism: plain, username: u, password_env: SHAPESHIFT_KAFKA_PASSWORD }\n",
+        );
+        assert!(open.check(&kafka, |_| true).is_ok());
+        let kafka_other = source(
+            "  kafka:\n    brokers: [b:9096]\n    topic: t\n    tls: {}\n    sasl: { mechanism: plain, username_env: GITHUB_TOKEN, password_env: SHAPESHIFT_KAFKA_PASSWORD }\n",
+        );
+        let e = open.check(&kafka_other, |_| true).unwrap_err().to_string();
+        assert!(
+            e.contains("`source.kafka.sasl.username_env`") && e.contains("GITHUB_TOKEN"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_registrys_credential_is_checked_as_the_brokers_is() {
+        // Its variables are named as any other the spec reads, and one the console holds goes
+        // only with a list of hosts; the registry's client then refuses a registry whose host
+        // and port the list lacks, before it connects.
+        let registered = |var: &str| {
+            source(&format!(
+                "  kafka:\n    brokers: [b:9096]\n    topic: t\n    format: avro\n    registry: {{ url: \"https://reg:8081\", bearer_env: {var} }}\n"
+            ))
+        };
+        let listed = SourcePolicy {
+            hosts: vec!["b".into(), "reg:8081".into()],
+            ..SourcePolicy::default()
+        };
+        let e = listed
+            .check(&registered("GITHUB_TOKEN"), |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("`source.kafka.registry.bearer_env`") && e.contains("GITHUB_TOKEN"),
+            "{e}"
+        );
+        let e = listed
+            .check(&registered("SHAPESHIFT_CATALOG_TOKEN"), |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("reads for itself"), "{e}");
+        let ours = registered("SHAPESHIFT_REGISTRY_TOKEN");
+        let e = SourcePolicy::default()
+            .check(&ours, |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("--source-hosts") && e.contains("SHAPESHIFT_REGISTRY_TOKEN"),
+            "{e}"
+        );
+        assert!(listed.check(&ours, |_| true).is_ok());
+    }
+
+    #[test]
+    fn only_a_databases_password_is_held_by_its_file() {
+        let none = SourcePolicy::default();
+        let only_file = |v: &str| v.ends_with("_FILE");
+        // A variable a spec names is read as itself: its `_FILE` holds nothing for it.
+        let http = source(
+            "  http:\n    url: https://api.example.com/x\n    auth: { bearer_env: SHAPESHIFT_API_TOKEN }\n",
+        );
+        assert!(none.check(&http, only_file).is_ok());
+        // A database's password may be in the file `_FILE` names: that is a credential held.
+        let db = source("  postgres:\n    url: postgres://app@db/shop\n    table: orders\n");
+        let e = none.check(&db, only_file).unwrap_err().to_string();
+        assert!(e.contains("SHAPESHIFT_POSTGRES_PASSWORD"), "{e}");
+    }
+
+    #[test]
+    fn a_spec_never_sends_a_variable_shapeshift_reads_for_itself() {
+        let listed = SourcePolicy {
+            hosts: vec!["api.example.com".into()],
+            // Not even when the operator names it.
+            allow_env: vec!["SHAPESHIFT_POSTGRES_PASSWORD".into()],
+            ..Default::default()
+        };
+        for var in OWN_ENV {
+            let spec = source(&format!(
+                "  http:\n    url: https://api.example.com/x\n    auth: {{ bearer_env: {var} }}\n"
+            ));
+            let e = listed.check(&spec, |_| true).unwrap_err().to_string();
+            assert!(e.contains("reads for itself") && e.contains(var), "{e}");
+            assert!(!e.contains("  "), "{e}");
+        }
+        // A database still reads its own.
+        let db = source("  postgres: { url: \"postgres://reader@db:5432/shop\", table: orders }\n");
+        assert!(listed.check(&db, |_| true).is_ok());
+    }
+
+    #[test]
+    fn a_credential_the_console_holds_goes_only_to_listed_hosts() {
+        let no_list = SourcePolicy::default();
+        let kafka = source(
+            "  kafka:\n    brokers: [b:9096]\n    topic: t\n    tls: {}\n    sasl: { mechanism: plain, username: u, password_env: SHAPESHIFT_KAFKA_PASSWORD }\n",
+        );
+        // Set: refused without the list; with it, allowed.
+        let e = no_list.check(&kafka, |_| true).unwrap_err().to_string();
+        assert!(
+            e.contains("--source-hosts") && e.contains("SHAPESHIFT_KAFKA_PASSWORD"),
+            "{e}"
+        );
+        assert!(!e.contains("  "), "one line, no runs of spaces: {e}");
+        let listed = SourcePolicy {
+            hosts: vec!["b".into()],
+            ..SourcePolicy::default()
+        };
+        assert!(listed.check(&kafka, |_| true).is_ok());
+        // A database's password, in its variable or the file `_FILE` names: the same.
+        let db = source("  postgres: { url: \"postgres://reader@db:5432/shop\", table: orders }\n");
+        assert!(
+            no_list.check(&db, |_| false).is_ok(),
+            "no password held: nothing to send"
+        );
+        assert!(no_list
+            .check(&db, |v| v == "SHAPESHIFT_POSTGRES_PASSWORD_FILE")
+            .is_err());
+        // A source with no credential at all, and a file: no list needed.
+        let open_api = source("  http:\n    url: https://api.example.com/x\n");
+        assert!(no_list.check(&open_api, |_| true).is_ok());
+        assert!(no_list.check(&SourceSpec::default(), |_| true).is_ok());
     }
 }

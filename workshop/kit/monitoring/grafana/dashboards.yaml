@@ -1,0 +1,7 @@
+# Loads the shipped dashboards, docs/monitoring/grafana-*.json, into Grafana (track 04.3).
+apiVersion: 1
+providers:
+  - name: shapeshift
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

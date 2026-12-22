@@ -1,0 +1,14 @@
+# Flink CDC's changelog JSON ({data, op}): +I insert, +U update, -D delete, -U skipped. The feed
+# carries no version, so its changes apply in the order they arrive.
+dataset: orders
+changes:
+  preset: flink-cdc
+output:
+  format: iceberg
+  path: tables/flink_orders
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer, type: string }
+  - { name: status, type: string }
+  - { name: amount, type: float64 }

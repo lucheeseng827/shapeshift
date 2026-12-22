@@ -30,6 +30,7 @@ fn batch(rows: &[Value]) -> (shapeshift_core::SchemaRef, shapeshift_core::Record
         ty,
         transform: None,
         required: false,
+        default: None,
     };
     let mut sh = Shaper::new(
         vec![
@@ -182,6 +183,63 @@ fn an_object_store_merge_leaves_what_a_local_merge_does() {
         "{deletes:?}"
     );
 
+    std::fs::remove_dir_all(&local).ok();
+    std::fs::remove_dir_all(&remote).ok();
+}
+
+#[test]
+fn an_object_store_overwrite_of_partitions_leaves_what_a_local_one_does() {
+    let local = tmp_dir("over-local");
+    let remote = tmp_dir("over-remote");
+    let url = format!("file://{}", remote.display());
+    for rows in &deltas()[..2] {
+        merge_local(&local, rows);
+        merge_url(&url, rows);
+    }
+    // Overwrite `eu` (the first write's file there, of ids 1 and 3, and the delete file
+    // that removed id 1 when it moved to `us`): `us` and `ap` stay.
+    let rows = [row(7, "eu", 70), row(8, "eu", 80)];
+    let parts: Vec<String> = PARTS.iter().map(|s| s.to_string()).collect();
+    let (schema, b) = batch(&rows);
+    let mut s = IcebergSink::create(&local, schema, Compression::Snappy, true, &parts).unwrap();
+    s.overwrite_partitions().unwrap();
+    s.write_batch(&b).unwrap();
+    let a = s.finish().unwrap().overwrite.unwrap();
+    let (schema, b) = batch(&rows);
+    let mut s =
+        ObjectStoreIcebergSink::create(&url, schema, Compression::Snappy, true, &parts).unwrap();
+    s.overwrite_partitions().unwrap();
+    s.write_batch(&b).unwrap();
+    let o = s.finish().unwrap().overwrite.unwrap();
+    assert_eq!(a, o, "the two sinks reported different overwrites");
+    assert_eq!(
+        (
+            o.partitions,
+            o.data_files_removed,
+            o.records_removed,
+            o.delete_files_removed
+        ),
+        (1, 1, 2, 1),
+        "{o:?}"
+    );
+    assert_eq!(live(&local), live(&remote));
+    assert_eq!(
+        live(&remote),
+        vec![
+            (None, "ap".into(), 99),
+            (Some(1), "us".into(), 10),
+            (Some(2), "us".into(), 21),
+            (Some(7), "eu".into(), 70),
+            (Some(8), "eu".into(), 80),
+        ]
+    );
+    // A merge sink does not overwrite.
+    let (schema, _) = batch(&rows);
+    let key = ["id".to_string()];
+    let mut m =
+        ObjectStoreIcebergSink::create_merge(&url, schema, Compression::Snappy, &parts, &key)
+            .unwrap();
+    assert!(m.overwrite_partitions().is_err());
     std::fs::remove_dir_all(&local).ok();
     std::fs::remove_dir_all(&remote).ok();
 }
@@ -520,5 +578,154 @@ fn a_place_in_another_kind_of_store_is_not_probed() {
     );
     let s = relocate_iceberg(&url("b"), &options(Some(Identity::Moved))).unwrap();
     assert!(s.committed, "{s:?}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// An overwrite is planned against the table as its write loaded it. Beaten to the commit by
+/// another writer, it is refused, on local disk and on an object store without a catalog
+/// alike: never rebuilt onto the winner, where its plan would drop the winner's files or
+/// remove nothing. The winner's rows stay, and the overwrite runs again from the new head.
+#[test]
+fn an_overwrite_beaten_to_its_commit_is_refused_and_the_winners_rows_stay() {
+    let parts: Vec<String> = PARTS.iter().map(|s| s.to_string()).collect();
+    for on_store in [false, true] {
+        let dir = tmp_dir(if on_store {
+            "over-race-store"
+        } else {
+            "over-race-local"
+        });
+        let url = format!("file://{}", dir.display());
+        let open = |rows: &[Value],
+                    overwrite: bool|
+         -> (Box<dyn Sink>, shapeshift_core::RecordBatch) {
+            let (schema, b) = batch(rows);
+            let sink: Box<dyn Sink> = if on_store {
+                let mut s =
+                    ObjectStoreIcebergSink::create(&url, schema, Compression::Snappy, true, &parts)
+                        .unwrap();
+                if overwrite {
+                    s.overwrite_partitions().unwrap();
+                }
+                Box::new(s)
+            } else {
+                let mut s =
+                    IcebergSink::create(&dir, schema, Compression::Snappy, true, &parts).unwrap();
+                if overwrite {
+                    s.overwrite_partitions().unwrap();
+                }
+                Box::new(s)
+            };
+            (sink, b)
+        };
+        let (mut first, b) = open(&[row(1, "eu", 10), row(2, "us", 20)], false);
+        first.write_batch(&b).unwrap();
+        first.finish().unwrap();
+        // The overwrite of `eu` loads the table; another writer appends to `eu` and commits
+        // first.
+        let (mut over, b) = open(&[row(3, "eu", 30)], true);
+        over.write_batch(&b).unwrap();
+        let (mut other, b) = open(&[row(4, "eu", 40)], false);
+        other.write_batch(&b).unwrap();
+        other.finish().unwrap();
+        let err = over.finish().unwrap_err();
+        assert!(
+            matches!(err, shapeshift_core::ShapeError::Conflict(_)),
+            "on_store={on_store}: expected a conflict, got {err}"
+        );
+        assert_eq!(
+            live(&dir),
+            vec![
+                (Some(1), "eu".into(), 10),
+                (Some(2), "us".into(), 20),
+                (Some(4), "eu".into(), 40),
+            ],
+            "on_store={on_store}"
+        );
+        // Run again from the new head: `eu` is replaced, the winner's row with it.
+        let (mut again, b) = open(&[row(3, "eu", 30)], true);
+        again.write_batch(&b).unwrap();
+        again.finish().unwrap();
+        assert_eq!(
+            live(&dir),
+            vec![(Some(2), "us".into(), 20), (Some(3), "eu".into(), 30)],
+            "on_store={on_store}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// A merge into a table another engine's equality deletes reach, through the object-store
+/// sink: `promoted`, which Iceberg's own Java writers made in Flink's upsert mode (its key `n`
+/// an `int` promoted to `long`; equality deletes removed 1, 2 and 4). Its copy in a store
+/// reads the same deletes through the store's reads, and merges as a local copy does.
+#[test]
+fn an_object_store_merge_applies_equality_deletes_as_a_local_one_does() {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &to.join(e.file_name()));
+            } else if !e.file_name().to_string_lossy().ends_with(".crc") {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../shapeshift-iceberg/tests/fixtures/equality/promoted");
+    let root = tmp_dir("equality");
+    let (local, remote) = (root.join("local"), root.join("remote"));
+    copy(&fixture, &local);
+    copy(&fixture, &remote);
+
+    let rows: Vec<Value> = [1, 2, 3, 4, 6, 7]
+        .iter()
+        .map(|n| json!({ "n": n, "v": format!("m{n}") }))
+        .collect();
+    // `n` is the table's identifier field: required.
+    let col = |name: &str, ty, required| ColumnSpec {
+        name: name.into(),
+        from: None,
+        ty,
+        transform: None,
+        required,
+        default: None,
+    };
+    let cols = || {
+        vec![
+            col("n", ColumnType::Int64, true),
+            col("v", ColumnType::String, false),
+        ]
+    };
+    let key = ["n".to_string()];
+    let merge = |sink: &mut dyn Sink| {
+        let mut sh = Shaper::new(cols(), false).unwrap();
+        for r in &rows {
+            sh.push(r).unwrap();
+        }
+        sink.write_batch(&sh.flush().unwrap().unwrap()).unwrap();
+    };
+    let schema = Shaper::new(cols(), false).unwrap().table_schema();
+    let mut a =
+        IcebergSink::create_merge(&local, schema.clone(), Compression::Snappy, &[], &key).unwrap();
+    merge(&mut a);
+    let a = a.finish().unwrap().merge.unwrap();
+    let url = format!("file://{}", remote.display());
+    let mut b =
+        ObjectStoreIcebergSink::create_merge(&url, schema, Compression::Snappy, &[], &key).unwrap();
+    merge(&mut b);
+    let b = b.finish().unwrap().merge.unwrap();
+
+    assert_eq!(a, b);
+    // 1 and 4 were deleted by value: inserted again, with nothing to delete. 2 is matched in
+    // the file that rewrote it only; 3, 2 and 6 are replaced.
+    assert_eq!((b.keys_inserted, b.keys_updated), (3, 3), "{b:?}");
+    assert_eq!((b.prior_rows_replaced, b.position_deletes), (3, 3), "{b:?}");
+    let info = inspect_iceberg(&url).unwrap();
+    let here = inspect(&local).unwrap();
+    assert_eq!(
+        (info.total_records, info.total_position_deletes),
+        (here.total_records, here.total_position_deletes)
+    );
     std::fs::remove_dir_all(&root).ok();
 }

@@ -1,0 +1,2 @@
+{"action": "changed", "at": "2026-11-02T09:15:00Z", "order": {"id": 3, "customer": "Linus", "status": "packed", "amount": 99.99}}
+{"action": "changed", "at": "2026-11-02T09:22:00Z", "order": {"id": 2, "customer": "Grace", "status": "paid", "amount": 3.0}}

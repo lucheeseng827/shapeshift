@@ -15,6 +15,10 @@ shapeshift-core = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
+# The buffer a value is written to as a parameter (an `xid8`'s eight bytes).
+bytes = { workspace = true }
+# Where a read to the settled horizon stops, and a read held back there.
+tracing = { workspace = true }
 # The synchronous client; dates, JSON and UUIDs decoded by its own codecs.
 postgres = { version = "0.19", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 # TLS on rustls with ring (as the other sources), the public roots bundled.

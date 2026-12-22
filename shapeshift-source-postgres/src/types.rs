@@ -80,6 +80,36 @@ fn numeric_text(raw: &[u8]) -> std::result::Result<String, Boxed> {
     Ok(out)
 }
 
+/// An `xid8`, a transaction's full 64-bit id (its binary form is 8 bytes, big-endian): read as
+/// a number, and bound back as one where a position is compared with it.
+#[derive(Debug)]
+struct Xid8(u64);
+
+impl<'a> FromSql<'a> for Xid8 {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> std::result::Result<Self, Boxed> {
+        let bytes: [u8; 8] = raw.try_into().map_err(|_| "an xid8 is 8 bytes")?;
+        Ok(Xid8(u64::from_be_bytes(bytes)))
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::XID8
+    }
+}
+
+impl ToSql for Xid8 {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> std::result::Result<postgres::types::IsNull, Boxed> {
+        out.extend_from_slice(&self.0.to_be_bytes());
+        Ok(postgres::types::IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::XID8
+    }
+    postgres::types::to_sql_checked!();
+}
+
 /// An enum's label (its binary form is the label's text).
 struct Label(String);
 
@@ -107,6 +137,8 @@ fn instant(t: NaiveDateTime) -> String {
 pub(crate) fn orderable(ty: &Type, tiebreak: bool) -> bool {
     match *ty {
         Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => true,
+        // A transaction's id: the cursor of a table of changes read to its settled horizon.
+        Type::XID8 => !tiebreak,
         Type::DATE | Type::TIMESTAMP | Type::TIMESTAMPTZ => true,
         Type::FLOAT4 | Type::FLOAT8 => !tiebreak,
         Type::UUID => tiebreak,
@@ -123,6 +155,7 @@ pub(crate) fn check(name: &str, ty: &Type) -> Result<()> {
             | Type::INT4
             | Type::INT8
             | Type::OID
+            | Type::XID8
             | Type::FLOAT4
             | Type::FLOAT8
             | Type::NUMERIC
@@ -171,6 +204,7 @@ pub(crate) fn json_of(row: &postgres::Row, i: usize, name: &str, ty: &Type) -> R
         Type::INT4 => get!(i32).map(Value::from),
         Type::INT8 => get!(i64).map(Value::from),
         Type::OID => get!(u32).map(Value::from),
+        Type::XID8 => get!(Xid8).map(|x| Value::from(x.0)),
         // A non-finite float is written as Postgres prints it, as a NUMERIC's NaN is: a JSON
         // number cannot hold it, and null would lose it.
         Type::FLOAT4 => get!(f32).map(|f| float(f64::from(f), Some(f.to_string()))),
@@ -240,6 +274,7 @@ pub(crate) fn param_of(ty: &Type, v: &Value) -> Result<Box<dyn ToSql + Sync + Se
         Type::INT4 => Box::new(text.parse::<i32>().map_err(|_| nope())?),
         Type::INT8 => Box::new(text.parse::<i64>().map_err(|_| nope())?),
         Type::OID => Box::new(text.parse::<u32>().map_err(|_| nope())?),
+        Type::XID8 => Box::new(Xid8(text.parse::<u64>().map_err(|_| nope())?)),
         Type::FLOAT4 => Box::new(text.parse::<f32>().map_err(|_| nope())?),
         Type::FLOAT8 => Box::new(text.parse::<f64>().map_err(|_| nope())?),
         Type::DATE => Box::new(instant().ok_or_else(nope)?.date()),

@@ -10,7 +10,7 @@ groups:
         labels:
           severity: "warning"
         annotations:
-          summary: "{{ $labels.command }} of {{ $labels.dataset }} last exited {{ $value }}"
+          summary: "{{ $labels.command }} of {{ $labels.dataset }}{{ $labels.table }} last exited {{ $value }}"
           description: "75: another writer committed first (run it again); 1: the run failed. See its --summary-json or log."
       - alert: ShapeshiftDatasetStale
         expr: "time() - shapeshift_run_last_success_timestamp_seconds > 6 * 3600"
@@ -18,7 +18,7 @@ groups:
         labels:
           severity: "warning"
         annotations:
-          summary: "{{ $labels.dataset }}: no successful {{ $labels.command }} for over 6 h"
+          summary: "{{ $labels.dataset }}{{ $labels.table }}: no successful {{ $labels.command }} for over 6 h"
           description: "Change 6 * 3600 to the dataset's own window. A run killed before it could write leaves the file stale; the end timestamp shows when it last ran."
       - alert: ShapeshiftConsoleNeedsALook
         expr: "shapeshift_attention > 0"
@@ -42,3 +42,79 @@ groups:
           severity: "warning"
         annotations:
           summary: "{{ $labels.dataset }}: its source position is over an hour behind"
+      - alert: ShapeshiftCheckBreach
+        expr: "shapeshift_check_last_rows_breaching > 0"
+        for: 0m
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "{{ $labels.table }}: the last check read {{ $value }} row(s) that break a quarantine or error rule"
+          description: "shapeshift_check_last_rule_failures says which rules; the check's --summary-json names the first such row (its data file and position)."
+      - alert: ShapeshiftTableStale
+        expr: "time() - shapeshift_check_last_commit_timestamp_seconds > 3600"
+        for: 15m
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "{{ $labels.table }}: no commit for over an hour"
+          description: "A stalled stream. Change 3600 to the table's own window, or write one rule per table with a {table=\"...\"} matcher; shapeshift_check_last_rows_added says how much its last snapshots added. A checker that stopped running leaves this reading its last file: ShapeshiftCheckNotRunning says so."
+      - alert: ShapeshiftCheckNotRunning
+        expr: "time() - shapeshift_run_last_end_timestamp_seconds{command=\"check\"} > 7200"
+        for: 15m
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "{{ $labels.table }}: no check has run for over two hours"
+          description: "The check's own schedule stopped (cron, a CronJob): ShapeshiftCheckBreach and ShapeshiftTableStale read the file it last wrote. Change 7200 to twice the check's interval."
+  - name: shapeshift-sync
+    rules:
+      - alert: ShapeshiftSyncLagging
+        expr: "shapeshift_sync_lag_seconds > 900"
+        for: 15m
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "{{ $labels.dataset }}: the table is {{ $value }}s behind its change feed"
+          description: "Steps run but fall behind the feed: run them more often, or look at the last step's duration. Change 900 to the table's own window."
+      - alert: ShapeshiftSyncHeadroomLow
+        expr: "shapeshift_sync_headroom_seconds < 3600"
+        for: 5m
+        labels:
+          severity: "critical"
+        annotations:
+          summary: "{{ $labels.dataset }}: under an hour before the feed ({{ $labels.budget }}) drops changes the table has not read"
+          description: "The feed's retention less the table's lag. At 0 the table can only be seeded again: catch the steps up, or lengthen the retention."
+      - alert: ShapeshiftSyncSlotNearLimit
+        expr: "shapeshift_sync_slot_safe_wal_size_bytes < 1073741824"
+        for: 5m
+        labels:
+          severity: "critical"
+        annotations:
+          summary: "{{ $labels.dataset }}: the capture's replication slot has under 1 GiB of WAL left before Postgres drops it"
+          description: "From `sync slot`: the capture is behind or stopped, and the source keeps WAL for it. A dropped slot loses changes: the table must be seeded again."
+      - alert: ShapeshiftSyncVerifyFound
+        expr: "shapeshift_sync_verify_last_missing + shapeshift_sync_verify_last_extra + shapeshift_sync_verify_last_differ > 0"
+        for: 0m
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "{{ $labels.dataset }}: the last verify found {{ $value }} key(s) where the table and its source differ"
+          description: "Missing from the table, extra in it, or a differing row, read again to confirm. The verify's --summary-json lists the first keys (unless --no-keys)."
+  - name: shapeshift-migration
+    rules:
+      - alert: ShapeshiftTransitionDiverged
+        expr: "shapeshift_transition_state{state=\"diverged\"} == 1"
+        for: 0m
+        labels:
+          severity: "critical"
+        annotations:
+          summary: "The copied topic no longer matches the original"
+          description: "The last transition check ruled diverged: do not cut over. Its journal and --summary-json say which ranges differ."
+      - alert: ShapeshiftTransitionFindings
+        expr: "sum by (kind) (shapeshift_transition_findings) > 0"
+        for: 0m
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "The last transition check found {{ $value }} problem(s) of kind {{ $labels.kind }}"
+          description: "Records, groups, schemas or settings that differ between the two clusters: the check's report lists them."

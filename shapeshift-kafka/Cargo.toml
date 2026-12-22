@@ -1,0 +1,48 @@
+# shapeshift-kafka — a Kafka client in Rust, synchronous, for the reads a consumer and an
+# auditor make: metadata, offsets, fetches of record batches, groups and their offsets, topic
+# settings. The Kafka source and transition's Log stand on it, each behind its own feature,
+# so the lean binary links none of it.
+[package]
+name = "shapeshift-kafka"
+description = "shapeshift's Kafka client: Rust, one thread, TLS and SASL, the reads a consumer and an auditor make."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# Creating topics, producing, deleting records, transactions: for tests and rigs that need a
+# topic to read. Nothing that reads needs it.
+write = []
+
+[dependencies]
+# Both already in this workspace's lock, both pure Rust: the deflate backend in Rust.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+snap = { workspace = true }
+# lz4 and zstd batches, both pure Rust (no C codec): LZ4's frame format, as Kafka writes it
+# (KIP-57), and zstd frames.
+lz4_flex = "0.11"
+ruzstd = { workspace = true }
+# TLS and SASL, all already in this workspace's lock: rustls with ring (as the other sources),
+# the public roots bundled, PEM for a CA file; ring's HMAC, PBKDF2 and randomness for SCRAM.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+rustls-pemfile = "2"
+ring = "0.17"
+base64 = { workspace = true }
+
+# Against a real broker: skipped unless SS_KAFKA_BROKERS names one (see the file).
+[[test]]
+name = "live"
+required-features = ["write"]
+
+# The load of a feed soak: a steady rate with a burst (see the file).
+[[example]]
+name = "steady"
+required-features = ["write"]
+
+# The same records to several topics: a copy that keeps offsets, for measuring a referee.
+[[example]]
+name = "load"
+required-features = ["write"]
