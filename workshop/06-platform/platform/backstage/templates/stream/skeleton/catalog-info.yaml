@@ -1,0 +1,24 @@
+# This stream in Backstage's catalog: who owns it, what it reads and writes, where it runs.
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: stream-${{ values.name }}
+  title: ${{ values.name }} (stream)
+  description: The shop's public.${{ values.table }}, kept level in the lake by shapeshift sync
+  annotations:
+    argocd/app-name: stream-${{ values.name }}
+  tags: [shapeshift, stream]
+  links:
+    - url: http://localhost:8090/applications/argocd/stream-${{ values.name }}
+      title: Argo CD
+    - url: http://localhost:3300/streams/${{ values.name }}
+      title: Repository
+spec:
+  type: stream
+  lifecycle: production
+  owner: ${{ values.owner }}
+  system: shop-lake
+  dependsOn:
+    - resource:shop-postgres
+    - resource:kafka
+    - resource:lake

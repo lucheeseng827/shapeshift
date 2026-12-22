@@ -1,0 +1,29 @@
+# The stream base: what every stream runs, owned by the platform team. A stream's repository
+# names it by a tag of this repository (`?ref=v1`), adds its own spec and connector, and owns
+# nothing else. A change here reaches a stream when its repository moves to the new tag, so the
+# platform team tags a change and the streams take it one at a time (module 7).
+#
+# What a stream runs, in the order Argo CD applies it:
+#   PreSync   the ConfigMap `stream-plan` (wave -1), then the Job `plan`: `shapeshift plan`
+#             against the live table. A breaking change fails it, and nothing else is applied.
+#   Sync      the Secret and the ConfigMap `stream` (wave -1); the Job `connector` (wave 0),
+#             which registers the Debezium connector and waits for it to run; then the CronJobs
+#             (wave 1): `sync` each minute, `verify` each hour.
+#   PostDelete  the Job `decommission`, once the stream is retired (a DECOMMISSIONED file in its
+#             repository): the connector deleted, its replication slot and publication dropped.
+#             The table is kept.
+#
+# v1 is this file as it is. v2 (module 6) adds `maintain.yaml`, an hourly compact and expire.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - secret.yaml
+  - plan.yaml
+  - connector.yaml
+  - sync.yaml
+  - verify.yaml
+  - decommission.yaml
+images:
+  - name: shapeshift
+    newName: localhost/shapeshift
+    newTag: 0.7.0

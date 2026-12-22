@@ -1,0 +1,22 @@
+{
+  "name": "orders",
+  "connect": "http://connect.data.svc.cluster.local:8083",
+  "kafka": "kafka.data.svc.cluster.local:9092",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres.data.svc.cluster.local",
+    "database.port": "5432",
+    "database.user": "lab",
+    "database.password": "${env:SHOP_PASSWORD}",
+    "database.dbname": "shop",
+    "topic.prefix": "shop",
+    "table.include.list": "public.orders",
+    "plugin.name": "pgoutput",
+    "slot.name": "stream_orders",
+    "publication.name": "stream_orders",
+    "publication.autocreate.mode": "filtered",
+    "snapshot.mode": "no_data",
+    "tombstones.on.delete": "false",
+    "decimal.handling.mode": "string"
+  }
+}

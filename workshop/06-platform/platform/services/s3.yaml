@@ -1,0 +1,57 @@
+# An S3 stand-in (Adobe S3Mock), bucket `lake`: where every stream's table lives. It speaks S3,
+# conditional puts included, so shapeshift's commit guard works as on S3, and keeps its objects on
+# a volume across restarts. It takes any access key; real S3 checks them.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: s3
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: s3 }
+  template:
+    metadata:
+      labels: { app: s3 }
+    spec:
+      containers:
+        - name: s3
+          image: docker.io/adobe/s3mock:4.7.0@sha256:468ba0b0e87f20ad54fbb6085e98c143f5bd1e384a844fa12a58535b4e39d4aa
+          env:
+            - { name: COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS, value: "lake,lake-eu" }
+            - { name: COM_ADOBE_TESTING_S3MOCK_STORE_ROOT, value: /data }
+            - { name: COM_ADOBE_TESTING_S3MOCK_STORE_RETAIN_FILES_ON_EXIT, value: "true" }
+          ports:
+            - containerPort: 9090
+          readinessProbe:
+            tcpSocket: { port: 9090 }
+            periodSeconds: 5
+          resources:
+            requests: { memory: 256Mi }
+            limits: { memory: 768Mi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: s3
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: s3
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: s3
+spec:
+  selector: { app: s3 }
+  ports:
+    - port: 9090

@@ -1,0 +1,24 @@
+# The shop's `${{ values.table }}`, kept level in the lake by `shapeshift sync`: the rows Postgres
+# already holds are read in chunks by primary key (the seed), while Debezium's feed of its
+# changes, captured from before the first step, follows through Kafka.
+dataset: ${{ values.name }}
+schema: strict                                      # the columns below, and no others
+source:
+  kafka: { brokers: [kafka.data.svc.cluster.local:9092], topic: shop.public.${{ values.table }} }   # the follow
+changes:
+  preset: debezium-postgres
+sync:
+  seed:
+    postgres:
+      url: postgres://lab@postgres.data.svc.cluster.local/shop   # its password: SHAPESHIFT_POSTGRES_PASSWORD
+      table: public.${{ values.table }}
+    chunk: ${{ values.chunk }}                                      # rows a step reads of the seed
+  slot: { name: ${{ values.slot }} }                     # the capture's slot, read each step
+output:
+  format: iceberg
+  path: s3://lake/streams/${{ values.name }}
+  merge_on: [${{ values.key }}]
+columns:
+{%- for c in values.columns %}
+  - { name: ${{ c.name }}, type: ${{ c.type }}{% if c.name == values.key %}, required: true{% endif %} }
+{%- endfor %}

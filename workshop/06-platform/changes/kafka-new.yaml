@@ -1,0 +1,67 @@
+# The new Kafka cluster (module 8): a cluster of its own (another id), one broker, beside the old
+# one until every stream has moved. Clients bootstrap from kafka-new.data:9092.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka-new
+spec:
+  serviceName: kafka-new
+  replicas: 1
+  selector:
+    matchLabels: { app: kafka-new }
+  template:
+    metadata:
+      labels: { app: kafka-new }
+    spec:
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: kafka-new
+          image: docker.io/apache/kafka:3.9.1@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed
+          env:
+            # The cluster's id: kept, so the broker finds its own data again after a restart.
+            - { name: CLUSTER_ID, value: MkU3OEVBNTcwNTJENDM2Qg }
+            - { name: KAFKA_NODE_ID, value: "1" }
+            - { name: KAFKA_PROCESS_ROLES, value: "broker,controller" }
+            - { name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093" }
+            - { name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://kafka-new-0.kafka-new.data.svc.cluster.local:9092" }
+            - { name: KAFKA_CONTROLLER_LISTENER_NAMES, value: CONTROLLER }
+            - { name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT" }
+            - { name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@localhost:9093" }
+            - { name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1" }
+            - { name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "1" }
+            - { name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "1" }
+            - { name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS, value: "0" }
+            - { name: KAFKA_NUM_PARTITIONS, value: "2" }
+            - { name: KAFKA_LOG_DIRS, value: /var/lib/kafka/data }
+            - { name: KAFKA_HEAP_OPTS, value: "-Xms256m -Xmx512m" }
+          ports:
+            - { name: kafka, containerPort: 9092 }
+          readinessProbe:
+            tcpSocket: { port: 9092 }
+            periodSeconds: 5
+          resources:
+            requests: { memory: 512Mi }
+            limits: { memory: 1Gi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/kafka/data }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+---
+# Headless: kafka-new-0.kafka-new.data reaches the broker by name, as it advertises itself.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-new
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: kafka-new }
+  ports:
+    - { name: kafka, port: 9092 }

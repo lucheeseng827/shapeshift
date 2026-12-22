@@ -1,0 +1,74 @@
+# When a stream is retired (a file named DECOMMISSIONED in its repository), Argo CD removes the
+# stream, then runs this: the connector deleted, its replication slot and publication dropped, so
+# Postgres stops keeping WAL for a capture nobody reads. A slot left behind keeps WAL until the
+# disk fills. The table is kept: its data is the owner's to delete, on purpose, not a side effect
+# of removing a stream.
+#
+# A PostDelete hook runs after the stream's own objects are gone, so it brings its own: this
+# Secret, and the ConfigMap `stream-decommission` (the connector.json, made by the stream's
+# kustomization.yaml), both hooks of the same phase, applied before the Job (wave -1).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: decommission-credentials
+  annotations:
+    argocd.argoproj.io/hook: PostDelete
+    argocd.argoproj.io/hook-delete-policy: HookSucceeded
+    argocd.argoproj.io/sync-wave: "-1"
+stringData:
+  PGPASSWORD: lab-pg
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: decommission
+  annotations:
+    argocd.argoproj.io/hook: PostDelete
+    argocd.argoproj.io/hook-delete-policy: HookSucceeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 180
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: decommission
+          image: shapeshift
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef: { name: decommission-credentials }
+          env:
+            - { name: PGHOST, value: postgres.data.svc.cluster.local }
+            - { name: PGUSER, value: lab }
+            - { name: PGDATABASE, value: shop }
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              name=$(jq -er .name /stream/connector.json)
+              CONNECT=$(jq -er .connect /stream/connector.json)
+              slot=$(jq -er '.config["slot.name"]' /stream/connector.json)
+              pub=$(jq -er '.config["publication.name"]' /stream/connector.json)
+              code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE "$CONNECT/connectors/$name")
+              # 204 deleted, 404 already gone. Anything else (Connect down, a rebalance in
+              # progress) stops here, before the slot is touched: the hook fails and is retried.
+              case "$code" in
+                200|204) echo "connector $name: deleted" ;;
+                404) echo "connector $name: already gone" ;;
+                *) echo "connector $name: DELETE answered $code; nothing dropped" >&2; exit 1 ;;
+              esac
+              # The slot is released a moment after the connector stops.
+              for i in $(seq 1 30); do
+                active=$(psql -XAtc "SELECT active FROM pg_replication_slots WHERE slot_name = '$slot'")
+                [ "$active" = t ] || break
+                sleep 2
+              done
+              psql -Xv ON_ERROR_STOP=1 -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '$slot'"
+              psql -Xv ON_ERROR_STOP=1 -c "DROP PUBLICATION IF EXISTS \"$pub\""
+              echo "slot $slot and publication $pub dropped; the table is kept"
+          volumeMounts:
+            - { name: stream, mountPath: /stream }
+      volumes:
+        - name: stream
+          configMap: { name: stream-decommission }

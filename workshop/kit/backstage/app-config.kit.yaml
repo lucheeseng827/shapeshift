@@ -1,0 +1,69 @@
+# Backstage in the lab kit (track 06). Read on top of the app's own app-config.yaml.
+#
+# The browser reaches it at http://localhost:7007; it reaches Gitea at http://gitea:3300, the name
+# every part of the kit uses for it. Its catalog and its one template come from the platform
+# repository, so a change to them is a commit there, as everything else in the track is.
+app:
+  title: shapeshift workshop platform
+  baseUrl: http://localhost:7007
+
+organization:
+  name: Workshop
+
+backend:
+  baseUrl: http://localhost:7007
+  listen: ':7007'
+  database:
+    client: better-sqlite3
+    connection:
+      directory: /app/data
+  cors:
+    origin: http://localhost:7007
+  # Templates fetch their skeleton from Gitea over plain http inside the kit.
+  reading:
+    allow:
+      - host: gitea:3300
+
+auth:
+  providers:
+    guest:
+      # The kit has no sign-in: everyone is the guest user. A team's own Backstage signs people
+      # in with its identity provider.
+      dangerouslyAllowOutsideDevelopment: true
+
+integrations:
+  gitea:
+    - host: gitea:3300
+      baseUrl: http://gitea:3300
+      username: ${GITEA_USERNAME}
+      password: ${GITEA_PASSWORD}
+
+scaffolder:
+  defaultAuthor:
+    name: Backstage
+    email: backstage@workshop.invalid
+  defaultCommitMessage: "Create the stream from the template"
+
+catalog:
+  rules:
+    - allow: [Component, System, API, Resource, Location, Template, Group, User, Domain]
+  # The platform repository lists what the catalog holds: the teams, the platform's systems and
+  # the template. A stream the template creates is registered by the template itself.
+  locations:
+    - type: url
+      target: http://gitea:3300/platform/platform/src/branch/main/backstage/catalog.yaml
+  processingInterval: { seconds: 20 }
+
+# Not used in the kit.
+techdocs:
+  builder: local
+  generator:
+    runIn: local
+  publisher:
+    type: local
+kubernetes:
+  serviceLocatorMethod:
+    type: multiTenant
+  clusterLocatorMethods:
+    - type: config
+      clusters: []

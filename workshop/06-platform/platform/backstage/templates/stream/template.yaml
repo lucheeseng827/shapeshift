@@ -1,0 +1,112 @@
+# The self-service path to a stream: a form in Backstage (Create, "A shop table in the lake")
+# that writes the stream's repository in Gitea's `streams` organization, as a person would by
+# hand (module 2), and registers it in the catalog. Argo CD finds the new repository within
+# half a minute and runs it. The platform team owns this file; a change to it is a commit to the
+# platform repository, and Backstage reads it again on its own.
+apiVersion: scaffolder.backstage.io/v1beta3
+kind: Template
+metadata:
+  name: shapeshift-stream
+  title: A shop table in the lake
+  description: >-
+    Keep a table of the shop's Postgres level in the lake, as an Iceberg table: a Debezium
+    connector captures its changes, shapeshift sync seeds the table and applies them each minute,
+    and Argo CD runs it from the repository this makes.
+  tags: [shapeshift, stream, cdc, iceberg]
+spec:
+  owner: group:platform-team
+  type: stream
+  parameters:
+    - title: The stream
+      required: [name, table, owner]
+      properties:
+        name:
+          title: Name
+          type: string
+          description: The repository's name, the table's in the lake, and the namespace's suffix.
+          pattern: '^[a-z][a-z0-9-]{1,28}[a-z0-9]$'
+          ui:autofocus: true
+        table:
+          title: Shop table
+          type: string
+          description: The Postgres table, in the schema `public`, that the stream keeps level.
+          pattern: '^[a-z_][a-z0-9_]*$'
+        key:
+          title: Primary key
+          type: string
+          description: Its primary key's column; the lake's table merges on it.
+          default: id
+        chunk:
+          title: Seed chunk
+          type: integer
+          description: Rows one step reads of the table's existing rows while it seeds.
+          default: 500
+          minimum: 1
+        owner:
+          title: Owner
+          type: string
+          description: The team that answers for the stream.
+          ui:field: OwnerPicker
+          ui:options:
+            catalogFilter:
+              kind: Group
+    - title: Columns
+      description: The columns the lake's table has, in its own types. A column the shop adds later is not written until it is listed here (module 4).
+      required: [columns]
+      properties:
+        columns:
+          title: Columns
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [name, type]
+            properties:
+              name:
+                title: Column
+                type: string
+                pattern: '^[a-z_][a-z0-9_]*$'
+              type:
+                title: Type
+                type: string
+                enum: [int64, int32, string, float64, bool, date, timestamp, json]
+                default: string
+          default:
+            - { name: id, type: int64 }
+  steps:
+    - id: fetch
+      name: Write the stream's files
+      action: fetch:template
+      input:
+        url: ./skeleton
+        values:
+          name: ${{ parameters.name }}
+          slot: stream_${{ parameters.name | replace("-", "_") }}
+          table: ${{ parameters.table }}
+          key: ${{ parameters.key }}
+          chunk: ${{ parameters.chunk }}
+          owner: ${{ parameters.owner }}
+          columns: ${{ parameters.columns }}
+    - id: publish
+      name: Make its repository in Gitea
+      action: publish:gitea
+      input:
+        repoUrl: gitea:3300?owner=streams&repo=${{ parameters.name }}
+        description: The shop's public.${{ parameters.table }}, kept level in the lake
+        defaultBranch: main
+        repoVisibility: public
+        gitCommitMessage: "${{ parameters.name }}: the shop's ${{ parameters.table }}, kept level in the lake"
+    - id: register
+      name: Put it in the catalog
+      action: catalog:register
+      input:
+        catalogInfoUrl: http://gitea:3300/streams/${{ parameters.name }}/src/branch/main/catalog-info.yaml
+  output:
+    links:
+      - title: Repository
+        url: http://localhost:3300/streams/${{ parameters.name }}
+      - title: Argo CD (within half a minute)
+        url: http://localhost:8090/applications/argocd/stream-${{ parameters.name }}
+      - title: In the catalog
+        icon: catalog
+        entityRef: ${{ steps.register.output.entityRef }}

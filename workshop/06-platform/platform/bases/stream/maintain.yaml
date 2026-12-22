@@ -1,0 +1,48 @@
+# Table upkeep (added in the base's v2, module 6). Each minute's merge leaves small files and
+# position deletes, and each step a snapshot; once an hour, `compact` folds them into few files
+# (one `replace` snapshot: every reader sees the same rows), and `expire` lets go of snapshots
+# older than a day, keeping the newest ten, and of the files only they read. A commit that meets
+# a `sync` step's is refused (exit 75) and runs again the next hour; the step's own goes on.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: maintain
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  schedule: "41 * * * *"
+  suspend: false
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: maintain
+              image: shapeshift
+              imagePullPolicy: IfNotPresent
+              command:
+                - bash
+                - -c
+                - |
+                  set -euo pipefail
+                  # The table the spec writes (its `output.path`).
+                  table=$(sed -n 's/^  path: *//p' /stream/stream.spec.yaml | head -1)
+                  shapeshift compact "$table"
+                  shapeshift expire "$table" --older-than 1d --retain-last 10
+              envFrom:
+                - secretRef: { name: stream-credentials }
+              env:
+                - { name: AWS_REGION, value: us-east-1 }
+                - { name: AWS_ENDPOINT, value: "http://s3.data.svc.cluster.local:9090" }
+                - { name: AWS_ALLOW_HTTP, value: "true" }
+              volumeMounts:
+                - { name: stream, mountPath: /stream }
+          volumes:
+            - name: stream
+              configMap: { name: stream }

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# toolbox — run commands in the data team's toolbox pod (track 06), inside the cluster where the
+# streams' sources and tables are: shapeshift, DuckDB, psql, kcat, curl, jq, and
+# `spec <stream>`, which fetches a stream's spec from its repository.
+#
+#   toolbox 'shapeshift sync status --spec $(spec orders)'    # one line
+#   toolbox <<'EOF'                                            # several, as a script
+#   psql -c 'select count(*) from orders'
+#   EOF
+#   toolbox                                                    # an interactive shell there
+set -euo pipefail
+if [ $# -gt 0 ]; then
+  exec kubectl -n data exec -i deploy/toolbox -- bash -c "$*"
+fi
+if [ -t 0 ]; then
+  exec kubectl -n data exec -it deploy/toolbox -- bash
+fi
+exec kubectl -n data exec -i deploy/toolbox -- bash -s

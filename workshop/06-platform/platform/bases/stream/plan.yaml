@@ -1,0 +1,51 @@
+# The gate: before Argo CD applies a commit, `shapeshift plan` reads the live table's metadata and
+# says what the commit's spec would do to it. Safe and evolving changes pass; a breaking one
+# (a key changed, a column's type narrowed, the partitioning replaced) fails this Job, and Argo CD
+# applies nothing of the commit: the stream keeps running on the spec it had. `kubectl logs
+# job/plan` and the Application's sync result say why, and what would work instead.
+#
+# PreSync runs before the stream's own objects are applied, so the plan brings what it reads:
+# this Secret (the lake's key; it reads nothing else) and the ConfigMap `stream-plan` (the
+# commit's spec, made by the stream's kustomization.yaml), hooks of the same phase, applied
+# before the Job (wave -1).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: plan-credentials
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "-1"
+stringData:
+  AWS_ACCESS_KEY_ID: lab
+  AWS_SECRET_ACCESS_KEY: lab-secret-key
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: plan
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: plan
+          image: shapeshift
+          imagePullPolicy: IfNotPresent
+          command: ["shapeshift", "plan", "--spec", "/plan/stream.spec.yaml"]
+          envFrom:
+            - secretRef: { name: plan-credentials }
+          env:
+            - { name: AWS_REGION, value: us-east-1 }
+            - { name: AWS_ENDPOINT, value: "http://s3.data.svc.cluster.local:9090" }
+            - { name: AWS_ALLOW_HTTP, value: "true" }
+          volumeMounts:
+            - { name: plan, mountPath: /plan }
+      volumes:
+        - name: plan
+          configMap: { name: stream-plan }

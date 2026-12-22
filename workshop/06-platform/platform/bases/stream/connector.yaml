@@ -1,0 +1,93 @@
+# The stream's Debezium connector, as its repository's connector.json says: registered (or its
+# config replaced) on every sync, before the stream's CronJobs exist, and waited for until it and
+# its task run. So the capture starts before the first `shapeshift sync` step seeds the table
+# (SPEC §5c: "start the capture first"), and a connector that will not start fails the sync
+# where it can be seen, instead of a table that silently stops moving.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: connector
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    spec:
+      restartPolicy: Never
+      # The topic first: Debezium, streaming only (`snapshot.mode: no_data`), makes a table's
+      # topic at the table's first change, and until then a `sync` step finds no topic to follow
+      # and fails. The platform makes it, with the cluster's defaults, before the connector runs.
+      initContainers:
+        - name: topic-name
+          image: shapeshift
+          imagePullPolicy: IfNotPresent
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              # The stream's table is the first the connector captures (a heartbeat table may follow):
+              # its topic is `<topic.prefix>.<schema.table>`.
+              jq -er '.config["topic.prefix"] + "." + (.config["table.include.list"] | split(",")[0])' /stream/connector.json > /work/topic
+              # Which cluster and which Connect worker: the stream's connector.json names them.
+              jq -er '.kafka' /stream/connector.json > /work/kafka
+              echo "topic: $(cat /work/topic) on $(cat /work/kafka)"
+          volumeMounts:
+            - { name: stream, mountPath: /stream }
+            - { name: work, mountPath: /work }
+        - name: topic
+          image: docker.io/apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$(cat /work/kafka)" \
+                --create --if-not-exists --topic "$(cat /work/topic)"
+          volumeMounts:
+            - { name: work, mountPath: /work }
+      containers:
+        - name: connector
+          image: shapeshift
+          imagePullPolicy: IfNotPresent
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              name=$(jq -er .name /stream/connector.json)
+              CONNECT=$(jq -er .connect /stream/connector.json)
+              jq -e .config /stream/connector.json > /tmp/config.json
+              code=$(curl -sS -o /tmp/put.json -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
+                --data @/tmp/config.json "$CONNECT/connectors/$name/config")
+              case "$code" in
+                200|201) echo "connector $name: config applied ($code)" ;;
+                *) echo "connector $name: Connect refused the config ($code): $(cat /tmp/put.json)"; exit 1 ;;
+              esac
+              # A connector is only as alive as its task: Connect can say RUNNING for a connector
+              # whose task has failed.
+              for i in $(seq 1 60); do
+                s=$(curl -sS "$CONNECT/connectors/$name/status" || true)
+                c=$(jq -r '.connector.state // "?"' <<<"$s" 2>/dev/null || echo "?")
+                t=$(jq -r '[.tasks[]?.state] | if length == 0 then "none" else join(",") end' <<<"$s" 2>/dev/null || echo "?")
+                if [ "$c" = RUNNING ] && [ "$t" = RUNNING ]; then
+                  echo "connector $name: RUNNING, task RUNNING"; exit 0
+                fi
+                case "$t" in *FAILED*)
+                  echo "connector $name: its task FAILED:"
+                  jq -r '.tasks[] | select(.state == "FAILED") | .trace' <<<"$s" | head -5
+                  exit 1 ;;
+                esac
+                sleep 2
+              done
+              echo "connector $name: not running after 2 minutes (connector $c, task $t)"; exit 1
+          volumeMounts:
+            - { name: stream, mountPath: /stream }
+      volumes:
+        - name: stream
+          configMap: { name: stream }
+        - name: work
+          emptyDir: {}

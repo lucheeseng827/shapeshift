@@ -1,0 +1,25 @@
+# The two teams of the track. The kit signs everyone in as the guest user, a member of both.
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  name: platform-team
+  description: Runs Kafka, Connect, the cluster and Argo CD; owns the stream base and the template
+spec:
+  type: team
+  children: []
+---
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  name: data-team
+  description: Owns the streams, their specs and their tables
+spec:
+  type: team
+  children: []
+---
+apiVersion: backstage.io/v1alpha1
+kind: User
+metadata:
+  name: guest
+spec:
+  memberOf: [platform-team, data-team]

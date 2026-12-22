@@ -1,0 +1,52 @@
+# One Argo CD Application per stream, made by this ApplicationSet: every repository in the Gitea
+# organization `streams` that holds a kustomization.yaml becomes the Application
+# `stream-<repository>`, deployed into its own namespace, `stream-<repository>`. A new repository
+# is a new stream within half a minute. A repository that gains a file named DECOMMISSIONED
+# loses its Application, connector and all (the stream base's decommission hook), while the
+# repository still renders that hook. Archive the repository after, never delete it first: Argo
+# CD renders a PostDelete hook from the repository, so deleting it leaves the Application stuck
+# deleting. Nothing here names a stream: adding one, or retiring it, is the data team's commit.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: streams
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - scmProvider:
+        gitea:
+          owner: streams
+          api: http://gitea:3300
+        filters:
+          - pathsExist: [kustomization.yaml]           # one filter: both must hold
+            pathsDoNotExist: [DECOMMISSIONED]
+        requeueAfterSeconds: 30
+  template:
+    metadata:
+      name: 'stream-{{ .repository }}'
+      labels:
+        workshop.shapeshift/kind: stream
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: streams
+      source:
+        repoURL: 'http://gitea:3300/streams/{{ .repository }}.git'
+        targetRevision: '{{ .branch }}'
+        path: .
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: 'stream-{{ .repository }}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+        # A sync that fails (a plan that refuses a breaking change) is tried twice more, then
+        # left Failed until the next commit: a refusal does not go away by retrying it.
+        retry:
+          limit: 2
+          backoff: { duration: 10s, factor: 2, maxDuration: 1m }

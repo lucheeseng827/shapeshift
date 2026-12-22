@@ -1,0 +1,11 @@
+# The name `gitea` inside the cluster: the same Gitea, on the same port, as the kit's other
+# containers reach at http://gitea:3300. k3s's CoreDNS reads every `*.override` key of this
+# ConfigMap into its server block.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  gitea.override: |
+    rewrite name exact gitea gitea.gitea.svc.cluster.local

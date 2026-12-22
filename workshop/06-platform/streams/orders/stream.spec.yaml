@@ -1,0 +1,27 @@
+# The shop's `orders`, kept level in the lake by `shapeshift sync`: the rows Postgres already
+# holds are read in chunks by primary key (the seed), while Debezium's feed of its changes,
+# captured from before the first step, follows through Kafka. One file says it all: where the
+# changes come from, how they apply, where the table is.
+dataset: orders
+schema: strict                                      # the columns below, and no others
+source:
+  kafka: { brokers: [kafka.data.svc.cluster.local:9092], topic: shop.public.orders }   # the follow
+changes:
+  preset: debezium-postgres
+sync:
+  seed:
+    postgres:
+      url: postgres://lab@postgres.data.svc.cluster.local/shop   # its password: SHAPESHIFT_POSTGRES_PASSWORD
+      table: public.orders
+    chunk: 200                                      # rows a step reads of the seed
+  slot: { name: stream_orders }                     # the capture's slot, read each step
+output:
+  format: iceberg
+  path: s3://lake/streams/orders
+  merge_on: [id]
+columns:
+  - { name: id, type: int64, required: true }
+  - { name: customer_id, type: int64 }
+  - { name: amount, type: string }
+  - { name: status, type: string }
+  - { name: updated_at, type: timestamp }

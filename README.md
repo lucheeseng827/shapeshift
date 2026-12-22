@@ -306,6 +306,25 @@ postgres://…` (a build with `--features postgres`) reads Postgres the same way
 hard `DELETE` leaves nothing a query can see, so it needs a change feed
 ([SPEC §2.7](docs/SPEC.md) says what `lookback` must cover).
 
+### Follow a Kafka topic — `--from kafka://` (0.7)
+
+A topic is a source in a build with `--features kafka`, on shapeshift's own pure-Rust client:
+
+```sh
+$ shapeshift shape -s orders.yaml --from kafka://broker:9092/orders \
+    --to iceberg -o warehouse/orders --append --max-records 100000
+```
+
+Each run is a **bounded drain**. It reads every partition from the offsets the table recorded up
+to where the topic ended when the run began (or to `--max-records` or `--max-wait`), and commits
+the rows and the offsets it reached as one snapshot. No consumer group holds the offsets, so a
+failed run lands neither, and the next one starts where the table says. Run it in a loop or on a
+schedule for a continuous feed. Each run reports how far behind the topic it is.
+
+A record is a JSON object, or an Avro, JSON Schema or Protobuf record typed by a schema registry.
+TLS and SASL, a record's partition and offset as columns, and every other setting are in
+[SPEC §2.9](docs/SPEC.md).
+
 ### Referee a topic copy — `shapeshift transition` (0.7)
 
 Moving a Kafka topic to a new cluster (MirrorMaker 2, a replicator, a new producer)? In a build
@@ -1676,13 +1695,14 @@ it does that one job completely.
       PyIceberg's tables in CI, and Spark's by hand.
 - [x] **`shapeshift lag`** — a consumer group's lag on a Kafka topic, whichever engine reads it:
       per partition and in all, with the age of the oldest record it has yet to read
-      (`--features kafka`). Unit-tested; its live test against a broker has not run yet.
+      (`--features kafka`). Each figure held to Kafka's own
+      `kafka-consumer-groups.sh` on a live broker (4.4.0), by hand.
 - [x] **`shapeshift job`** — a Flink job's health from its JobManager's REST API: state,
       checkpoints, restarts, backpressure, records in and out (`--features http`). Tested
       against a fake JobManager. A Spark Structured Streaming query's from its checkpoint:
       its batches, its latest commit's age, a batch in flight, its sources' offsets and a
       Kafka source's lag. Tested on checkpoints Spark 4.0.1 wrote, and on a query as it ran;
-      the lag against a live broker not yet.
+      its lag held to a live broker's offsets, by hand.
 - [x] Hand-rolled, **field-id-carrying** Avro OCF encoder (no Avro crate; readable manifests).
 - [x] Embeddable: `shapeshift-core` (no I/O deps) driving sinks through the `Sink` trait.
 - [x] **Zero-allocation record parsing**: JSONL *and* `json-array` land on a reusable simd-json *tape* — a flat

@@ -1,0 +1,21 @@
+# The one Application applied by hand: it points Argo CD at the platform repository's `apps/`,
+# and everything else (the data services, the streams' ApplicationSet, their AppProject) comes
+# from there, as commits. The "app of apps" pattern.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: platform
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: http://gitea:3300/platform/platform.git
+    targetRevision: main
+    path: apps
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

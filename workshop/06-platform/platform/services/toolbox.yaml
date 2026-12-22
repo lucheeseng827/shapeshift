@@ -1,0 +1,59 @@
+# The data team's toolbox: a pod with shapeshift, DuckDB, psql, kcat, curl and jq, inside the
+# cluster where the streams' sources and tables are. `kubectl -n data exec deploy/toolbox -- …`
+# runs a line in it (the lab shell's `toolbox` command does that). It writes nothing on its own.
+#
+# `spec <stream>` fetches a stream's spec from its repository and prints where it put it, so
+# `shapeshift sync status --spec $(spec orders)` reads what the stream runs.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: toolbox-profile
+data:
+  profile.sh: |
+    spec() {
+      curl -sf "http://gitea:3300/streams/$1/raw/branch/${2:-main}/stream.spec.yaml" -o "/tmp/$1.spec.yaml" \
+        || { echo "no stream '$1' in http://gitea:3300/streams" >&2; return 1; }
+      echo "/tmp/$1.spec.yaml"
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: toolbox
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: toolbox }
+  template:
+    metadata:
+      labels: { app: toolbox }
+    spec:
+      containers:
+        - name: toolbox
+          image: localhost/shapeshift:0.7.0
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          workingDir: /tmp
+          env:
+            # Every `bash -c` reads it, so `spec` is there in each line run.
+            - { name: BASH_ENV, value: /etc/toolbox/profile.sh }
+            - { name: AWS_ACCESS_KEY_ID, value: lab }
+            - { name: AWS_SECRET_ACCESS_KEY, value: lab-secret-key }
+            - { name: AWS_REGION, value: us-east-1 }
+            - { name: AWS_ENDPOINT, value: "http://s3.data.svc.cluster.local:9090" }
+            - { name: AWS_ALLOW_HTTP, value: "true" }
+            - { name: PGHOST, value: postgres.data.svc.cluster.local }
+            - { name: PGUSER, value: lab }
+            - { name: PGDATABASE, value: shop }
+            - name: PGPASSWORD
+              valueFrom: { secretKeyRef: { name: postgres, key: password } }
+            - name: SHAPESHIFT_POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: postgres, key: password } }
+          resources:
+            requests: { memory: 64Mi }
+            limits: { memory: 1Gi }
+          volumeMounts:
+            - { name: profile, mountPath: /etc/toolbox }
+      volumes:
+        - name: profile
+          configMap: { name: toolbox-profile }

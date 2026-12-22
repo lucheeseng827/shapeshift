@@ -1,0 +1,111 @@
+# Gitea: the kit's git server, standing in for GitHub or GitLab. One admin, `workshop`, and two
+# organizations the track makes: `platform` (the platform team's repository) and `streams` (one
+# repository per stream). Its load balancer publishes it on port 3300 of the k3s container, which
+# every container of the kit reaches as `gitea`, and coredns.yaml makes the same name resolve
+# inside the cluster: http://gitea:3300 is one address everywhere.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gitea
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gitea
+  namespace: gitea
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gitea
+  namespace: gitea
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: gitea }
+  template:
+    metadata:
+      labels: { app: gitea }
+    spec:
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        # The database, then the admin, before the web server starts: once, and again harmlessly.
+        - name: setup
+          image: docker.io/gitea/gitea:1.27.3-rootless@sha256:95b0ae18fb99b4a579b3dd383ea5ad8d8f77534c030c1fe554e6378ac8a5c496
+          envFrom:
+            - configMapRef: { name: gitea-env }
+          command:
+            - /usr/local/bin/docker-entrypoint.sh
+            - sh
+            - -c
+            - |
+              set -e
+              gitea -c "$GITEA_APP_INI" migrate
+              gitea -c "$GITEA_APP_INI" admin user list | grep -q ' workshop ' \
+                || gitea -c "$GITEA_APP_INI" admin user create --admin --username workshop \
+                     --password workshop-pass --email workshop@workshop.invalid --must-change-password=false
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/gitea }
+      containers:
+        - name: gitea
+          image: docker.io/gitea/gitea:1.27.3-rootless@sha256:95b0ae18fb99b4a579b3dd383ea5ad8d8f77534c030c1fe554e6378ac8a5c496
+          envFrom:
+            - configMapRef: { name: gitea-env }
+          ports:
+            - containerPort: 3000
+          readinessProbe:
+            httpGet: { path: /api/healthz, port: 3000 }
+            periodSeconds: 5
+          resources:
+            requests: { memory: 128Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/gitea }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: gitea
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gitea-env
+  namespace: gitea
+data:
+  GITEA_APP_INI: /var/lib/gitea/app.ini
+  GITEA__database__DB_TYPE: sqlite3
+  GITEA__database__PATH: /var/lib/gitea/data/gitea.db
+  GITEA__server__HTTP_PORT: "3000"
+  # What the browser uses; the kit's containers use http://gitea:3300.
+  GITEA__server__ROOT_URL: http://localhost:3300/
+  GITEA__server__DISABLE_SSH: "true"
+  GITEA__security__INSTALL_LOCK: "true"
+  GITEA__service__DISABLE_REGISTRATION: "true"
+  GITEA__repository__DEFAULT_PRIVATE: public
+  GITEA__repository__DEFAULT_BRANCH: main
+  # Webhooks to Argo CD, inside the cluster.
+  GITEA__webhook__ALLOWED_HOST_LIST: "*"
+  GITEA__actions__ENABLED: "false"
+  GITEA__log__LEVEL: Warn
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitea
+  namespace: gitea
+spec:
+  # k3s's own load balancer publishes it on the node: port 3300 of the k3s container.
+  type: LoadBalancer
+  selector: { app: gitea }
+  ports:
+    - name: http
+      port: 3300
+      targetPort: 3000

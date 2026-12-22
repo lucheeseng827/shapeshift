@@ -236,7 +236,7 @@ shapeshift compact tables/orders --metrics-file metrics/compact.prom
 ```
 
 ```text
-shapeshift_build_info{version="0.7.0-dev"} 1
+shapeshift_build_info{version="0.7.0"} 1
 shapeshift_run_last_bytes_written{dataset="base",command="shape"} 6944
 shapeshift_run_last_duration_seconds{dataset="base",command="shape"} 0.072542858
 shapeshift_run_last_end_timestamp_seconds{dataset="base",command="shape"} 1795938405.5101812

@@ -707,7 +707,7 @@ hadoop-client-runtime-3.4.3.jar
 iceberg-flink-runtime-1.20-1.12.0.jar
 iceberg-spark-runtime-4.1_2.13-1.12.0.jar
 17711720 /usr/local/bin/shapeshift
-shapeshift 0.7.0-dev
+shapeshift 0.7.0
 ```
 
 An upgrade of Flink to another minor version is a new Iceberg runtime and a new Kafka connector,

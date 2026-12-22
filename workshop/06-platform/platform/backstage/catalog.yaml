@@ -1,0 +1,13 @@
+# What Backstage's catalog reads from the platform repository (its app-config names this file):
+# the teams, the shop's lake and what it runs on, and the template that makes a stream. A stream
+# is registered by the template that makes it, or by hand (module 3).
+apiVersion: backstage.io/v1alpha1
+kind: Location
+metadata:
+  name: platform
+  description: The platform team's catalog
+spec:
+  targets:
+    - ./org.yaml
+    - ./system.yaml
+    - ./templates/stream/template.yaml

@@ -1,0 +1,33 @@
+# A stream's repository: the platform's stream base, at a tag, and this stream's two files.
+# The three ConfigMaps carry the same files to the three moments that read them: the stream's
+# jobs, the plan before a sync (PreSync), and the clean-up after the stream is deleted
+# (PostDelete).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - http://gitea:3300/platform/platform.git//bases/stream?ref=v1
+configMapGenerator:
+  - name: stream
+    files: [stream.spec.yaml, connector.json]
+    options:
+      # One name, changed in place: a step reads it as it starts, and no step is left holding a
+      # ConfigMap that a sync replaced and pruned.
+      disableNameSuffixHash: true
+      annotations:
+        argocd.argoproj.io/sync-wave: "-1"
+  - name: stream-plan
+    files: [stream.spec.yaml]
+    options:
+      disableNameSuffixHash: true
+      annotations:
+        argocd.argoproj.io/hook: PreSync
+        argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+        argocd.argoproj.io/sync-wave: "-1"
+  - name: stream-decommission
+    files: [connector.json]
+    options:
+      disableNameSuffixHash: true
+      annotations:
+        argocd.argoproj.io/hook: PostDelete
+        argocd.argoproj.io/hook-delete-policy: HookSucceeded
+        argocd.argoproj.io/sync-wave: "-1"

@@ -1,0 +1,52 @@
+# Once an hour, `shapeshift sync verify` compares the table with the shop's table, key by key and
+# row by row: keys missing, keys only the table has, rows that differ. A finding confirmed by a
+# second read fails the Job (exit 1); one that could not be checked exits 2. Either shows as a
+# failed Job of this CronJob: `kubectl -n stream-<name> logs job/<the job>` says what it found.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: verify
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  schedule: "17 * * * *"
+  suspend: false
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: verify
+              image: shapeshift
+              imagePullPolicy: IfNotPresent
+              # --settle position: the capture's slot past the read, then the table up to where
+              # the topic stood: needs the spec's `sync.slot`, and the capture's heartbeat on a
+              # quiet database.
+              command:
+                - shapeshift
+                - sync
+                - verify
+                - --spec
+                - /stream/stream.spec.yaml
+                - --settle
+                - position
+                - --settle-timeout
+                - 10m
+                - --insecure-source
+              envFrom:
+                - secretRef: { name: stream-credentials }
+              env:
+                - { name: AWS_REGION, value: us-east-1 }
+                - { name: AWS_ENDPOINT, value: "http://s3.data.svc.cluster.local:9090" }
+                - { name: AWS_ALLOW_HTTP, value: "true" }
+              volumeMounts:
+                - { name: stream, mountPath: /stream }
+          volumes:
+            - name: stream
+              configMap: { name: stream }

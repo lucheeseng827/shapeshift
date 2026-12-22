@@ -1,0 +1,57 @@
+# The stream itself: one bounded `shapeshift sync` step a minute. A step reads the next seed chunk
+# while chunks remain, then the change feed from where the table stands, and commits rows and
+# positions in one snapshot. Nothing runs between steps and nothing is kept but the table, so a
+# pod can die, a node can go, an image can change, and the next step goes on from the table.
+# `Forbid`: a step still running when the next minute comes is not joined by a second one.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sync
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  schedule: "* * * * *"
+  # Declared, so Argo CD owns it: a pause made by hand (kubectl) is put back within seconds, and
+  # a pause is a commit (module 4). A field git does not declare, Argo CD leaves alone.
+  suspend: false
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      # A step reads for at most 40 s (--max-wait). A pod that cannot start gives up here, and the
+      # next minute's step runs.
+      activeDeadlineSeconds: 120
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: sync
+              image: shapeshift
+              imagePullPolicy: IfNotPresent
+              # --max-wait: a step reads the feed for at most 40 s, then commits, so a busy topic
+              # never holds a step past the minute. --insecure-source: the kit's Postgres serves
+              # no TLS inside the cluster; a real one does, and the spec names its `ca_file`.
+              command:
+                - shapeshift
+                - sync
+                - --spec
+                - /stream/stream.spec.yaml
+                - --max-wait
+                - 40s
+                - --insecure-source
+              envFrom:
+                - secretRef: { name: stream-credentials }
+              env:
+                - { name: AWS_REGION, value: us-east-1 }
+                - { name: AWS_ENDPOINT, value: "http://s3.data.svc.cluster.local:9090" }
+                - { name: AWS_ALLOW_HTTP, value: "true" }
+              resources:
+                requests: { memory: 64Mi }
+                limits: { memory: 1Gi }
+              volumeMounts:
+                - { name: stream, mountPath: /stream }
+          volumes:
+            - name: stream
+              configMap: { name: stream }

@@ -1,7 +1,7 @@
 # The shapeshift workshop
 
-Hands-on, self-paced, free. Five tracks take you from one JSON file to tables fed by databases,
-APIs and change streams, and to running all of it. Every feature of the `shapeshift` command line
+Hands-on, self-paced, free. Six tracks take you from one JSON file to tables fed by databases,
+APIs and change streams, and to running all of it, by hand and as a platform. Every feature of the `shapeshift` command line
 and the dataset spec is taught somewhere: [COVERAGE.md](COVERAGE.md) says where.
 
 | Track | You learn | Time |
@@ -11,14 +11,17 @@ and the dataset spec is taught somewhere: [COVERAGE.md](COVERAGE.md) says where.
 | [03 Streams](03-streams/README.md) | change feeds (Debezium from Postgres and MySQL through Kafka), `sync`, changelogs, incremental pulls, pushed records, the Kafka source, `lag`, `transition` | one day |
 | [04 Operator](04-operator/README.md) | compaction, expiry, relocation, metrics and dashboards, alerts, quality rules, the console's source policy, the MCP server, the library | half a day to a day |
 | [05 Switching](05-switching/README.md) | the same jobs done with Debezium and Kafka Connect, Spark, Flink and MirrorMaker 2, and with shapeshift, measured on your machine by `compare.sh`; where each is the better choice; a switch with `check`, a cut-over and a way back | one day |
+| [06 Platform](06-platform/README.md) | streams in git: one repository each, run by Argo CD, made from a Backstage form; a change planned on its pull request and a breaking one refused; two failures debugged; upkeep, upgrades of Debezium and Kafka, a move to a new Kafka cluster and a new bucket, a stream retired | one day |
 
-All five tracks are ready.
+All six tracks are ready.
 
 ## What you need
 
 - A container engine: Docker (Desktop or Engine) or Podman, with compose.
 - Bash: Linux and macOS have it; on Windows, Git Bash or WSL.
 - About 4 GB of memory free for tracks 01, 02 and 04; about 6 GB for tracks 03 and 05, which run Kafka (track 05 also runs Spark, Flink and a second Connect worker, one at a time).
+- Track 06 runs a Kubernetes cluster (k3s) in a privileged container: Docker, or Podman as root
+  (rootless Podman cannot run it), and about 8 GB free, 10 GB at its last module.
 - Network the first time only, to pull images and build the lab shell. After that the kit runs
   offline.
 

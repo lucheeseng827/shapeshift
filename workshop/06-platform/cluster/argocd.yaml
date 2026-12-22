@@ -1,0 +1,49 @@
+# Argo CD, from its own Helm chart, installed by k3s's Helm controller (a HelmChart resource is
+# k3s's way to install a chart without a helm command). Trimmed for one small machine: no Dex
+# (the kit signs in as `admin`), no notifications. Its UI is published on port 8090 of the k3s
+# container: http://localhost:8090, user `admin`, password `workshop-pass`.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: argocd
+---
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: argo-cd
+  namespace: kube-system
+spec:
+  repo: https://argoproj.github.io/argo-helm
+  chart: argo-cd
+  version: 10.20.12
+  targetNamespace: argocd
+  valuesContent: |-
+    dex:
+      enabled: false
+    notifications:
+      enabled: false
+    configs:
+      params:
+        # Plain http inside the kit; a real install serves TLS.
+        server.insecure: true
+      cm:
+        # Look at git every 20 s instead of every 3 minutes, so a commit shows quickly. Gitea's
+        # webhook (06.1) makes it at once.
+        timeout.reconciliation: 20s
+        # A stream's CronJob shows as Healthy, its last Job's failure in its status message.
+        resource.customizations.health.batch_CronJob: |
+          hs = { status = "Healthy", message = "" }
+          if obj.spec.suspend then
+            hs.status = "Suspended"
+            hs.message = "suspended"
+          end
+          return hs
+      secret:
+        # bcrypt of `workshop-pass`
+        argocdServerAdminPassword: "$2y$10$wsT2vw.fbGgIQYdKwXWec.FIMFZxU.tKme2Efr8FMfSSZaXsNUFXK"
+    server:
+      service:
+        # k3s's load balancer publishes it on the node: port 8090 of the k3s container.
+        type: LoadBalancer
+        servicePortHttp: 8090
+        servicePortHttps: 8091

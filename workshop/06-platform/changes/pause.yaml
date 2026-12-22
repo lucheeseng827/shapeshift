@@ -1,0 +1,10 @@
+# Appended to a stream's kustomization.yaml, this pauses the stream: the CronJobs that write its
+# table, `sync` and (from base v2) `maintain`, are suspended, and Argo CD keeps them suspended
+# (self-heal holds what git says). `verify` only reads, and keeps running. Revert the commit that
+# appended it to resume. A target's name is a regular expression, matched whole.
+patches:
+  - target: { kind: CronJob, name: sync|maintain }
+    patch: |-
+      - op: replace
+        path: /spec/suspend
+        value: true

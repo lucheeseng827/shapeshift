@@ -40,6 +40,7 @@ services:
       - ..:/workshop:ro
       - warehouse:/warehouse     # the catalog's files: Polaris and the lab see one path
       - certs:/certs:ro          # the kit's CA, for Postgres over TLS (track 02.7)
+      - k3s-kube:/kube:ro        # track 06: the cluster's kubeconfig, written by k3s
     environment:
       # The S3 stand-in, for an s3:// output and for DuckDB reading it back (track 02.5).
       AWS_ACCESS_KEY_ID: lab
@@ -47,6 +48,10 @@ services:
       AWS_REGION: us-east-1
       AWS_ENDPOINT: http://s3:9090
       AWS_ALLOW_HTTP: "true"
+      # Track 06: git's and kubectl's settings in your work directory, so they outlive the lab
+      # shell's container (./workshop/reset.sh deletes them with the rest).
+      GIT_CONFIG_GLOBAL: /lab/.gitconfig
+      KUBECONFIG: /lab/.kube/config
     ports:
       - "127.0.0.1:8087:8087"   # shapeshift serve (track 01.6)
       - "127.0.0.1:8088:8088"   # its ingest listener, for pushed records (track 03.5)
@@ -352,8 +357,57 @@ services:
       - cargo-registry:/usr/local/cargo/registry
       - cargo-target:/target
 
+  # Track 06: a one-node Kubernetes cluster (k3s), where Gitea, Argo CD and every stream run.
+  # It needs a privileged container: Docker, or Podman run as root (rootless Podman cannot give
+  # k3s the cgroups it needs; preflight.sh says which you have). Its own load balancer publishes
+  # Gitea on port 3300 and Argo CD on 8090 of this container, and the name `gitea` reaches it
+  # from every container of the kit, so one URL, http://gitea:3300, means the same repository
+  # to you, Argo CD and Backstage.
+  k3s:
+    profiles: ["platform"]
+    container_name: shapeshift-lab-k3s
+    image: docker.io/rancher/k3s:v1.37.3-k3s1@sha256:543d4efe29451b6731ce87cef580950ed79d39909115453923f61329cc38f68c
+    command:
+      - server
+      - --disable=traefik,metrics-server
+      - --tls-san=k3s
+      - --write-kubeconfig-mode=644
+      - --write-kubeconfig=/kube/config
+    privileged: true
+    tmpfs: ["/run", "/var/run"]
+    environment:
+      K3S_KUBECONFIG_OUTPUT: /kube/config
+    volumes:
+      - k3s-data:/var/lib/rancher/k3s
+      - k3s-kube:/kube
+    networks:
+      default:
+        aliases: [gitea]
+    ports:
+      - "127.0.0.1:3300:3300"   # Gitea
+      - "127.0.0.1:8090:8090"   # Argo CD
+
+  # Track 06: Backstage, with one Software Template that makes a stream's repository. Its
+  # catalog and template are read from the platform repository in Gitea.
+  backstage:
+    profiles: ["backstage"]
+    container_name: shapeshift-lab-backstage
+    image: ${SHAPESHIFT_BACKSTAGE_IMAGE:-shapeshift-lab-backstage:dev}
+    build:
+      context: ./backstage
+    environment:
+      GITEA_USERNAME: workshop
+      GITEA_PASSWORD: workshop-pass
+    volumes:
+      # Read at start: a change to it is a restart, not a rebuild.
+      - ./backstage/app-config.kit.yaml:/app/app-config.kit.yaml:ro
+    ports:
+      - "127.0.0.1:7007:7007"
+
 volumes:
   warehouse:
   certs:
   cargo-registry:
   cargo-target:
+  k3s-data:
+  k3s-kube:

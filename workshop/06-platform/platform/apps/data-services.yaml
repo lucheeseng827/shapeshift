@@ -1,0 +1,24 @@
+# The shared data services (services/), kept by Argo CD as git says: a change is a commit, and a
+# change made by hand in the cluster is put back (selfHeal).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: data-services
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: http://gitea:3300/platform/platform.git
+    targetRevision: main
+    path: services
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: data
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

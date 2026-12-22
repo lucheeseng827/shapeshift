@@ -1,0 +1,38 @@
+# The shop's lake: the system every stream belongs to, and the resources they run on.
+apiVersion: backstage.io/v1alpha1
+kind: System
+metadata:
+  name: shop-lake
+  description: The shop's tables, kept level in the lake as Iceberg tables
+spec:
+  owner: group:data-team
+---
+apiVersion: backstage.io/v1alpha1
+kind: Resource
+metadata:
+  name: shop-postgres
+  description: The shop's Postgres (namespace data), the streams' source
+spec:
+  type: database
+  owner: group:platform-team
+  system: shop-lake
+---
+apiVersion: backstage.io/v1alpha1
+kind: Resource
+metadata:
+  name: kafka
+  description: Kafka and Kafka Connect with Debezium (namespace data), the streams' change feeds
+spec:
+  type: message-broker
+  owner: group:platform-team
+  system: shop-lake
+---
+apiVersion: backstage.io/v1alpha1
+kind: Resource
+metadata:
+  name: lake
+  description: The S3 bucket `lake`, where the streams' tables are
+spec:
+  type: s3-bucket
+  owner: group:platform-team
+  system: shop-lake

@@ -1,0 +1,53 @@
+# A Kafka Connect worker on the new cluster (module 8), with Debezium: a stream moves its connector
+# here when it moves to the new cluster. Its REST API is connect-new.data:8083.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: connect-new
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: connect-new }
+  template:
+    metadata:
+      labels: { app: connect-new }
+    spec:
+      containers:
+        - name: connect-new
+          image: quay.io/debezium/connect:3.0.8.Final@sha256:15bf1198757acca522d3e498decbbf7a3a1e20cbf353750fdc28fe18fec4b39d
+          env:
+            - { name: BOOTSTRAP_SERVERS, value: "kafka-new.data.svc.cluster.local:9092" }
+            - { name: GROUP_ID, value: platform-connect-new }
+            - { name: CONFIG_STORAGE_TOPIC, value: connect-configs }
+            - { name: OFFSET_STORAGE_TOPIC, value: connect-offsets }
+            - { name: STATUS_STORAGE_TOPIC, value: connect-status }
+            - { name: KEY_CONVERTER, value: org.apache.kafka.connect.json.JsonConverter }
+            - { name: VALUE_CONVERTER, value: org.apache.kafka.connect.json.JsonConverter }
+            - { name: CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE, value: "false" }
+            - { name: CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE, value: "false" }
+            # A connector's config names the password as ${env:SHOP_PASSWORD}, read here: it is
+            # never written in the connector's config, nor in the stream's repository.
+            - { name: CONNECT_CONFIG_PROVIDERS, value: env }
+            - { name: CONNECT_CONFIG_PROVIDERS_ENV_CLASS, value: org.apache.kafka.common.config.provider.EnvVarConfigProvider }
+            - name: SHOP_PASSWORD
+              valueFrom: { secretKeyRef: { name: postgres, key: password } }
+            - { name: HEAP_OPTS, value: "-Xms256m -Xmx768m" }
+          ports:
+            - containerPort: 8083
+          readinessProbe:
+            httpGet: { path: /connectors, port: 8083 }
+            periodSeconds: 5
+          resources:
+            requests: { memory: 512Mi }
+            limits: { memory: 1Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: connect-new
+spec:
+  selector: { app: connect-new }
+  ports:
+    - port: 8083

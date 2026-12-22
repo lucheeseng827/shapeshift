@@ -1,0 +1,22 @@
+# The guard rails a stream's repository runs inside: it may deploy only into a `stream-*`
+# namespace (and create no other), only these kinds, and only from the `streams` organization. A
+# stream cannot change the shared services, another stream, or the cluster.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: streams
+  namespace: argocd
+spec:
+  description: One stream per repository in the Gitea organization `streams`
+  sourceRepos:
+    - http://gitea:3300/streams/*
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: stream-*
+  clusterResourceWhitelist:
+    - { group: "", kind: Namespace, name: "stream-*" }
+  namespaceResourceWhitelist:
+    - { group: "", kind: ConfigMap }
+    - { group: "", kind: Secret }
+    - { group: batch, kind: CronJob }
+    - { group: batch, kind: Job }

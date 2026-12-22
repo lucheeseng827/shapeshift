@@ -1,0 +1,110 @@
+# The shop's database: the source every stream in the track reads. Postgres 16 with logical
+# replication on, so Debezium can capture its changes. One owner role, `lab`, which Debezium
+# and shapeshift's seed both use here; a real platform gives each its own role (Debezium's
+# needs REPLICATION, the seed's only SELECT).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres
+stringData:
+  # The kit's stand-in password, in git so the kit needs nothing else. A real platform keeps
+  # it out of git (External Secrets, Sealed Secrets, its cloud's secret manager).
+  password: lab-pg
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-init
+data:
+  shop.sql: |
+    CREATE TABLE customers (
+      id         integer PRIMARY KEY,
+      name       text NOT NULL,
+      country    text NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE orders (
+      id          integer PRIMARY KEY,
+      customer_id integer NOT NULL REFERENCES customers (id),
+      amount      numeric(10, 2) NOT NULL,
+      status      text NOT NULL,
+      updated_at  timestamptz NOT NULL DEFAULT now()
+    );
+    -- Support tickets: a long `body`, which Postgres stores out of line (TOAST) once it passes
+    -- about 2 KB. Module 5 meets what Debezium does with it.
+    CREATE TABLE tickets (
+      id         integer PRIMARY KEY,
+      customer_id integer NOT NULL REFERENCES customers (id),
+      status     text NOT NULL,
+      body       text NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    -- Out of line and uncompressed, so even a repetitive body is TOASTed, as a real one is.
+    ALTER TABLE tickets ALTER COLUMN body SET STORAGE EXTERNAL;
+    -- Written by Debezium's heartbeat (module 6), so a quiet table still moves its slot on.
+    CREATE TABLE debezium_heartbeat (id integer PRIMARY KEY, at timestamptz NOT NULL);
+    INSERT INTO customers (id, name, country)
+      SELECT i, 'customer ' || i, (ARRAY['GB', 'US', 'FI', 'MY', 'DE'])[1 + i % 5]
+      FROM generate_series(1, 200) AS i;
+    INSERT INTO orders (id, customer_id, amount, status)
+      SELECT 1000 + i, 1 + i % 200, round((5 + (i * 37) % 200)::numeric, 2),
+             (ARRAY['paid', 'pending', 'refunded'])[1 + i % 3]
+      FROM generate_series(1, 500) AS i;
+    INSERT INTO tickets (id, customer_id, status, body)
+      SELECT i, 1 + i % 200, 'open', repeat('The parcel has not arrived. ', 200)
+      FROM generate_series(1, 20) AS i;
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels: { app: postgres }
+  template:
+    metadata:
+      labels: { app: postgres }
+    spec:
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+          args: ["-c", "wal_level=logical", "-c", "max_wal_senders=10", "-c", "max_replication_slots=10"]
+          env:
+            - { name: POSTGRES_USER, value: lab }
+            - { name: POSTGRES_DB, value: shop }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: postgres, key: password } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec: { command: [pg_isready, -U, lab, -d, shop] }
+            periodSeconds: 5
+          resources:
+            requests: { memory: 128Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d }
+      volumes:
+        - name: init
+          configMap: { name: shop-init }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector: { app: postgres }
+  ports:
+    - port: 5432

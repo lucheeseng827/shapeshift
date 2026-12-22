@@ -1,0 +1,12 @@
+# The data services every stream shares, in the namespace `data`: the shop's Postgres, Kafka,
+# Kafka Connect with Debezium, the S3 stand-in, and the data team's toolbox. Argo CD keeps them
+# as this directory says (apps/data-services.yaml).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: data
+resources:
+  - postgres.yaml
+  - kafka.yaml
+  - connect.yaml
+  - s3.yaml
+  - toolbox.yaml
