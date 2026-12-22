@@ -25,11 +25,12 @@ members = [
 # parquet / simd-json / avro stack resolves independently of the shared workspace.
 
 [workspace.package]
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/shapeshift"
-rust-version = "1.85"
+# What the locked dependencies need: ruzstd 1.87, and object_store's crc-fast 1.89.
+rust-version = "1.89"
 
 [workspace.dependencies]
 # intra-workspace
@@ -70,8 +71,8 @@ memchr = "2"
 # CSV/TSV and XML sources (0.6): RFC 4180 quoting from the csv crate, and a streaming XML
 # pull parser with no default features (no encoding tables, no serde).
 csv = "1"
-quick-xml = "0.40"
-# Columnar core. arrow 58 (it needs Rust 1.85: the workspace's `rust-version`), the major the
+quick-xml = "0.41"
+# Columnar core. arrow 58 (it needs Rust 1.85), the major the
 # portfolio's other Arrow crates use, so a batch crosses between them as it is. The parquet
 # default-features=false + snap pin keeps the musl-static build free of the zstd/brotli C
 # codecs. The arrow-array/arrow-schema major MUST match parquet's arrow-rs major.
@@ -87,7 +88,7 @@ miniz_oxide = "0.8"
 snap = "1"
 # Zstandard frames (Kafka record batches, Avro blocks), pure Rust; and base64 (Avro and Parquet
 # bytes, SASL).
-ruzstd = "0.8"
+ruzstd = "0.9.1"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 # Byte buffers for ranged reads: parquet's ChunkReader and object_store both speak `Bytes`.

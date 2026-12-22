@@ -34,7 +34,7 @@ cargo clippy  --workspace --all-targets -- -D warnings    # warnings are errors
 All four must pass before you open a PR — CI runs exactly these. Keep the tree
 `fmt`-clean and clippy-clean; `-D warnings` is not negotiable.
 
-Toolchain: Rust edition 2021, `rust-version` **1.85**, which arrow and parquet 58 need. The
+Toolchain: Rust edition 2021, `rust-version` **1.89**, which the locked dependencies need. The
 code itself keeps to **1.80**: don't reach for language or std features newer than 1.80, and
 don't bump either casually. Clippy checks the std side: `clippy.toml`'s `msrv` makes its
 `incompatible_msrv` lint refuse a std API newer than 1.80, and holds its suggestions to 1.80.

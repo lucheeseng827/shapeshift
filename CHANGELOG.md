@@ -10,6 +10,37 @@ Nicholas Lu Chee Seng and the shapeshift contributors. Licensed under Apache-2.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-23
+
+A security release: dependencies with published advisories, updated. Upgrade if shapeshift reads
+Avro, Kafka or XML you do not control, or if you build it with a TLS source or `object_store`. No
+command, spec or table format changes.
+
+### Upgrading
+
+- **Building from source needs Rust 1.89** (`rust-version` said 1.85). The locked dependencies of
+  0.7.0 and 0.7.1 needed 1.89 already, so neither built on 1.85. The release binary and the image
+  need no Rust.
+
+### Security
+
+- **`ruzstd` 0.9.1** (RUSTSEC-2026-0344): a zstd block of under 128 KB could expand to gigabytes
+  and exhaust memory. It decodes zstd-compressed Avro files, in every build, and Kafka batches, in a
+  build with `kafka`. shapeshift's own limit is on what a block has inflated to, so it did not
+  prevent this.
+- **`quick-xml` 0.41** (RUSTSEC-2026-0194 and 0195): a crafted XML start tag could take quadratic
+  time, and namespace declarations unbounded memory.
+- **`rustls` 0.23.47 and `rustls-webpki` 0.103.17** (RUSTSEC-2026-0285, 0346, 0348, 0349 and 0382),
+  and **`webpki-root-certs` 1.0.12** (0383): TLS, in a build with a TLS source, the console's
+  alerts or `object_store`.
+- **`serde_json` 1.0.157** (RUSTSEC-2026-0649, 0650 and 0659). shapeshift does not use the features
+  these are in.
+- **`h2` 0.4.21** (RUSTSEC-2026-0258), **`tokio` 1.54.2** (0386), **`url` 2.5.9** (0592), and
+  **`zstd` 0.13.6 with `zstd-safe` 7.4.2 and `zstd-sys` 2.2.0** (0391, 0398, 0403 and 0410).
+
+`rustls-pemfile` (RUSTSEC-2025-0134) and `chrono` (RUSTSEC-2026-0543) are reported as unmaintained.
+Neither has a known vulnerability or a newer version to move to.
+
 ## [0.7.1] - 2026-12-23
 
 Fixes a change feed writing Debezium's placeholder over real values. Upgrade from 0.6.0 or 0.7.0 if
@@ -2465,7 +2496,8 @@ build musl-static and ships as a single binary.
 - **Not in the engine:** no incremental / CDC, no scheduling, and no connectors — those
   belong to an orchestrator.
 
-[Unreleased]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.5.0...v0.6.0

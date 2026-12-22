@@ -18,8 +18,8 @@
 #   docker run --rm -v "$PWD:/data" shapeshift shape -i /data/events.jsonl -o /data/out.parquet
 
 # ---- builder -----------------------------------------------------------------
-# rust:1-bookworm = latest stable 1.x (>= 1.85: a transitive dep needs the
-# edition2024 cargo feature). Under buildx emulation `uname -m` is the target arch.
+# rust:1-bookworm = latest stable 1.x (>= 1.89, the workspace's
+# `rust-version`). Under buildx emulation `uname -m` is the target arch.
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 COPY . .
