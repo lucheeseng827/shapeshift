@@ -1579,7 +1579,13 @@ impl Source for PostgresSource {
             cancel: Some(Cancel {
                 token,
                 tls: self.tls,
-                ca_file: self.spec.ca_file.clone(),
+                // Made now, while the CA file is there: a console reads a copy of it, removed
+                // once the run ends, which is when a cancel is sent.
+                connector: if self.tls {
+                    Self::tls_connector(self.spec.ca_file.as_deref()).ok()
+                } else {
+                    None
+                },
                 done,
                 stop,
             }),
@@ -1624,7 +1630,8 @@ impl Source for PostgresSource {
 struct Cancel {
     token: CancelToken,
     tls: bool,
-    ca_file: Option<String>,
+    /// With `tls`, the connector the cancel is sent with (none if it could not be made).
+    connector: Option<tokio_postgres_rustls::MakeRustlsConnect>,
     done: Arc<AtomicBool>,
     /// Set first: the reader starts no fetch after it.
     stop: Arc<AtomicBool>,
@@ -1640,12 +1647,10 @@ impl Cancel {
         // lands between two fetches is ignored, and the reader may have passed its check of
         // `stop` just before it was set: so it is sent again until the read has ended.
         std::thread::spawn(move || {
-            let tls = match self.tls {
-                true => match PostgresSource::tls_connector(self.ca_file.as_deref()) {
-                    Ok(c) => Some(c),
-                    Err(_) => return,
-                },
-                false => None,
+            let tls = match (self.tls, self.connector.clone()) {
+                (true, Some(c)) => Some(c),
+                (true, None) => return,
+                (false, _) => None,
             };
             for _ in 0..CANCEL_TRIES {
                 if self.done.load(Ordering::SeqCst) {

@@ -15,7 +15,7 @@ no JVM, no catalog server, no Python, no row cap, no telemetry. It is the honest
 [![Image size](https://img.shields.io/docker/image-size/mancube/shapeshift?sort=semver&label=image)](https://hub.docker.com/r/mancube/shapeshift)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/shapeshift)
 
-**Status: released.** The current release is **0.7.0**. Each tagged release publishes:
+**Status: released.** The current release is **0.7.1**. Each tagged release publishes:
 - a static `shapeshift` binary for Linux x86_64 (musl), with its SHA-256, on the
   [release page](https://github.com/lucheeseng827/shapeshift/releases);
 - the multi-arch image (`linux/amd64`, `linux/arm64`) `mancube/shapeshift`, tagged with
@@ -1267,7 +1267,7 @@ nothing is ever sent anywhere.
 ```console
 $ shapeshift shape -s orders.yaml --metrics-file /var/lib/node_exporter/textfile/orders.prom
 $ grep -v '^#' /var/lib/node_exporter/textfile/orders.prom | head -4
-shapeshift_build_info{version="0.7.0"} 1
+shapeshift_build_info{version="0.7.1"} 1
 shapeshift_run_last_bytes_written{dataset="orders",command="shape"} 868
 shapeshift_run_last_duration_seconds{dataset="orders",command="shape"} 0.014
 shapeshift_run_last_end_timestamp_seconds{dataset="orders",command="shape"} 1795759475.58
@@ -1613,7 +1613,10 @@ it does that one job completely.
 
 ## Status
 
-> **v0.7.0** (2026-12-22). 0.7 checks what it lands against quality rules in the spec, runs the
+> **v0.7.1** (2026-12-23) stops a change feed that would write Debezium's placeholder over a real
+> value, and fixes `sync verify` on a Kafka feed.
+>
+> 0.7 checks what it lands against quality rules in the spec, runs the
 > same rules on tables Spark, Flink and PyIceberg wrote (`check`), says what a changed spec would
 > do before it runs (`plan`), adds Parquet that already exists to a table in place (`add-files`),
 > and reads Avro and Parquet as well. In a build with the `kafka` feature it drains a Kafka topic,

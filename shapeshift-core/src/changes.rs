@@ -24,6 +24,16 @@ pub const CHANGE_DELETE: u8 = 1;
 /// The column `apply: changelog` adds: `insert`, `update` or `delete`.
 pub const OP_COLUMN: &str = "_op";
 
+/// What Debezium sends in place of a value it does not have (its default
+/// `unavailable.value.placeholder`): Postgres leaves a large (TOASTed) value out of a change
+/// that did not touch it. Written as data, it would overwrite the real value.
+pub const DEBEZIUM_UNAVAILABLE: &str = "__debezium_unavailable_value";
+/// The same, for a binary column, as the JSON converter writes bytes (base64).
+pub const DEBEZIUM_UNAVAILABLE_BASE64: &str = "X19kZWJleml1bV91bmF2YWlsYWJsZV92YWx1ZQ==";
+/// The same, for a binary column read with Debezium's `binary.handling.mode: hex`.
+pub const DEBEZIUM_UNAVAILABLE_HEX: &str =
+    "5f5f646562657a69756d5f756e617661696c61626c655f76616c7565";
+
 /// What a change feed's records say, and how to read them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

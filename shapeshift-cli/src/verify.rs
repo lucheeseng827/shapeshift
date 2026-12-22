@@ -658,6 +658,14 @@ mod imp {
         }
     }
 
+    /// Of the keys still `missing`, those the source no longer has (`now`, a read made after the
+    /// table's second read) were deleted since: counted as `moved`, not as findings.
+    fn gone_since(found: &mut Findings, now: &Side) {
+        let before = found.missing.len();
+        found.missing.retain(|k| now.contains_key(k));
+        found.moved += (before - found.missing.len()) as u64;
+    }
+
     /// A key verify can read back from the source by its text: the table's `merge_on` is the
     /// source's primary key, column for column and in its order, each column copied as it is
     /// (no `from` of its own, no transform) and of a type whose text both sides write alike.
@@ -1126,7 +1134,11 @@ mod imp {
     /// What of a topic's `ends` waits past the position `at` the table records.
     #[cfg(feature = "kafka")]
     fn topic_behind(ends: &TopicEnds, at: Option<Value>) -> Result<u64> {
-        let at = at.map(shapeshift_core::Position::At);
+        // As the table records it, `{"at": …, "of": …}`: the position is inside.
+        let at = at
+            .map(|v| shapeshift_core::Position::from_json(&v))
+            .transpose()
+            .map_err(anyhow::Error::from)?;
         shapeshift_source_kafka::waiting_at(ends, at.as_ref()).map_err(anyhow::Error::from)
     }
 
@@ -1331,7 +1343,24 @@ mod imp {
                 Some(&only),
                 a.insecure_catalog,
             )?;
-            confirm(&first, &src2, &table2, lsn2)
+            let mut found = confirm(&first, &src2, &table2, lsn2);
+            // A key missing from the table may have been deleted from the source while the
+            // table was read again: the table is right not to hold it. The source is read once
+            // more, and a key it no longer has is not a finding.
+            if !found.missing.is_empty() {
+                let parts: Vec<Vec<String>> = found.missing.iter().map(|k| key_parts(k)).collect();
+                let mut src3 = Side::new();
+                // A third read that fails leaves the findings as the second read confirmed them.
+                match source.rows_by_key(&parts, &key, &mut |rows| shaping.digest(rows, &mut src3))
+                {
+                    Ok(_) => gone_since(&mut found, &src3),
+                    Err(e) => tracing::warn!(
+                        "the source could not be read a third time for the keys still missing \
+                         ({e:#}): reported as the second read found them"
+                    ),
+                }
+            }
+            found
         };
 
         let shown = |v: &[String]| -> Value {
@@ -1590,6 +1619,22 @@ mod imp {
             assert!(c.extra.is_empty());
             assert_eq!(c.differ, ["2"]);
             assert_eq!(c.moved, 2);
+
+            // A third read of the source: 5 is still there, so still missing. Had it been
+            // deleted since the table's second read, the table would be right.
+            let mut still = Findings {
+                missing: vec!["5".into()],
+                ..Default::default()
+            };
+            gone_since(&mut still, &side(&[("5", e(51, None))]));
+            assert_eq!((still.missing.len(), still.moved), (1, 0));
+            let mut gone = Findings {
+                missing: vec!["5".into()],
+                moved: 2,
+                ..Default::default()
+            };
+            gone_since(&mut gone, &side(&[]));
+            assert_eq!((gone.missing.len(), gone.moved), (0, 3));
         }
 
         #[test]
@@ -1613,6 +1658,22 @@ mod imp {
                 Settle::Time(Duration::from_secs(120))
             );
             assert_eq!(settle_of(Some("none"), true, true).unwrap(), Settle::None);
+        }
+
+        /// A topic's mark, against the position as a table records it: its offsets, the turn, and
+        /// the topic they are of.
+        #[cfg(feature = "kafka")]
+        #[test]
+        fn a_topic_is_caught_up_by_the_position_as_the_table_records_it() {
+            let ends = TopicEnds::from([(0, (0, 10)), (1, (0, 5))]);
+            let at = |o: Value| Some(json!({ "at": o, "of": "topic t in cluster c" }));
+            let offsets = |a: i64, b: i64| json!({ "offsets": { "0": a, "1": b }, "turn": 0 });
+            assert_eq!(topic_behind(&ends, at(offsets(10, 5))).unwrap(), 0);
+            assert_eq!(topic_behind(&ends, at(offsets(7, 5))).unwrap(), 3);
+            // As first written: the offsets alone, with no turn and no topic.
+            let old = json!({ "at": { "0": 10, "1": 1 } });
+            assert_eq!(topic_behind(&ends, Some(old)).unwrap(), 4);
+            assert_eq!(topic_behind(&ends, None).unwrap(), 15);
         }
 
         /// A log's mark: the table at it or past it is caught up (the log grows on while it

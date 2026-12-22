@@ -3004,6 +3004,9 @@ mod tests {
         ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
+        // Rust 1.100 renames `fetch_update` to `try_update`, which 1.85 (the workspace's
+        // `rust-version`) does not have.
+        #[allow(deprecated)]
         async fn get_opts(
             &self,
             location: &ObjPath,

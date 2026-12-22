@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::changes::{
     ApplyMode, ChangeKind, ChangesSpec, SeedVersion, CHANGE_COLUMN, CHANGE_DELETE, CHANGE_UPSERT,
-    OP_COLUMN,
+    DEBEZIUM_UNAVAILABLE, DEBEZIUM_UNAVAILABLE_BASE64, DEBEZIUM_UNAVAILABLE_HEX, OP_COLUMN,
 };
 use crate::drift::{DriftPolicy, DriftReport, DriftSpec, DriftTracker};
 use crate::error::{Result, ShapeError};
@@ -66,6 +66,32 @@ pub(crate) enum Cell<'a> {
     Str(Cow<'a, str>),
     /// A `binary` column's bytes, decoded from the value's base64.
     Bytes(Vec<u8>),
+}
+
+/// Where in `v` the first of Debezium's placeholders is (`body`, `tags[0]`, `a.b`), and in which
+/// form; none past 64 levels of nesting, which no row of a database holds.
+fn unavailable_at<'a, R: Record<'a>>(v: R, depth: u32) -> Option<(String, &'static str)> {
+    let join = |inner: String, at: String| match (inner.is_empty(), inner.starts_with('[')) {
+        (true, _) => at,
+        (false, true) => format!("{at}{inner}"),
+        (false, false) => format!("{at}.{inner}"),
+    };
+    match v.kind() {
+        Kind::Str => match v.as_str()? {
+            DEBEZIUM_UNAVAILABLE => Some((String::new(), "Debezium's placeholder")),
+            DEBEZIUM_UNAVAILABLE_BASE64 | DEBEZIUM_UNAVAILABLE_HEX => {
+                Some((String::new(), "Debezium's placeholder, as bytes"))
+            }
+            _ => None,
+        },
+        Kind::Array if depth < 64 => v.items().enumerate().find_map(|(i, x)| {
+            unavailable_at(x, depth + 1).map(|(p, f)| (join(p, format!("[{i}]")), f))
+        }),
+        Kind::Object if depth < 64 => v.entries().find_map(|(k, x)| {
+            unavailable_at(x, depth + 1).map(|(p, f)| (join(p, k.to_string()), f))
+        }),
+        _ => None,
+    }
 }
 
 /// The result of coercing one selected value.
@@ -942,6 +968,26 @@ impl Shaper {
                 .changes
                 .as_ref()
                 .is_some_and(|c| c.mode == ApplyMode::Upsert);
+
+        // A change that lacks a value says so with Debezium's placeholder, anywhere in its row (a
+        // column, an array's element, a nested field, one only the rescue column keeps). Written,
+        // it would replace the value the table holds, so the run stops here, before anything is
+        // appended, whatever the spec's strictness: a row left out would lose the change as
+        // surely.
+        if kind.is_some() && !seed && !key_only {
+            if let Some((path, form)) = unavailable_at(src, 0) {
+                return Err(ShapeError::Record(format!(
+                    "the {} holds {form} at `{path}` ({DEBEZIUM_UNAVAILABLE}): the capture did not \
+                     send its value, and writing the placeholder would replace the value the \
+                     table holds. Postgres leaves a large (TOASTed) value out of a change that \
+                     did not touch it. Give the source table `ALTER TABLE … REPLICA IDENTITY \
+                     FULL` so that each change carries every value. Records already in the feed \
+                     still lack it: with `sync:`, resync the table (a rebuild and `sync adopt`); \
+                     otherwise read on from after them. Nothing of this run is written",
+                    kind.map_or("change", ChangeKind::word),
+                )));
+            }
+        }
 
         // Phase 0: find source paths no column reaches. Done before anything is
         // appended, so an `error` policy fails with the builders still aligned.

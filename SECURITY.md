@@ -20,12 +20,12 @@ once a fix is released.
 
 ## Supported versions
 
-`shapeshift` is pre-1.0. The latest published `0.1.x` patch receives security
-fixes; older `0.1` patches may be updated at the maintainer's discretion.
+`shapeshift` is pre-1.0. The latest published release receives security
+fixes; older ones may be updated at the maintainer's discretion.
 
 | Version | Supported |
 |---------|-----------|
-| `0.1.x` (latest) | ✅ |
+| `0.7.x` (latest) | ✅ |
 | older   | ❌ |
 
 ## Security posture

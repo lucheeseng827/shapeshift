@@ -2009,6 +2009,90 @@ columns:
     assert_eq!((lsn.value(0), lsn.value(1)), (3456, 3460));
 }
 
+/// The error a fresh shaper of `spec` stops with on `record`.
+fn sh_err(spec: &DatasetSpec, record: &serde_json::Value) -> String {
+    Shaper::from_spec(spec, &[])
+        .unwrap()
+        .push(record)
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn a_change_with_debeziums_placeholder_stops_the_run_whatever_the_strictness() {
+    for strict in ["schema: strict\n", ""] {
+        let spec = DatasetSpec::parse(&format!(
+            "dataset: docs\n{strict}changes: {{ preset: debezium-postgres }}\n\
+             output: {{ format: iceberg, path: o, merge_on: [id] }}\n\
+             columns:\n  - {{ name: id, type: int64 }}\n  - {{ name: body, type: string }}\n\
+             \x20 - {{ name: blob, type: binary }}\n"
+        ))
+        .unwrap();
+        let mut sh = Shaper::from_spec(&spec, &[]).unwrap();
+        let change = |op: &str, body: &str, blob: &str| {
+            json!({"before": null, "after": {"id": 1, "body": body, "blob": blob}, "op": op,
+                   "source": {"lsn": 10, "ts_ms": 1}})
+        };
+        // A whole row, and a change with its values, are written.
+        assert_eq!(
+            sh.push(&change("c", "long text", "AAE=")).unwrap(),
+            PushOutcome::Appended
+        );
+        assert_eq!(
+            sh.push(&change("u", "longer text", "AAE=")).unwrap(),
+            PushOutcome::Appended
+        );
+        // An update that did not carry the large value: the run stops, naming the column.
+        let e = sh
+            .push(&change("u", "__debezium_unavailable_value", "AAE="))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("at `body`") && e.contains("REPLICA IDENTITY FULL"),
+            "{e}"
+        );
+        let e = sh
+            .push(&change(
+                "u",
+                "x",
+                "X19kZWJleml1bV91bmF2YWlsYWJsZV92YWx1ZQ==",
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at `blob`") && e.contains("as bytes"), "{e}");
+        let e = sh
+            .push(&change(
+                "u",
+                "x",
+                "5f5f646562657a69756d5f756e617661696c61626c655f76616c7565",
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at `blob`") && e.contains("as bytes"), "{e}");
+        // Inside an array (a TOASTed `text[]`) or a nested value, declared or not.
+        let nested = |extra: serde_json::Value| {
+            let mut c = change("u", "x", "AAE=");
+            for (k, v) in extra.as_object().unwrap() {
+                c["after"][k] = v.clone();
+            }
+            sh_err(&spec, &c)
+        };
+        let e = nested(json!({"tags": ["a", "__debezium_unavailable_value"]}));
+        assert!(e.contains("at `tags[1]`"), "{e}");
+        let e = nested(json!({"meta": {"k": {"v": "__debezium_unavailable_value"}}}));
+        assert!(e.contains("at `meta.k.v`"), "{e}");
+        // Found before the row could be rejected for anything else (here, no version): a
+        // rejected row would lose the change as surely.
+        let mut c = change("u", "__debezium_unavailable_value", "AAE=");
+        c["source"]["lsn"] = json!(null);
+        assert!(sh_err(&spec, &c).contains("at `body`"));
+        // A delete reads only its key and version.
+        let del = json!({"before": {"id": 1, "body": "__debezium_unavailable_value"}, "after": null,
+                         "op": "d", "source": {"lsn": 11, "ts_ms": 2}});
+        assert_eq!(sh.push(&del).unwrap(), PushOutcome::Appended);
+    }
+}
+
 #[test]
 fn a_pulled_source_names_the_variables_its_credentials_are_in() {
     let src = |yaml: &str| DatasetSpec::parse(yaml).unwrap().source;

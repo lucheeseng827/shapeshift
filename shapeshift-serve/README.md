@@ -63,9 +63,11 @@ still holds every spec to three rules:
   neither read the console's other files nor learn which exist. Any file the console keeps in
   its data dir may be named, and is read only as CA certificates: a file whose PEM does not
   parse is refused in shapeshift's words, never with a line of it. A listed directory that is not
-  one stops the console from starting. The check is made when the source opens, and the source
-  then opens the path itself: keep these directories written only by you and the console
-  (which makes no links), since whoever can put a link in one could point it anywhere.
+  one stops the console from starting. The check is made when the source opens, and the file is read then,
+  once, through one handle (a regular file of at most 4 MiB, and on Unix still the file its path
+  names): the source is given a copy in the data dir's `.pinned/`, removed when the source
+  closes, so a file changed or replaced by a link after the check is not read. Keep these
+  directories written only by you and the console all the same.
 
 The list is one list: every host on it is trusted with every credential a spec may name, not
 only the one meant for it. List only hosts you would give all of them to. A source with no

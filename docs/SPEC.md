@@ -1386,7 +1386,19 @@ declares columns of those names:
 A spec that sets an op list keeps it; each list it leaves empty takes the preset's.
 
 The Debezium presets want the connector's `tombstones.on.delete: false` (a delete's key comes
-from `before`). What their order assumes, stated:
+from `before`).
+
+**A value the capture did not send stops the run.** Postgres leaves a large (TOASTed) value out
+of a change that did not touch it, and Debezium sends `__debezium_unavailable_value` in its place
+(base64 or hex of it, for a binary column; inside the list, for an array). Written, it would
+replace the value the table holds, so a change that holds it anywhere in its row (a column, an
+array's element, a nested or undeclared field) fails the run, naming where, whatever `schema`
+says, and the run commits nothing. This holds for any `changes:` feed, preset or not; a placeholder set with the
+connector's `unavailable.value.placeholder` is not recognized. Give the source table
+`ALTER TABLE … REPLICA IDENTITY FULL`, so that each change carries every value. Records already in
+the feed still lack it: with `sync:`, resync the table (§5c); otherwise read on from after them.
+
+What the presets' order assumes, stated:
 
 - **Postgres:** a change's LSN. Writes to one key are serialized by the database, so their
   LSNs follow their commits.
@@ -1737,11 +1749,18 @@ key and by a hash of each row, and reads both without writing either.
   The feed's end (a topic's ends, a log's head) is read once, after the capture is past the read,
   so it is a fixed mark. Past
   `--settle-timeout` (default `15m`, both reads' settling together) it exits 2: the table's
-  sync is not keeping up. A Debezium capture confirms its slot only as it sees changes, so
-  settling by position needs its heartbeat (`heartbeat.interval.ms`) where its tables can be
-  quiet.
+  sync is not keeping up. A Debezium capture confirms its slot only as it sees
+  transactions, and only as often as Kafka Connect commits its offsets
+  (`offset.flush.interval.ms`, a minute by default): each read waits up to about that long.
+  Where the database can be quiet, the capture needs a heartbeat that writes, in a transaction:
+  `heartbeat.interval.ms` alone does not move the slot past the read. Give it
+  `heartbeat.action.query` as well: an upsert into a table of its own that the capture and its
+  publication include, or `SELECT pg_logical_emit_message(true, 'heartbeat', now()::text)`
+  (Postgres 14 or later). Without one, settle by a duration.
 - **Confirmation:** each candidate is read a second time from both sides, by key, settled again,
-  and counts only if it differs again in the same way. Past 100,000 candidates they are
+  and counts only if it differs again in the same way. A key still missing from the table is
+  read from the source once more: one deleted since is not a finding (the table was right not
+  to hold it), and is counted as `moved`. Past 100,000 candidates they are
   reported unconfirmed (`confirmed: false`).
 - **The key** is read back from the source by its text: `output.merge_on` must be the source's
   primary key, column for column and in its order, each column copied as it is, of an
@@ -1888,7 +1907,8 @@ file is read. Keep `resync/` writable by the table's writers alone.
 directory to delete. Each one kept costs the table's every prune over a log one request (the
 look for its record), and the prune refuses past 10,000 names under `resync/`. Checked on tables
 the tests make, and against a live Postgres following a log, on a disk, in an object store
-(`file://`) and in Iceberg's own REST catalog; a run against a live Kafka is still to come.
+(`file://`) and in Iceberg's own REST catalog; and by hand following a live Debezium feed on
+Kafka, the database changing throughout.
 
 **A table in an object store** is resynced by the same steps and rules, with the store's means
 in place of a disk's:

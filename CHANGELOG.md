@@ -10,6 +10,33 @@ Nicholas Lu Chee Seng and the shapeshift contributors. Licensed under Apache-2.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-23
+
+Fixes a change feed writing Debezium's placeholder over real values. Upgrade from 0.6.0 or 0.7.0 if
+a `changes:` table follows Postgres.
+
+### Upgrading
+
+- **A change feed with a large Postgres value now stops on Debezium's placeholder.** When an
+  update leaves a large (TOASTed) column unchanged, Debezium sends `__debezium_unavailable_value`
+  in its place, and 0.6.0 and 0.7.0 wrote that text over the column's value, with exit 0. The run
+  now fails, naming where, and commits nothing. A table an earlier version kept from such a feed
+  may hold the placeholder: look for it (`WHERE col = '__debezium_unavailable_value'`), give the
+  source table `ALTER TABLE … REPLICA IDENTITY FULL`, and rebuild the table (with `sync:`, a
+  resync).
+
+### Fixed
+
+- **Debezium's placeholder is no longer written as data**, in a column, an array's elements or a
+  nested value, as text or as bytes (base64 or hex). Reference: SPEC §5b.
+- **`sync verify` settles on a Kafka feed.** It could not read the position as the table records
+  it, so it never found the table caught up.
+- **`sync verify` does not report a row deleted while it ran.** A key still missing from the table
+  is read from the source once more; one deleted since is counted as `moved`. Reference: SPEC §5c.
+- **The console reads a spec's CA certificate file once, when it is checked** (a regular file of at
+  most 4 MiB), and the source reads a copy of it in the data dir's `.pinned/`: a file changed or
+  replaced by a link after the check is not read. Reference: shapeshift-serve's README.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added
@@ -2438,7 +2465,8 @@ build musl-static and ships as a single binary.
 - **Not in the engine:** no incremental / CDC, no scheduling, and no connectors — those
   belong to an orchestrator.
 
-[Unreleased]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.4.0...v0.5.0

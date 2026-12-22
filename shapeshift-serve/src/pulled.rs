@@ -43,10 +43,9 @@ pub(crate) struct SourcePolicy {
     /// The console's data dir, made canonical when it starts: a file a spec names (a CA
     /// certificate) may be in it. Empty, as in a policy never set: no file at all.
     ///
-    /// The check is made when the source opens, and the source then opens the path itself:
-    /// this directory and those of `allow_files` are trusted to be written only by the operator
-    /// and the console, which makes no links. Whoever could put a link in one could change the
-    /// console's state anyway.
+    /// The check is made when the source opens, and the file is read then, once: the source
+    /// is given a copy of what was checked, in this directory's `.pinned/`, so a file changed or
+    /// replaced by a link after the check is never read ([`SourcePolicy::pin_files`]).
     pub data_dir: PathBuf,
     /// The directories `--allow-file` names, made canonical when the console starts (which
     /// refuses one that is not a directory): a file a spec names may be in them too.
@@ -103,7 +102,7 @@ impl SourcePolicy {
     /// and any `..` followed, is in the data dir or a directory `--allow-file` names. A path
     /// that is not one is refused in the same words whether or not anything is there, so a
     /// spec learns nothing of the machine's files outside them.
-    fn file_allowed(&self, field: &str, path: &str) -> Result<()> {
+    fn file_allowed(&self, field: &str, path: &str) -> Result<PathBuf> {
         // An empty data dir is no root (a policy never set), and one that cannot be made
         // canonical is none either: with no root, every file is refused.
         let roots: Vec<PathBuf> = std::iter::once(&self.data_dir)
@@ -113,17 +112,140 @@ impl SourcePolicy {
             .collect();
         // Relative to where the console runs, as the source opens it.
         let inside = std::fs::canonicalize(path)
-            .is_ok_and(|f| f.is_file() && roots.iter().any(|r| f.starts_with(r)));
-        if !inside {
+            .ok()
+            .filter(|f| f.is_file() && roots.iter().any(|r| f.starts_with(r)));
+        let Some(file) = inside else {
             anyhow::bail!(
                 "`{field}` names `{path}`, which is not a file in the console's data dir or a \
                  directory `serve --allow-file` names: a spec could otherwise read any file on \
                  this machine. Put the file there, or start the console with `--allow-file \
                  <dir>`"
             );
-        }
-        Ok(())
+        };
+        Ok(file)
     }
+
+    /// `spec` with each file it names (a CA certificate) read once, now, where
+    /// [`SourcePolicy::check`] allows it, and replaced by a copy in the data dir's `.pinned/`
+    /// that the source reads instead: what the source reads is what was checked, whatever
+    /// happens to the file later. The copies go when the returned guard is dropped.
+    pub(crate) fn pin_files(&self, spec: &DatasetSpec) -> Result<(DatasetSpec, Pinned)> {
+        let mut spec = spec.clone();
+        let mut pinned = Pinned(Vec::new());
+        for (field, path) in spec.source.file_fields() {
+            let file = self.file_allowed(&field, &path)?;
+            let bytes = read_checked(&file, &field, &path)?;
+            let dir = self.data_dir.join(".pinned");
+            std::fs::create_dir_all(&dir)?;
+            sweep_pinned(&dir);
+            let copy = dir.join(format!("{}.pem", uuid::Uuid::new_v4().simple()));
+            write_private(&copy, &bytes)?;
+            pinned.0.push(copy.clone());
+            let copy = copy.to_string_lossy().into_owned();
+            let s = &mut spec.source;
+            let slot = match field.as_str() {
+                "source.kafka.tls.ca_file" => s
+                    .kafka
+                    .as_mut()
+                    .and_then(|k| k.tls.as_mut())
+                    .map(|t| &mut t.ca_file),
+                "source.kafka.registry.ca_file" => s
+                    .kafka
+                    .as_mut()
+                    .and_then(|k| k.registry.as_mut())
+                    .map(|r| &mut r.ca_file),
+                "source.mysql.ca_file" => s.mysql.as_mut().map(|d| &mut d.ca_file),
+                "source.postgres.ca_file" => s.postgres.as_mut().map(|d| &mut d.ca_file),
+                _ => None,
+            };
+            let Some(slot) = slot else {
+                anyhow::bail!("`{field}`: this console cannot hold that file to what it checked");
+            };
+            *slot = Some(copy);
+        }
+        Ok((spec, pinned))
+    }
+}
+
+/// The most a pinned file may hold: a CA bundle is a few hundred KB.
+const MAX_PINNED: u64 = 4 << 20;
+
+/// The file at `file` (canonical, just checked), read through one handle: a regular file of at
+/// most [`MAX_PINNED`], and on Unix still the file the path names, not a link put there since.
+fn read_checked(file: &Path, field: &str, path: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let refused = |why: &str| anyhow::anyhow!("`{field}` names `{path}`, which {why}");
+    let h = std::fs::File::open(file).map_err(|e| refused(&format!("could not be read: {e}")))?;
+    let meta = h
+        .metadata()
+        .map_err(|e| refused(&format!("could not be read: {e}")))?;
+    if !meta.is_file() {
+        return Err(refused("is not a file"));
+    }
+    if meta.len() > MAX_PINNED {
+        return Err(refused(
+            "is larger than a CA certificate file can be (4 MiB)",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let now = std::fs::symlink_metadata(file).map_err(|e| refused(&format!("{e}")))?;
+        if now.file_type().is_symlink() || (now.dev(), now.ino()) != (meta.dev(), meta.ino()) {
+            return Err(refused("changed while it was checked"));
+        }
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    h.take(MAX_PINNED + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| refused(&format!("could not be read: {e}")))?;
+    if bytes.len() as u64 > MAX_PINNED {
+        return Err(refused(
+            "is larger than a CA certificate file can be (4 MiB)",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Copies a console stopped outright left behind (no run reads one for a week).
+fn sweep_pinned(dir: &Path) {
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > week);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// The copies [`SourcePolicy::pin_files`] made, removed when the source that reads them is.
+#[derive(Debug, Default)]
+pub(crate) struct Pinned(Vec<PathBuf>);
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        for f in &self.0 {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+/// A new file only the console's user reads (on Unix; elsewhere, the directory's own access).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?.write_all(bytes)
 }
 
 /// Whether the variable holds a value (an empty one is none).
@@ -140,6 +262,8 @@ pub(crate) fn is_pulled(s: &SourceSpec) -> bool {
 pub(crate) struct Pulled {
     pub source: Box<dyn Source>,
     pub start: Option<Position>,
+    /// The copies of the files the spec names, which the source reads: kept while it is.
+    pub _pinned: Pinned,
 }
 
 /// What the source reads, as the dataset page shows it: its kind and where it is, without a
@@ -315,6 +439,9 @@ pub(crate) fn open(
     policy: &SourcePolicy,
 ) -> Result<Option<(Pulled, RecordSource)>> {
     policy.check(&spec.source, env_is_set)?;
+    // The files the spec names, read once, here: the source reads the copies.
+    let (pinned_spec, pinned) = policy.pin_files(spec)?;
+    let spec = &pinned_spec;
     let source = match build_http(spec, policy)? {
         Some(s) => s,
         None => match build_mysql(spec, policy)? {
@@ -334,7 +461,14 @@ pub(crate) fn open(
     let records: RecordSource = Box::new(
         records.map(|r| r.map_err(|e| JsonError::Io(std::io::Error::other(e.to_string())))),
     );
-    Ok(Some((Pulled { source, start }, records)))
+    Ok(Some((
+        Pulled {
+            source,
+            start,
+            _pinned: pinned,
+        },
+        records,
+    )))
 }
 
 /// Where a drained source's feed stands, for the run log (`sync`): `None` for a source that is
@@ -387,6 +521,45 @@ mod tests {
             Some(("mysql", "mysql://db/shop table orders".to_string()))
         );
         assert!(incremental(&m.source));
+    }
+
+    #[test]
+    fn the_source_reads_the_file_as_it_was_checked_not_as_it_is_later() {
+        let data = std::env::temp_dir().join(format!("ss-serve-pin-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let ca = data.join("ca.pem");
+        std::fs::write(&ca, "checked").unwrap();
+        let spec: DatasetSpec = DatasetSpec::parse(&format!(
+            "dataset: d\nsource:\n  postgres:\n    url: postgres://app@db/shop\n    table: orders\n    cursor: id\n    strict: true\n    ca_file: '{}'\noutput: {{ format: iceberg, path: t }}\n",
+            ca.display()
+        ))
+        .unwrap();
+        let policy = SourcePolicy {
+            data_dir: data.canonicalize().unwrap(),
+            ..Default::default()
+        };
+        let (pinned_spec, guard) = policy.pin_files(&spec).unwrap();
+        let copy = pinned_spec
+            .source
+            .postgres
+            .as_ref()
+            .unwrap()
+            .ca_file
+            .clone()
+            .unwrap();
+        assert_ne!(copy, ca.display().to_string());
+        // The file changed after the check: the source still reads what was checked.
+        std::fs::write(&ca, "changed").unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "checked");
+        drop(guard);
+        assert!(!Path::new(&copy).exists(), "the copy goes with the source");
+        // A file outside the allowed directories is refused, as by the check.
+        let outside = DatasetSpec::parse(
+            "dataset: d\nsource:\n  postgres:\n    url: postgres://app@db/shop\n    table: orders\n    cursor: id\n    strict: true\n    ca_file: /etc/hostname\noutput: { format: iceberg, path: t }\n",
+        )
+        .unwrap();
+        assert!(policy.pin_files(&outside).is_err());
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
