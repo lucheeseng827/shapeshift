@@ -10,6 +10,21 @@ Nicholas Lu Chee Seng and the shapeshift contributors. Licensed under Apache-2.0
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-24
+
+One fix, to `sync verify`. Upgrade if you run it on a table whose source is written to meanwhile,
+above all a MySQL one: 0.7.0 to 0.7.2 have the bug. No command, spec or table format changes.
+
+### Fixed
+
+- **`sync verify` no longer reports a row that keeps changing as different.** A row changed after each
+  of its two reads of the source differed twice, and was a finding (exit 1), though the table was
+  right: on a busy MySQL table settled by a duration (`--settle 2m`), dozens of them. On Postgres, a
+  row deleted and made again at that moment could be `missing`. The keys still found are now read
+  from the source once more (as those `missing` were), and one whose row has changed since the
+  second read is counted as `moved`. Under `--no-keys`, a key only the table holds is not sent to
+  the source this third time, and is reported as before. Reference: SPEC §5c.
+
 ## [0.7.2] - 2026-12-23
 
 A security release: dependencies with published advisories, updated. Upgrade if shapeshift reads
@@ -2496,7 +2511,8 @@ build musl-static and ships as a single binary.
 - **Not in the engine:** no incremental / CDC, no scheduling, and no connectors — those
   belong to an orchestrator.
 
-[Unreleased]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/lucheeseng827/shapeshift/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/lucheeseng827/shapeshift/compare/v0.6.0...v0.7.0

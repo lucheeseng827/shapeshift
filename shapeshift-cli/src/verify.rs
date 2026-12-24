@@ -658,12 +658,17 @@ mod imp {
         }
     }
 
-    /// Of the keys still `missing`, those the source no longer has (`now`, a read made after the
-    /// table's second read) were deleted since: counted as `moved`, not as findings.
-    fn gone_since(found: &mut Findings, now: &Side) {
-        let before = found.missing.len();
-        found.missing.retain(|k| now.contains_key(k));
-        found.moved += (before - found.missing.len()) as u64;
+    /// Of the keys still found, those whose row in the source is not what it was at the second
+    /// read (`then`; `now` is a read made after the table's) changed while the table was read
+    /// again: the table may be ahead of `then` for them, not wrong. Counted as `moved`, not as
+    /// findings. (A change since writes the whole row, so it leaves none of them wrong.)
+    fn changed_since(found: &mut Findings, then: &Side, now: &Side) {
+        let before = found.count();
+        let row = |side: &Side, k: &String| side.get(k).map(|e| e.hash);
+        for keys in [&mut found.missing, &mut found.extra, &mut found.differ] {
+            keys.retain(|k| row(then, k) == row(now, k));
+        }
+        found.moved += (before - found.count()) as u64;
     }
 
     /// A key verify can read back from the source by its text: the table's `merge_on` is the
@@ -1344,18 +1349,25 @@ mod imp {
                 a.insecure_catalog,
             )?;
             let mut found = confirm(&first, &src2, &table2, lsn2);
-            // A key missing from the table may have been deleted from the source while the
-            // table was read again: the table is right not to hold it. The source is read once
-            // more, and a key it no longer has is not a finding.
-            if !found.missing.is_empty() {
-                let parts: Vec<Vec<String>> = found.missing.iter().map(|k| key_parts(k)).collect();
+            // A row may have changed in the source while the table was settled and read again:
+            // the table is then right to differ from the second read. (Postgres says where a
+            // read stood, which excuses most; MySQL does not.) The source is read once more, and
+            // a key whose row is not the same now is not a finding. Under `--no-keys` the keys of
+            // `extra`, the table's own, are not sent a second time: those stay as found.
+            let extra: &[String] = if a.no_keys { &[] } else { &found.extra };
+            let parts: Vec<Vec<String>> = (found.missing.iter())
+                .chain(&found.differ)
+                .chain(extra)
+                .map(|k| key_parts(k))
+                .collect();
+            if !parts.is_empty() {
                 let mut src3 = Side::new();
                 // A third read that fails leaves the findings as the second read confirmed them.
                 match source.rows_by_key(&parts, &key, &mut |rows| shaping.digest(rows, &mut src3))
                 {
-                    Ok(_) => gone_since(&mut found, &src3),
+                    Ok(_) => changed_since(&mut found, &src2, &src3),
                     Err(e) => tracing::warn!(
-                        "the source could not be read a third time for the keys still missing \
+                        "the source could not be read a third time for the keys still found \
                          ({e:#}): reported as the second read found them"
                     ),
                 }
@@ -1619,22 +1631,40 @@ mod imp {
             assert!(c.extra.is_empty());
             assert_eq!(c.differ, ["2"]);
             assert_eq!(c.moved, 2);
+        }
 
-            // A third read of the source: 5 is still there, so still missing. Had it been
-            // deleted since the table's second read, the table would be right.
-            let mut still = Findings {
-                missing: vec!["5".into()],
-                ..Default::default()
-            };
-            gone_since(&mut still, &side(&[("5", e(51, None))]));
-            assert_eq!((still.missing.len(), still.moved), (1, 0));
-            let mut gone = Findings {
-                missing: vec!["5".into()],
+        #[test]
+        fn a_row_the_source_changed_since_the_second_read_is_no_finding() {
+            // At the second read: 5 and 6 missing from the table, 7 only the table's, 2 and 3
+            // differing.
+            let then = side(&[
+                ("5", e(50, None)),
+                ("6", e(60, None)),
+                ("2", e(20, None)),
+                ("3", e(30, None)),
+            ]);
+            let found = || Findings {
+                missing: vec!["5".into(), "6".into()],
+                extra: vec!["7".into()],
+                differ: vec!["2".into(), "3".into()],
                 moved: 2,
                 ..Default::default()
             };
-            gone_since(&mut gone, &side(&[]));
-            assert_eq!((gone.missing.len(), gone.moved), (0, 3));
+            // Nothing changed since: all of them stay.
+            let mut same = found();
+            changed_since(&mut same, &then, &then);
+            assert_eq!((same.count(), same.moved), (5, 2));
+            // 5 deleted, 6 deleted and made again, 7 inserted, 2 updated: the table was right.
+            let now = side(&[
+                ("6", e(61, None)),
+                ("7", e(70, None)),
+                ("2", e(21, None)),
+                ("3", e(30, None)),
+            ]);
+            let mut f = found();
+            changed_since(&mut f, &then, &now);
+            assert!(f.missing.is_empty() && f.extra.is_empty());
+            assert_eq!((f.differ, f.moved), (vec!["3".to_string()], 6));
         }
 
         #[test]

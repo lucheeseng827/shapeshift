@@ -1647,10 +1647,10 @@ sync:
 - **Verified as a Postgres seed's table is** (`sync verify`, below), with three differences:
   - **It settles by a duration or `none`.** There is no slot to settle by, so `--settle` must
     say one; a duration as long as the capture's lag at most.
-  - **No row is counted `moved`.** A MySQL read does not say where the source stood (its
-    changes are versioned by binlog file and position, which no read of the table states):
-    every difference is a candidate, read again by key and settled again, and counts only if it
-    differs again the same way. `source_lsn` is null.
+  - **No row is counted `moved` by its version.** A MySQL read does not say where the source
+    stood (its changes are versioned by binlog file and position, which no read of the table
+    states): every difference is a candidate, read again by key and settled again. A row that
+    changes throughout is told by the third read (**Confirmation**, below). `source_lsn` is null.
   - **The key it reads back** is of integers (either sign) or text (`CHAR`, `VARCHAR`, in its
     collation).
 - **Does not apply:** `sync.slot`, a Postgres replication slot (refused). A MySQL capture reads
@@ -1758,10 +1758,11 @@ key and by a hash of each row, and reads both without writing either.
   publication include, or `SELECT pg_logical_emit_message(true, 'heartbeat', now()::text)`
   (Postgres 14 or later). Without one, settle by a duration.
 - **Confirmation:** each candidate is read a second time from both sides, by key, settled again,
-  and counts only if it differs again in the same way. A key still missing from the table is
-  read from the source once more: one deleted since is not a finding (the table was right not
-  to hold it), and is counted as `moved`. Past 100,000 candidates they are
-  reported unconfirmed (`confirmed: false`).
+  and counts only if it differs again in the same way. The keys still found are then read from
+  the source once more: one whose row is no longer what the second read saw (updated, deleted,
+  created) changed while the table was read, which may be ahead of that read, and is counted as
+  `moved`, not a finding. Under `--no-keys` a key only the table holds is not read this third
+  time. Past 100,000 candidates they are reported unconfirmed (`confirmed: false`).
 - **The key** is read back from the source by its text: `output.merge_on` must be the source's
   primary key, column for column and in its order, each column copied as it is, of an
   integer, text or uuid type (of a MySQL seed: an integer, `CHAR` or `VARCHAR`). Another key is

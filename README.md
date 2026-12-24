@@ -15,7 +15,7 @@ no JVM, no catalog server, no Python, no row cap, no telemetry. It is the honest
 [![Image size](https://img.shields.io/docker/image-size/mancube/shapeshift?sort=semver&label=image)](https://hub.docker.com/r/mancube/shapeshift)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/shapeshift)
 
-**Status: released.** The current release is **0.7.2**. Each tagged release publishes:
+**Status: released.** The current release is **0.7.3**. Each tagged release publishes:
 - a static `shapeshift` binary for Linux x86_64 (musl), with its SHA-256, on the
   [release page](https://github.com/lucheeseng827/shapeshift/releases);
 - the multi-arch image (`linux/amd64`, `linux/arm64`) `mancube/shapeshift`, tagged with
@@ -1286,7 +1286,7 @@ nothing is ever sent anywhere.
 ```console
 $ shapeshift shape -s orders.yaml --metrics-file /var/lib/node_exporter/textfile/orders.prom
 $ grep -v '^#' /var/lib/node_exporter/textfile/orders.prom | head -4
-shapeshift_build_info{version="0.7.2"} 1
+shapeshift_build_info{version="0.7.3"} 1
 shapeshift_run_last_bytes_written{dataset="orders",command="shape"} 868
 shapeshift_run_last_duration_seconds{dataset="orders",command="shape"} 0.014
 shapeshift_run_last_end_timestamp_seconds{dataset="orders",command="shape"} 1795759475.58
@@ -1632,6 +1632,9 @@ it does that one job completely.
 
 ## Status
 
+> **v0.7.3** (2026-12-24) stops `sync verify` from reporting a row that keeps changing as
+> different, which it did on busy MySQL tables.
+>
 > **v0.7.2** (2026-12-23) updates dependencies with published security advisories, among them a
 > zstd decompression bomb in Avro and Kafka input. Building from source needs Rust 1.89.
 >

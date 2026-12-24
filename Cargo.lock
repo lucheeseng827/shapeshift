@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-cli"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-core"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2488,7 +2488,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-iceberg"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -2511,7 +2511,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-json"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2530,7 +2530,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-kafka"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2545,14 +2545,14 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-mcp"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "shapeshift-objstore"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-parquet"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-serve"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2617,7 +2617,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-source-http"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "chrono",
  "serde_json",
@@ -2630,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-source-kafka"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2645,7 +2645,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-source-log"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "libc",
  "serde_json",
@@ -2655,7 +2655,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-source-mysql"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "chrono",
  "mysql",
@@ -2667,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-source-postgres"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -2684,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "shapeshift-transition"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "base64 0.22.1",
  "rcgen",
